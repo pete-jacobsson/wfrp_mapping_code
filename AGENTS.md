@@ -6,7 +6,7 @@
     - You may be asked to advice/draft/troubleshoot user-end composition
 
 ## Environment
-- Python: 3.14.4
+- Python: 3.15.2
 - Run tests: pytest
 - Lint: ruff check .
 - Type check: mypy .
