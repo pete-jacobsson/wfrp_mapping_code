@@ -1,0 +1,1 @@
+"""WFRP mapping code package."""
