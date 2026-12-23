@@ -1,0 +1,9 @@
+{
+  "features": {
+    "ghcr.io/devcontainer-config/features/dot-config:5": {
+      "version": "5.0.1",
+      "resolved": "ghcr.io/devcontainer-config/features/dot-config@sha256:2b783f72ff53c6ddbda190b0ece76dd3fcec90ea662c72fd9cd52008d03f90b8",
+      "integrity": "sha256:2b783f72ff53c6ddbda190b0ece76dd3fcec90ea662c72fd9cd52008d03f90b8"
+    }
+  }
+}

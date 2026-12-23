@@ -5,7 +5,6 @@
 	// Or use a Dockerfile or Docker Compose file. More info: https://containers.dev/guide/dockerfile
 	"image": "mcr.microsoft.com/devcontainers/python:3-3.15-trixie",
 	"features": {
-		"ghcr.io/devcontainer-config/features/dot-config:5": {}
 	}
 
 	// Features to add to the dev container. More info: https://containers.dev/features.
