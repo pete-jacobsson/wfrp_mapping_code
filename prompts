@@ -1,12 +1,19 @@
+# 2026-12-24-004
+We are in a newly rebuilt dev container. Please review the environment and check why the cells on the Jupyter notebook are not working. Then add the actions necessary to have the kernel associated with our containers venv ready to go from the rebuild point.
 
-#2026-12-24-002
+Also add lines to ensure that the relevant plugins are loaded automatically (here this is antigravity from the Extensions Marketplace and  Grok buld TUI via: curl -fsSL https://x.ai/cli/unified/install.sh | bash)
+
+
+
+
+# 2026-12-24-003
 
 We have just re-built the container, thus losing our python/ipynb/etc. setup. Please write a post-rebuild script that we will be able to run that will re-set up the environment.
 We are using venv and uv.
 
 
 
-#2026-12-24-002
+# 2026-12-24-002
 
 Now please expand and populate the Import cell and the setup cell 1 in the 20261223_phys_geo_dev_runner.ipynb so that I can manually read the crs.
 
@@ -15,7 +22,7 @@ You are expanding code cells 2 and 3. Add an element to cell 3 so that its outpu
 
 
 
-#2026-12-24-001
+# 2026-12-24-001
 
 Please review the initial project description in 20261223_phys_geo_dev_runner.ipynb
 

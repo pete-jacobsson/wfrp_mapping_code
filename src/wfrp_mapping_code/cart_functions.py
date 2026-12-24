@@ -3,12 +3,13 @@
 
 ### IMPORTS
 from pathlib import Path
+from typing import Any
 
 from pyproj import CRS
 from pyproj.exceptions import CRSError
 
 
-def test_crs(crs):
+def test_crs(crs: Any) -> bool:
     """Test if a CRS is valid."""
     try:
         CRS.from_user_input(crs)
@@ -17,13 +18,13 @@ def test_crs(crs):
         return False
 
 
-def load_crs(crs_file_path):
+def load_crs(crs_file_path: str | Path) -> CRS:
     """Read a CRS from a file."""
     crs_wkt = Path(crs_file_path).read_text(encoding="utf-8")
     return CRS.from_wkt(crs_wkt)
 
 
-def read_crs(crs_file_path):
+def read_crs(crs_file_path: str | Path) -> CRS:
     """Reads CRS from a file, checks if valid and then either returns error or the CRS object. """
     crs_wkt = Path(crs_file_path).read_text(encoding="utf-8")
     if not test_crs(crs_wkt):

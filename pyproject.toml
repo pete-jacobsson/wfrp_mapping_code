@@ -30,6 +30,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 88
+exclude = ["*.ipynb"]
 
 [tool.mypy]
 python_version = "3.12"
