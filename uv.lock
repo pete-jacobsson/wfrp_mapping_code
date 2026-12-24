@@ -1308,6 +1308,7 @@ source = { editable = "." }
 dependencies = [
     { name = "geopandas" },
     { name = "ipykernel" },
+    { name = "pyproj" },
     { name = "rasterio" },
 ]
 
@@ -1323,6 +1324,7 @@ requires-dist = [
     { name = "geopandas", specifier = ">=1.2.1" },
     { name = "ipykernel", specifier = ">=7.4.0" },
     { name = "mypy", marker = "extra == 'dev'" },
+    { name = "pyproj", specifier = ">=3.8.0" },
     { name = "pytest", marker = "extra == 'dev'" },
     { name = "rasterio", specifier = ">=1.5.2" },
     { name = "ruff", marker = "extra == 'dev'" },
