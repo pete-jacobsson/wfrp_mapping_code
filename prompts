@@ -1,3 +1,21 @@
+# 2026-12-24-006
+Please look at the file phys_geo_sim_functions.py
+
+You will find a number of functions that have been defined, but still require being properly implemented.
+
+Please assess whether you can implement them.
+
+Please implement them.
+
+Next please update the call of make_ocean_floor in Step 1 of the simulation in 20261223_phys_geo_dev_runner.ipynb so that it includes the entire inputs list.
+Ideally the parameters should be passed into the function as a dictionary, so that the function call is cleaner. If you implement this ensure corresponding change in setup cell 3.
+
+
+
+# 2026-12-24-005
+
+
+
 # 2026-12-24-004
 We are in a newly rebuilt dev container. Please review the environment and check why the cells on the Jupyter notebook are not working. Then add the actions necessary to have the kernel associated with our containers venv ready to go from the rebuild point.
 
