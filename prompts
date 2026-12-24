@@ -1,0 +1,11 @@
+
+#2026-12-24-001
+
+Please review the initial project description in 20261223_phys_geo_dev_runner.ipynb
+
+When done, please set up three .py files in source to act as code sources for:
+* Cartographic functions (cart_functions.py)
+* Physcial geography simulation functions (phys_geo_sim_functions.py)
+* Visualization functions (viz_functions.py)
+
+Once the files are up halt. I will populate them with the initial set of function descriptions and docstrings.
