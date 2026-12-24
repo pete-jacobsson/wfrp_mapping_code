@@ -8,7 +8,8 @@
 	},
 	"mounts": [
 		"source=/home/pete/Documents/wfrp_data,target=/workspaces/wfrp_data,type=bind"
-	]
+	],
+	"postCreateCommand": "bash .devcontainer/post-rebuild.sh"
 
 	// Features to add to the dev container. More info: https://containers.dev/features.
 	// "features": {},

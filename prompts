@@ -1,6 +1,13 @@
 
 #2026-12-24-002
 
+We have just re-built the container, thus losing our python/ipynb/etc. setup. Please write a post-rebuild script that we will be able to run that will re-set up the environment.
+We are using venv and uv.
+
+
+
+#2026-12-24-002
+
 Now please expand and populate the Import cell and the setup cell 1 in the 20261223_phys_geo_dev_runner.ipynb so that I can manually read the crs.
 
 You are expanding code cells 2 and 3. Add an element to cell 3 so that its output confirms the CRS loaded and is OK.
