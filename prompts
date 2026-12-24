@@ -1,3 +1,20 @@
+
+# 2026-12-24-007
+Please review the visualize_raster function definition. The mask read and print will likely be a function or functions that will be called from the bigger wrapper.
+
+Make a copy function for visualize geology. Both terrain and geology can call the same masks through the same functions. 
+Main difference between them is in the color scale, the legend and the faceting.
+For now leave the visualize_geology placeholder sparse.
+
+The arguments will need to include call to the specific color gradient required. Default to terrain for topography.
+Mask should be presented as a seperate color: default to a dark steel-gray color.
+
+We should be able to request multiple vector masks.
+
+
+Please update the function description and set up definitions for the helper functions. Then halt.
+
+
 # 2026-12-24-006
 Please look at the file phys_geo_sim_functions.py
 
