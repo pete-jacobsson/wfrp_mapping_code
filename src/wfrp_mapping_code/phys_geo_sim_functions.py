@@ -3,7 +3,7 @@
 ### IMPORTS ###
 import itertools
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal, cast
@@ -1231,6 +1231,7 @@ _VALID_ROCK_TYPES = frozenset({0, 1, 2, 3, 4})
 _ROCK_AIR = 0
 _ROCK_SEDIMENTARY = 1
 _ROCK_METAMORPHIC = 2
+_ROCK_VOLCANIC = 3
 _ROCK_REGOLITH = 4
 _UPLIFT_SMOOTH_MAX_K_M = 250.0
 _COVER_THINNING_DEPTH_M = 5_000.0
@@ -6512,3 +6513,446 @@ def elevate_geology(
         geology_crs,
         geology_transform,
     )
+
+
+######################################################################################################
+##### UPDATE TOPOGRAPHY
+######################################################################################################
+
+_TOPO_RESAMPLING_METHODS = frozenset({"bilinear", "cubic", "lanczos"})
+_DEFAULT_ROCK_ROUGHNESS_WEIGHTS: dict[int, float] = {
+    _ROCK_AIR: 0.0,
+    _ROCK_SEDIMENTARY: 0.45,
+    _ROCK_METAMORPHIC: 1.0,
+    _ROCK_VOLCANIC: 0.85,
+    _ROCK_REGOLITH: 0.20,
+}
+
+
+def _extract_geology_surface(
+    geology_raster_path: str | Path,
+    geology_z_resolution: int,
+) -> tuple[NDArray[np.float32], NDArray[np.uint8], CRS, object, int]:
+    """
+    Extract 2D surface elevation and surface rock type from a 3D geology GeoTIFF.
+
+    Scans the multi-band `uint8` geology raster top-down (from the highest band
+    `n_z` down to band `1`) one band at a time so peak memory stays strictly 2D
+    even on 15 GB production rasters (never loads the full 3D volume or
+    allocates a 3D boolean mask).
+
+    For each `(y, x)` column, `top_k` is the highest 0-based z-slice index
+    where the rock code is non-air (`!= 0`):
+        - Occupied column (`top_k >= 0`):
+              surface_elevation_m[y, x] = (top_k + 1) * geology_z_resolution
+                                          - _GEOLOGY_DATUM_OFFSET_M
+              surface_rock[y, x] = rock_code_at_top_k
+        - All-air column (no non-air voxel):
+              surface_elevation_m[y, x] = -float(_GEOLOGY_DATUM_OFFSET_M)
+              surface_rock[y, x] = 0 (_ROCK_AIR)
+
+    Using the top face `(top_k + 1) * z_res - datum_offset` consistently on
+    both baseline and updated geology rasters cancels constant vertical offsets
+    in `delta = updated - baseline`.
+
+    ARGS:
+        geology_raster_path (str | Path): Path to a multi-band `uint8` 3D
+            geology GeoTIFF raster (bands ordered bottom-to-top, band 1 =
+            `-5,000` m below datum).
+        geology_z_resolution (int): Vertical slice thickness in meters (`> 0`).
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.uint8], CRS, object, int]:
+            `(surface_elevation_m, surface_rock, crs, transform, band_count)`
+            where `surface_elevation_m` and `surface_rock` have shape
+            `(height, width)`.
+
+    RAISES:
+        FileNotFoundError: If `geology_raster_path` does not exist.
+        ValueError: If `geology_z_resolution <= 0`, the raster has zero bands,
+            or the raster CRS is missing.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate geology_raster_path exists and geology_z_resolution > 0
+    ## 2. Open geology_raster_path with rasterio:
+    ##      - Validate dataset.count >= 1 and dataset.crs is not None
+    ##      - Extract height, width, band_count = dataset.count, crs = CRS.from_user_input(dataset.crs),
+    ##        transform = dataset.transform
+    ##      - Initialize top_k = np.full((height, width), -1, dtype=np.int16)
+    ##      - Initialize surface_rock = np.zeros((height, width), dtype=np.uint8)
+    ##      - Scan bands top-down: for band_idx in range(band_count, 0, -1):
+    ##          - band = dataset.read(band_idx)   # 2D uint8 (memory-safe at 500 m)
+    ##          - newly_hit = (top_k < 0) & (band != _ROCK_AIR)
+    ##          - top_k[newly_hit] = band_idx - 1
+    ##          - surface_rock[newly_hit] = band[newly_hit]
+    ##          - If np.all(top_k >= 0): break early
+    ## 3. Compute surface_elevation_m (float32):
+    ##      - Where top_k >= 0: (top_k.astype(float32) + 1.0) * geology_z_resolution - _GEOLOGY_DATUM_OFFSET_M
+    ##      - Where top_k < 0: -float(_GEOLOGY_DATUM_OFFSET_M)
+    ## 4. Return (surface_elevation_m, surface_rock, crs, transform, band_count)
+    raise NotImplementedError
+
+
+def _upsample_geology_delta(
+    delta_coarse_m: NDArray[np.float32],
+    surface_rock_coarse: NDArray[np.uint8],
+    src_crs: CRS,
+    src_transform: object,
+    dst_shape: tuple[int, int],
+    dst_crs: CRS,
+    dst_transform: object,
+    resampling_method: Literal["bilinear", "cubic", "lanczos"] = "cubic",
+    clamp_overshoot: bool = True,
+) -> tuple[NDArray[np.float32], NDArray[np.uint8]]:
+    """
+    Upsample the coarse geology elevation delta and surface rock map to the topography grid.
+
+    Reprojects `delta_coarse_m` (`updated_elev - baseline_elev`) onto the
+    higher-resolution topography grid `(dst_height, dst_width)` using
+    `rasterio.warp.reproject` with `resampling_method`, and reprojects
+    `surface_rock_coarse` using `Resampling.nearest` so categorical rock codes
+    stay exact integers in `{0, 1, 2, 3, 4}`.
+
+    When `clamp_overshoot=True` (recommended for `"cubic"` and `"lanczos"`),
+    prevents Gibbs ringing and fake negative moats around uplifted ranges
+    without introducing blocky edges:
+        1. Compute the 3x3 local neighborhood minimum (`coarse_local_min`) and
+           maximum (`coarse_local_max`) of `delta_coarse_m` on the coarse grid
+           (edge-padded via `np.pad(..., mode="edge")` and sliding 3x3 slices,
+           requiring no external dependencies).
+        2. Reproject both `coarse_local_min` and `coarse_local_max` to
+           `dst_shape` with `Resampling.nearest`.
+        3. Clip `delta_upsampled = np.clip(delta_upsampled, local_min_up,
+           local_max_up)`.
+
+    This guarantees:
+        - Everywhere the coarse 3x3 neighborhood is `0` (untouched ocean floor
+          / lowlands), `delta_upsampled` is bit-for-bit `0.0`.
+        - Purely positive uplift never rings below `0.0`, while genuine
+          negative erosion deltas (`< 0.0`) are preserved intact.
+
+    ARGS:
+        delta_coarse_m (NDArray[np.float32]): 2D coarse elevation change
+            `updated_elev_m - baseline_elev_m` in meters.
+        surface_rock_coarse (NDArray[np.uint8]): 2D coarse surface rock codes
+            matching `delta_coarse_m.shape`.
+        src_crs (CRS): CRS of the coarse geology grid.
+        src_transform (object): Affine transform of the coarse geology grid.
+        dst_shape (tuple[int, int]): Target `(height, width)` of the topography
+            grid.
+        dst_crs (CRS): CRS of the target topography grid.
+        dst_transform (object): Affine transform of the target topography grid.
+        resampling_method (Literal["bilinear", "cubic", "lanczos"]):
+            Interpolation kernel used to upsample `delta_coarse_m`. Defaults to
+            `"cubic"`.
+        clamp_overshoot (bool): Whether to clamp `delta_upsampled` to the
+            nearest-upsampled 3x3 coarse local `[min, max]` bracket. Defaults
+            to `True`.
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.uint8]]:
+            `(delta_upsampled_m, surface_rock_upsampled)` arrays of shape
+            `dst_shape`.
+
+    RAISES:
+        ValueError: If input arrays are not 2D, shapes mismatch, `dst_shape`
+            has non-positive dimensions, or `resampling_method` is invalid.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate 2D shapes match, dst_shape dimensions > 0, and resampling_method in _TOPO_RESAMPLING_METHODS
+    ## 2. Map resampling_method -> rasterio.warp.Resampling (bilinear / cubic / lanczos)
+    ## 3. Allocate delta_upsampled = np.zeros(dst_shape, dtype=np.float32) and reproject delta_coarse_m
+    ##    with src_nodata=None, dst_nodata=None, resampling=resampling_enum
+    ## 4. If clamp_overshoot:
+    ##      - Pad delta_coarse_m by 1 px (mode="edge") and compute 3x3 window min & max
+    ##        (coarse_local_min, coarse_local_max) via vectorized 9-offset NumPy slicing
+    ##      - Reproject coarse_local_min and coarse_local_max to dst_shape with Resampling.nearest
+    ##      - delta_upsampled = np.clip(delta_upsampled, local_min_up, local_max_up).astype(np.float32)
+    ## 5. Allocate surface_rock_upsampled = np.zeros(dst_shape, dtype=np.uint8) and reproject
+    ##    surface_rock_coarse to dst_shape with Resampling.nearest
+    ## 6. Return (delta_upsampled, surface_rock_upsampled)
+    raise NotImplementedError
+
+
+def _synthesize_rock_micro_relief(
+    delta_upsampled_m: NDArray[np.float32],
+    surface_rock_upsampled: NDArray[np.uint8],
+    topo_transform: object,
+    seed: int,
+    amplitude_m: float = 180.0,
+    gate_delta_m: float = 250.0,
+    frequency: float = 4.0e-5,
+    octaves: int = 4,
+    lacunarity: float = 2.0,
+    gain: float = 0.5,
+    sharpness: float = 2.0,
+    rock_roughness_weights: Mapping[int, float] | None = None,
+    n_workers: int = 1,
+    tile_size: int = 512,
+) -> NDArray[np.float32]:
+    """
+    Synthesize high-frequency, rock-weighted micro-relief gated by geology change.
+
+    Adds fine sub-geology-pixel alpine cragginess exclusively where the geology
+    changed (`|delta_upsampled_m| > 0`), preserving 100% of untouched ocean
+    floor detail (`micro_relief == 0.0` wherever `delta_upsampled_m == 0.0`).
+
+    Formula per pixel `(y, x)`:
+        gate(y, x) = _smoothstep(0.0, gate_delta_m, abs(delta_upsampled_m[y, x]))
+        w_rock(y, x) = roughness_lut[surface_rock_upsampled[y, x]]
+        ridged(y, x) = ridged_multifractal(
+            grid_x, grid_y, seed,
+            frequency=frequency, octaves=octaves,
+            lacunarity=lacunarity, gain=gain, sharpness=sharpness,
+        )
+        micro_relief(y, x) = amplitude_m * gate * w_rock * (2.0 * ridged - 1.0)
+
+    Because `ridged_multifractal` is analytically bounded on `[0.0, 1.0]` and
+    coordinate-pure, `(2.0 * ridged - 1.0)` is centered on `[-1.0, 1.0]` so
+    mean mountain elevation does not drift systematically upward, and tiled
+    evaluation via `_tile_coordinate_grid` + `ThreadPoolExecutor(n_workers)` is
+    bit-for-bit tile-invariant and memory-safe.
+
+    Default rock roughness weights (`_DEFAULT_ROCK_ROUGHNESS_WEIGHTS`):
+        - `0` (Air): `0.0`
+        - `1` (Sedimentary): `0.45` (softer rolling hills & nappes)
+        - `2` (Metamorphic): `1.0` (craggy exposed crystalline cores)
+        - `3` (Volcanic): `0.85` (sharp volcanic terrain)
+        - `4` (Regolith): `0.20` (smooth talus aprons)
+
+    ARGS:
+        delta_upsampled_m (NDArray[np.float32]): 2D upsampled elevation change
+            in meters on the topography grid.
+        surface_rock_upsampled (NDArray[np.uint8]): 2D upsampled surface rock
+            codes matching `delta_upsampled_m.shape`.
+        topo_transform (object): North-up affine transform of the target
+            topography grid (`minx = transform.c`, `maxy = transform.f`,
+            `resolution = transform.a`, requiring square north-up pixels
+            `transform.a > 0`, `transform.e == -transform.a`, zero rotation).
+        seed (int): Random seed for deterministic `ridged_multifractal` noise.
+        amplitude_m (float): Maximum vertical micro-relief half-amplitude in
+            meters (`>= 0.0`). `0.0` disables micro-relief and returns zeros.
+            Defaults to `180.0`.
+        gate_delta_m (float): Elevation change threshold in meters (`> 0.0`) at
+            which the smoothstep gate reaches full amplitude `1.0`. Defaults to
+            `250.0`.
+        frequency (float): Base spatial frequency in cycles per meter (`> 0.0`)
+            for `ridged_multifractal` (default `4.0e-5` ≈ 25 km wavelength).
+            Defaults to `4.0e-5`.
+        octaves (int): Number of ridged multifractal octaves (`>= 1`). Defaults
+            to `4`.
+        lacunarity (float): Frequency multiplier per octave (`> 0.0`). Defaults
+            to `2.0`.
+        gain (float): Feedback crest weight per octave (`> 0.0`). Defaults to
+            `0.5`.
+        sharpness (float): Ridge crest sharpness exponent (`> 0.0`). Defaults
+            to `2.0`.
+        rock_roughness_weights (Mapping[int, float] | None): Optional mapping
+            from rock code (`0`–`4`) to non-negative roughness multiplier.
+            Missing codes default to `_DEFAULT_ROCK_ROUGHNESS_WEIGHTS`.
+            Defaults to `None`.
+        n_workers (int): Worker threads (`>= 1`) for tiled `ThreadPoolExecutor`
+            evaluation (`1` = sequential). Defaults to `1`.
+        tile_size (int): Tile edge length in pixels (`>= 1`). Defaults to
+            `512`.
+
+    RETURNS:
+        NDArray[np.float32]: Signed 2D micro-relief adjustment in meters of
+            shape `delta_upsampled_m.shape` (exact `0.0` where
+            `delta_upsampled_m == 0.0` or `amplitude_m == 0.0`).
+
+    RAISES:
+        ValueError: If array shapes mismatch or are not 2D, `amplitude_m < 0`,
+            `gate_delta_m <= 0`, noise/tiling parameters are invalid,
+            `topo_transform` is not north-up square pixels, or
+            `rock_roughness_weights` has unknown rock codes or negative values.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate 2D shapes match, amplitude_m >= 0, gate_delta_m > 0, frequency > 0,
+    ##    octaves >= 1, lacunarity > 0, gain > 0, sharpness > 0, n_workers >= 1, tile_size >= 1
+    ## 2. Validate topo_transform is north-up with square pixels (a > 0, e == -a, b == 0, d == 0)
+    ## 3. Build 5-element float32 lookup table roughness_lut from _DEFAULT_ROCK_ROUGHNESS_WEIGHTS
+    ##    merged with rock_roughness_weights (validate keys in _VALID_ROCK_TYPES and values >= 0.0)
+    ## 4. If amplitude_m == 0.0: return np.zeros(delta_upsampled_m.shape, dtype=np.float32)
+    ## 5. Partition (height, width) into tile_size x tile_size tiles (clipped at raster edges)
+    ## 6. For each tile (row0, row1, col0, col1) — skipping tiles where all abs(delta) == 0.0:
+    ##      - grid_x, grid_y = _tile_coordinate_grid(minx, maxy, resolution, row0, row1, col0, col1)
+    ##      - ridged = ridged_multifractal(grid_x, grid_y, seed, frequency=frequency, octaves=octaves,
+    ##                                     lacunarity=lacunarity, gain=gain, sharpness=sharpness)
+    ##      - gate = _smoothstep(0.0, gate_delta_m, np.abs(delta_tile))
+    ##      - w_rock = roughness_lut[np.clip(rock_tile, 0, 4)]
+    ##      - tile_relief = np.float32(amplitude_m) * gate * w_rock * (np.float32(2.0) * ridged - np.float32(1.0))
+    ## 7. Execute tiles sequentially (n_workers == 1) or via ThreadPoolExecutor(max_workers=n_workers),
+    ##    stitch into relief (float32), and return relief
+    raise NotImplementedError
+
+
+def update_topography(
+    base_topography_raster_path: str | Path,
+    baseline_geology_raster_path: str | Path,
+    updated_geology_raster_path: str | Path,
+    output_topography_raster_path: str | Path,
+    geology_z_resolution: int,
+    seed: int,
+    resampling_method: Literal["bilinear", "cubic", "lanczos"] = "cubic",
+    clamp_overshoot: bool = True,
+    micro_relief_amplitude_m: float = 180.0,
+    micro_relief_gate_delta_m: float = 250.0,
+    micro_relief_frequency: float = 4.0e-5,
+    micro_relief_octaves: int = 4,
+    micro_relief_lacunarity: float = 2.0,
+    micro_relief_gain: float = 0.5,
+    micro_relief_sharpness: float = 2.0,
+    rock_roughness_weights: Mapping[int, float] | None = None,
+    n_workers: int = 1,
+    tile_size: int = 512,
+) -> None:
+    """
+    Back-extract topography from an updated 3D geology raster and fuse with base topography.
+
+    Combines delta-reconstruction (Approach 1) with optional rock-weighted
+    micro-relief synthesis (Approach 2) so that:
+        - Untouched regions (`updated_geology == baseline_geology`) preserve
+          100% of the fine-resolution `base_topography_raster_path` detail
+          (e.g., `ocean_floor.tif` or a previous epoch's topography) with zero
+          blurring, zero seams, and zero `100 m` vertical quantization steps.
+        - Uplifted or eroded regions receive smooth, overshoot-clamped elevation
+          changes `delta = updated_surface - baseline_surface` upsampled from
+          the geology grid, plus optional high-frequency `ridged_multifractal`
+          micro-relief gated by `|delta|` and weighted by surface rock type
+          (craggy on exposed metamorphic/volcanic cores, softer on sedimentary
+          foothills/nappes, smooth on regolith aprons).
+
+    Multi-epoch compatible: pass `(ocean_floor.tif, base_geology.tif,
+    geology_epoch_1.tif)` for Epoch 1, and `(topography_epoch_1.tif,
+    geology_epoch_1.tif, geology_epoch_2.tif)` for Epoch 2.
+
+    WORKFLOW:
+        1. Extract 2D baseline surface elevation from
+           `baseline_geology_raster_path` and updated surface elevation +
+           surface rock type from `updated_geology_raster_path`
+           (`_extract_geology_surface`), verifying identical shape, band count,
+           CRS, and affine transform between the two geology rasters.
+        2. Read `base_topography_raster_path` (`int16` band 1, CRS, transform,
+           optional `nodata` mask).
+        3. Compute `delta_coarse_m = updated_elev_m - baseline_elev_m` and
+           upsample both `delta_coarse_m` (with optional 3x3 local-bracket
+           overshoot clamping) and `surface_rock` onto the topography grid
+           (`_upsample_geology_delta`).
+        4. Synthesize gated rock-weighted micro-relief
+           (`_synthesize_rock_micro_relief`; skipped/zero when
+           `micro_relief_amplitude_m == 0.0`).
+        5. Combine `combined = base_topo.astype(float32) + delta_upsampled +
+           micro_relief`, clip to `int16` range `[-32768.0, 32767.0]`, round
+           with `np.rint`, cast to `int16` (preserving any original `nodata`
+           pixels untouched), and write single-band `int16` GeoTIFF to
+           `output_topography_raster_path`.
+
+    ARGS:
+        base_topography_raster_path (str | Path): Path to the high-resolution
+            `int16` base topography GeoTIFF (e.g., `ocean_floor.tif` or prior
+            epoch topography).
+        baseline_geology_raster_path (str | Path): Path to the 3D `uint8`
+            geology GeoTIFF corresponding to `base_topography_raster_path`
+            before the epoch's uplift/erosion.
+        updated_geology_raster_path (str | Path): Path to the 3D `uint8`
+            geology GeoTIFF after the epoch's uplift/erosion.
+        output_topography_raster_path (str | Path): Output path for the updated
+            high-resolution `int16` topography GeoTIFF.
+        geology_z_resolution (int): Vertical slice thickness of the geology
+            rasters in meters (`> 0`).
+        seed (int): Random seed for deterministic micro-relief noise synthesis.
+        resampling_method (Literal["bilinear", "cubic", "lanczos"]):
+            Interpolation kernel used to upsample the coarse geology elevation
+            delta onto the topography grid. Defaults to `"cubic"`.
+        clamp_overshoot (bool): Whether to clamp upsampled delta values to the
+            local 3x3 coarse `[min, max]` bracket to prevent ringing/moats.
+            Defaults to `True`.
+        micro_relief_amplitude_m (float): Peak vertical half-amplitude in
+            meters of rock-weighted micro-relief (`0.0` = pure delta
+            reconstruction, Approach 1 only). Defaults to `180.0`.
+        micro_relief_gate_delta_m (float): `|delta|` threshold in meters at
+            which the micro-relief smoothstep gate reaches `1.0`. Defaults to
+            `250.0`.
+        micro_relief_frequency (float): Base spatial frequency in cycles per
+            meter for `ridged_multifractal` micro-relief. Defaults to `4.0e-5`.
+        micro_relief_octaves (int): Number of octaves for micro-relief noise.
+            Defaults to `4`.
+        micro_relief_lacunarity (float): Frequency multiplier per micro-relief
+            octave. Defaults to `2.0`.
+        micro_relief_gain (float): Feedback crest weight per micro-relief
+            octave. Defaults to `0.5`.
+        micro_relief_sharpness (float): Crest sharpness exponent for
+            micro-relief ridges. Defaults to `2.0`.
+        rock_roughness_weights (Mapping[int, float] | None): Optional overrides
+            for per-rock roughness multipliers (`0`–`4`). Defaults to `None`
+            (`_DEFAULT_ROCK_ROUGHNESS_WEIGHTS`).
+        n_workers (int): Worker threads (`>= 1`) for tiled micro-relief
+            evaluation. Defaults to `1`.
+        tile_size (int): Tile edge length in pixels (`>= 1`) for tiled
+            micro-relief evaluation. Defaults to `512`.
+
+    RETURNS:
+        None: Writes the updated single-band `int16` GeoTIFF to
+            `output_topography_raster_path`, preserving the base topography's
+            extent, resolution, CRS, transform, and `nodata`.
+
+    RAISES:
+        FileNotFoundError: If any of the three input raster paths does not
+            exist.
+        ValueError: If `baseline_geology_raster_path` and
+            `updated_geology_raster_path` differ in shape, band count, CRS, or
+            transform; if `base_topography_raster_path` lacks a valid north-up
+            CRS/transform; or if any upsampling/micro-relief parameter fails
+            validation.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate all three input paths exist and geology_z_resolution > 0
+    ## 2. Extract baseline and updated coarse geology surfaces (top-down band scan, 2D peak RAM):
+    ##      base_elev_m, _base_rock, base_crs, base_transform, base_bands = _extract_geology_surface(
+    ##          baseline_geology_raster_path, geology_z_resolution
+    ##      )
+    ##      upd_elev_m, upd_rock, upd_crs, upd_transform, upd_bands = _extract_geology_surface(
+    ##          updated_geology_raster_path, geology_z_resolution
+    ##      )
+    ## 3. Verify baseline and updated geology match in shape, band count, CRS, and affine transform
+    ##    (else raise ValueError)
+    ## 4. Read base_topography_raster_path (band 1, height, width, crs, transform, nodata):
+    ##      - Validate topo CRS is present and transform is north-up square pixels
+    ##      - Record nodata_mask = (base_topo == nodata) if nodata is not None else None
+    ## 5. Compute delta_coarse_m = (upd_elev_m - base_elev_m).astype(np.float32)
+    ## 6. Upsample delta and surface rock to topography grid:
+    ##      delta_up_m, rock_up = _upsample_geology_delta(
+    ##          delta_coarse_m, upd_rock, upd_crs, upd_transform,
+    ##          (topo_height, topo_width), topo_crs, topo_transform,
+    ##          resampling_method=resampling_method,
+    ##          clamp_overshoot=clamp_overshoot,
+    ##      )
+    ## 7. Synthesize gated rock-weighted micro-relief:
+    ##      micro_relief_m = _synthesize_rock_micro_relief(
+    ##          delta_up_m, rock_up, topo_transform, seed,
+    ##          amplitude_m=micro_relief_amplitude_m,
+    ##          gate_delta_m=micro_relief_gate_delta_m,
+    ##          frequency=micro_relief_frequency,
+    ##          octaves=micro_relief_octaves,
+    ##          lacunarity=micro_relief_lacunarity,
+    ##          gain=micro_relief_gain,
+    ##          sharpness=micro_relief_sharpness,
+    ##          rock_roughness_weights=rock_roughness_weights,
+    ##          n_workers=n_workers,
+    ##          tile_size=tile_size,
+    ##      )
+    ## 8. Fuse and quantize to int16:
+    ##      combined = base_topo.astype(np.float32) + delta_up_m + micro_relief_m
+    ##      out_raster = np.rint(np.clip(combined, -32768.0, 32767.0)).astype(np.int16)
+    ##      If nodata_mask is not None: out_raster[nodata_mask] = nodata
+    ## 9. Ensure output directory exists and write single-band int16 GeoTIFF to
+    ##    output_topography_raster_path preserving topo CRS, transform, and nodata
