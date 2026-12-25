@@ -1,3 +1,37 @@
+
+# 2026-12-25-014
+Antigrav
+
+
+OK, parallelization decisions
+
+Right now we are doing pipeline develpment on a laptop, with downscaled resolutions.
+
+Our target might include increases of horizontal resolutions of the geology map up to 500m, which would give us about 15GB in the final "production rasters"
+
+When we do that we will have 2*32GB  AMD cards to run it, or we could commit up to 30 threads to the process
+
+So:
+1. Should we keep Numba all the way or
+2. Should we write Numba now, but write in a way that will allow a coding agent an easy amendment when we get closer to the actual run at higher resolution.
+
+Please provide advice.
+
+
+
+# 2026-12-25-013
+Antigrav
+
+
+Now please review the geology elevation plan outlined on lines 4187 - onwards of the phys_geo_sim_functions.py. Advise if you can identify a better algorithm or algorithms to achieve the same goal (including the evolution of nappes). We are looking for a degree of realism and emergent asymmetries. Piercing of the basement at points of high uplift and preservation of surface at low uplift and on nappes is important to us here.
+
+Ideally we would have the uplift happen over multiple steps that can run parallel with prospective erosion processes.
+
+In addition assess options for numba, parallelization and CuPy.
+
+Discussion only, no code.
+
+
 # 2026-12-25-012
 GROK
 

@@ -3,7 +3,7 @@
 ### IMPORTS ###
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal, cast
@@ -4188,67 +4188,677 @@ def draw_mountain_spines(
 ######################################################################################################
 
 
-def _draw_peak_locations ():
+def _build_spine_uplift_field(
+    spines: GeoDataFrame,
+    grid_shape: tuple[int, int],
+    geology_xy_resolution: int,
+    geology_bbox: tuple[float, float, float, float],
+    rng: np.random.Generator,
+    peak_spacing_m: float = 80_000.0,
+    peak_height_range_m: tuple[float, float] = (1_500.0, 6_500.0),
+    peak_height_decay_scale: float = 0.35,
+    generation_height_decay: float = 0.65,
+    saddle_decay_rate: float = 0.000015,
+    foreland_half_width_m: float = 65_000.0,
+    hinterland_half_width_m: float = 120_000.0,
+    vergence_column: str | None = None,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
     """
-    This helper function determines the location of peaks along the mountain spines based on the generated geometry.
+    Build a continuous asymmetric 2D uplift field and foreland vergence vectors.
+
+    Converts the epoch's multi-generation mountain spine network into a smooth,
+    continuous 2D orogenic uplift-amplitude grid `uplift_m` and a unit foreland
+    vergence vector field `(vergence_x, vergence_y)` aligned to the geology
+    `(height, width)` raster. All output fields stay strictly 2D `float32` (no
+    3D float coordinate arrays are ever materialized) so production 500 m grids
+    remain memory-safe.
+
+    Along each spine, mountain peaks are placed at ~`peak_spacing_m` intervals
+    with heights drawn from a decaying distribution on `peak_height_range_m`
+    (highest peaks rarest), scaled by both the spine's `uplift_strength` and
+    `generation_height_decay ** generation` (so canonical master chains carry
+    the highest peaks and outer foothill spurs remain low). Between adjacent
+    peaks along a spine, crest elevation decays into cols/saddles controlled by
+    `saddle_decay_rate`.
+
+    Each canonical master spine (`generation == 0`) is assigned a consistent
+    foreland vergence side (`+1` or `-1`, read from `vergence_column` if
+    provided or drawn deterministically from `rng`) and propagated to its
+    derived spurs. Cross-ridge influence decays asymmetrically—tighter and
+    steeper on the foreland thrust front (`foreland_half_width_m`), broader and
+    gentler on the hinterland back-slope (`hinterland_half_width_m`)—and
+    overlapping spines blend via smooth-maximum so intersecting ridges form
+    coherent massifs rather than isolated cones.
+
+    IMPLEMENTATION ARCHITECTURE:
+        - Raster evaluation delegates to a pure-array Numba leaf kernel
+          (`@njit(parallel=True)` with `prange` across `n_workers` threads)
+          taking only contiguous NumPy arrays of spine profile samples and
+          scalars (no GeoDataFrames or Shapely objects inside the kernel),
+          enabling a clean future GPU/ROCm swap without changing callers.
+        - Optional `(y, x)` spatial tiling (`tile_size`) processes chunks
+          independently using a halo of `max(foreland, hinterland)` cutoff
+          distance; `tile_size=None` evaluates the full grid in one pass.
 
     ARGS:
-        peak_frequency (float): Frequency of peaks along the spines (e.g., 0.1 for a peak every 10% of the spine length).
-        spine_geometry (LineString): The geometry of the mountain spine.
+        spines (GeoDataFrame): Epoch mountain spine network containing lineage
+            columns (`geometry`, `spine_id`, `parent_id`, `generation`,
+            `uplift_strength`, `spine_name`).
+        grid_shape (tuple[int, int]): Target `(height, width)` of the geology
+            raster in pixels.
+        geology_xy_resolution (int): Horizontal pixel size of the geology
+            raster in meters.
+        geology_bbox (tuple[float, float, float, float]): Geology raster extent
+            `(minx, miny, maxx, maxy)` in CRS meters.
+        rng (np.random.Generator): Seeded random generator for deterministic
+            peak allocation, heights, and default vergence sides.
+        peak_spacing_m (float): Nominal along-spine spacing in meters between
+            allocated peaks. Defaults to `80_000.0`.
+        peak_height_range_m (tuple[float, float]): `(min_m, max_m)` base total
+            uplift range for `generation == 0` master peaks before
+            `uplift_strength` scaling. Defaults to `(1_500.0, 6_500.0)`.
+        peak_height_decay_scale (float): Exponential decay scale on `[0, 1]`
+            controlling rarity of maximum peaks (smaller = rarer high peaks).
+            Defaults to `0.35`.
+        generation_height_decay (float): Multiplicative peak-height decay per
+            branch generation (`decay ** generation`). Defaults to `0.65`.
+        saddle_decay_rate (float): Along-spine exponential decay rate (per
+            meter) lowering crest height into cols/saddles between peaks.
+            Defaults to `0.000015`.
+        foreland_half_width_m (float): Cross-ridge decay half-width in meters
+            on the steeper foreland (thrust-front) side. Defaults to `65_000.0`.
+        hinterland_half_width_m (float): Cross-ridge decay half-width in meters
+            on the broader hinterland (back-slope) side. Defaults to
+            `120_000.0`.
+        vergence_column (str | None): Optional column name in `spines` giving
+            explicit foreland side (`+1` or `-1`) per master spine. Defaults to
+            `None` (deterministic random sign per master spine).
+        n_workers (int): Number of Numba CPU threads (`>= 1`) used by the leaf
+            kernel. Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked evaluation (`None` = single full-grid pass). Defaults
+            to `None`.
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+            `(uplift_m, vergence_x, vergence_y)` arrays of shape
+            `(height, width)` giving total epoch vertical uplift in meters and
+            local unit foreland-vergence direction vectors.
+
+    RAISES:
+        ValueError: If lineage columns are missing, `grid_shape` or resolution
+            is non-positive, `peak_height_range_m` is invalid, `n_workers < 1`,
+            `tile_size < 1` (when provided), or decay/width parameters are out
+            of bounds.
+
+    TESTS:
+        - None (visual test by the user)
     """
+    ## 1. Validate spines schema, grid_shape, resolution, bbox, n_workers, tile_size, and parameter bounds
+    ## 2. Assign foreland vergence sign (+1 / -1) per generation == 0 master spine
+    ##    (from vergence_column if provided, else rng) and inherit down each spine tree
+    ## 3. Sample peak locations along every spine at ~peak_spacing_m intervals;
+    ##    draw peak uplift from a decaying distribution on peak_height_range_m scaled by
+    ##    uplift_strength * (generation_height_decay ** generation)
+    ## 4. Pack dense along-spine profile samples into contiguous float32 NumPy arrays:
+    ##    sample_x, sample_y, sample_uplift_m, sample_nx, sample_ny
+    ## 5. Partition (height, width) into (y, x) tiles (single tile if tile_size is None)
+    ##    and filter spine samples per tile with a halo >= max(foreland, hinterland) cutoff
+    ## 6. Invoke pure-array @njit(parallel=True) leaf kernel over each tile (using n_workers threads)
+    ##    to compute asymmetric smooth-max uplift_m[y, x] and weighted unit (vergence_x, vergence_y)
+    ## 7. Return (uplift_m, vergence_x, vergence_y) as 2D float32 arrays
+    raise NotImplementedError
 
 
-
-def _draw_peak_altitudes ():
+def _build_nappe_displacement_field(
+    spines: GeoDataFrame,
+    vergence_x: NDArray[np.float32],
+    vergence_y: NDArray[np.float32],
+    grid_shape: tuple[int, int],
+    geology_xy_resolution: int,
+    geology_bbox: tuple[float, float, float, float],
+    rng: np.random.Generator,
+    nappe_offset_m: float = 90_000.0,
+    nappe_belt_width_m: float = 220_000.0,
+    nappe_wavelength_m: float = 55_000.0,
+    nappe_amplitude_m: float = 450.0,
+    nappe_shortening_m: float = 15_000.0,
+    nappe_asymmetry: float = 0.35,
+    nappe_perlin_frequency: float = 2.5e-6,
+    nappe_perlin_warp_m: float = 45_000.0,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
     """
-    This helper function assigns altitudes to the peaks based on a specified distribution.
-    This distribution likely follows some kind of statistical distribution (e.g., normal, log-normal) to simulate realistic mountain peak heights.
-    It needs to read spine geometry generational data: the further away from the original canonical spine the lower the peak altitude.
-    It also needs to read the spine_uplift from the original canonical spine to determine the maximum peak altitude.
+    Build the thin-skinned foreland fold-and-thrust (nappe) displacement field.
+
+    Computes 2D horizontal and vertical displacement arrays
+    `(nappe_ux_m, nappe_uy_m, nappe_uz_m)` applied **only above the basal
+    décollement surface** (typically the `-1,000` m basement–sediment contact)
+    in the foreland zone running parallel to canonical collision axes
+    (`generation == 0`). All fields remain strictly 2D `float32`.
+
+    Signed foreland distance from the master axes is warped by low-frequency 2D
+    Perlin noise (`perlin_noise_2d`) so nappe fold fronts curve into organic
+    salients and recesses. Within the foreland belt
+    `[nappe_offset_m, nappe_offset_m + nappe_belt_width_m]`, the cover buckles
+    into asymmetric parallel anticlines (`nappe_wavelength_m`,
+    `nappe_asymmetry`) whose amplitude tapers smoothly to zero at both belt
+    margins, coupled with lateral foreland thrust shortening
+    (`nappe_shortening_m`). Because deformation occurs strictly above the
+    décollement, metamorphic basement stays undeformed underneath and the
+    sedimentary cover is preserved and thickened across the nappe hills.
+
+    IMPLEMENTATION ARCHITECTURE:
+        - Distance-to-master and fold evaluation delegate to a pure-array Numba
+          leaf kernel (`@njit(parallel=True)` with `prange` across `n_workers`
+          threads) over contiguous master-spine sample arrays and Perlin tile
+          values, keeping backend code isolated from GeoDataFrame prep.
+        - Supports optional `(y, x)` spatial tiling (`tile_size`) with halo
+          `nappe_offset_m + nappe_belt_width_m + nappe_perlin_warp_m`.
 
     ARGS:
-        peak_altitude_distribution (callable): A function that returns a random altitude based on the desired distribution.
+        spines (GeoDataFrame): Epoch mountain spine network (uses
+            `generation == 0` master axes and their `uplift_strength`).
+        vergence_x (NDArray[np.float32]): 2D unit foreland-vergence x-component
+            of shape `(height, width)` from `_build_spine_uplift_field`.
+        vergence_y (NDArray[np.float32]): 2D unit foreland-vergence y-component
+            of shape `(height, width)` from `_build_spine_uplift_field`.
+        grid_shape (tuple[int, int]): Target `(height, width)` of the geology
+            raster in pixels.
+        geology_xy_resolution (int): Horizontal pixel size of the geology
+            raster in meters.
+        geology_bbox (tuple[float, float, float, float]): Geology raster extent
+            `(minx, miny, maxx, maxy)` in CRS meters.
+        rng (np.random.Generator): Seeded random generator for deterministic
+            Perlin phase and fold offsets.
+        nappe_offset_m (float): Distance in meters into the foreland from the
+            master axis where the nappe belt begins. Defaults to `90_000.0`.
+        nappe_belt_width_m (float): Width in meters of the foreland fold-and-
+            thrust belt. Defaults to `220_000.0`.
+        nappe_wavelength_m (float): Dominant spacing in meters between parallel
+            nappe anticline crests. Defaults to `55_000.0`.
+        nappe_amplitude_m (float): Peak vertical fold uplift in meters of the
+            nappe hills (scaled by master `uplift_strength` and envelope).
+            Defaults to `450.0`.
+        nappe_shortening_m (float): Maximum horizontal foreland overthrust
+            displacement in meters above the décollement. Defaults to
+            `15_000.0`.
+        nappe_asymmetry (float): Skew factor in `[0.0, 0.8]` steepening the
+            foreland-facing limb of each nappe anticline (`0.0` = symmetric
+            sine wave). Defaults to `0.35`.
+        nappe_perlin_frequency (float): Spatial frequency in cycles per meter
+            for warping nappe fronts into curved salients/recesses. Defaults to
+            `2.5e-6`.
+        nappe_perlin_warp_m (float): Maximum distance warp in meters applied to
+            foreland distance via Perlin noise. Defaults to `45_000.0`.
+        n_workers (int): Number of Numba CPU threads (`>= 1`) used by the leaf
+            kernel. Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked evaluation (`None` = single full-grid pass). Defaults
+            to `None`.
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+            `(nappe_ux_m, nappe_uy_m, nappe_uz_m)` arrays of shape
+            `(height, width)` giving total epoch horizontal and vertical nappe
+            displacements in meters above the décollement.
+
+    RAISES:
+        ValueError: If shapes mismatch, resolution/widths/wavelength are
+            non-positive, `nappe_amplitude_m < 0`, `nappe_shortening_m < 0`,
+            `nappe_asymmetry` is outside `[0.0, 0.8]`, `n_workers < 1`, or
+            `tile_size < 1` (when provided).
+
+    TESTS:
+        - None (visual test by the user)
     """
+    ## 1. Validate inputs, grid_shape, vergence array shapes, n_workers, tile_size, and nappe parameters
+    ## 2. Pack generation == 0 master spine samples (x, y, foreland_nx, foreland_ny, uplift_strength)
+    ##    into contiguous float32 NumPy arrays; draw deterministic perlin_seed from rng
+    ## 3. Partition (height, width) into (y, x) tiles (single tile if tile_size is None)
+    ##    and evaluate perlin_noise_2d per tile on tile coordinate grids
+    ## 4. Invoke pure-array @njit(parallel=True) leaf kernel (using n_workers threads) to compute:
+    ##      - signed foreland distance d_master(y, x) to nearest master axis
+    ##      - d_warped = d_master + (2 * perlin - 1) * nappe_perlin_warp_m
+    ##      - smooth belt envelope E(d_warped) in [0, 1] over [nappe_offset_m, nappe_offset_m + nappe_belt_width_m]
+    ##      - asymmetric wavy fold profile F(phase) = sin(phase + nappe_asymmetry * sin(phase)) remapped to [0, 1]
+    ##      - nappe_uz_m = E * nappe_amplitude_m * F
+    ##      - nappe_ux_m = E * nappe_shortening_m * vergence_x
+    ##      - nappe_uy_m = E * nappe_shortening_m * vergence_y
+    ## 5. Return (nappe_ux_m, nappe_uy_m, nappe_uz_m) as 2D float32 arrays
+    raise NotImplementedError
 
 
-def _push_single_peak ():
+def _advect_geology_step(
+    geology_volume: NDArray[np.uint8],
+    step_uplift_m: NDArray[np.float32],
+    vergence_x: NDArray[np.float32],
+    vergence_y: NDArray[np.float32],
+    step_nappe_ux_m: NDArray[np.float32],
+    step_nappe_uy_m: NDArray[np.float32],
+    step_nappe_uz_m: NDArray[np.float32],
+    geology_xy_resolution: int,
+    geology_z_resolution: int,
+    thrust_dip_deg: float = 35.0,
+    decollement_elevation_m: float = -1_000.0,
+    core_pierce_threshold_m: float = 2_500.0,
+    cover_thinning_factor: float = 0.35,
+    cumulative_uplift_m: NDArray[np.float32] | None = None,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> NDArray[np.uint8]:
     """
-    This function takes a point on the geology raster underneath a peak, starts at 5000m below datum (the bottom of the 3D geology raster) and pushes that pixel up until there is a pixel in the said column reaching the height of the peak.
-    As the drive up happens surrounding pixels are also uplifted and there is a chance that the steeper the mountain, the higher the chance that the pixel on top "rolls down" - hence simulating the breaking of the surface layers by lower geology being pushed from the bottom.
+    Apply one incremental 3D semi-Lagrangian backward-advection tectonic step.
+
+    Warps the `(n_z, height, width)` `uint8` geology volume deterministically
+    by tracing each output voxel `(z, y, x)` backward along the combined
+    deep-seated thrust-ramp and thin-skinned nappe displacement field to sample
+    its source rock code from `geology_volume`:
+        - Deep-seated orogenic uplift moves voxels upward by `du_z` and
+          laterally toward the foreland by `du_z / tan(thrust_dip_deg)` along
+          `(vergence_x, vergence_y)`, creating dipping thrust ramps and
+          asymmetric mountain cores.
+        - Above `core_pierce_threshold_m` (tracked via `cumulative_uplift_m`),
+          an optional vertical velocity gradient (`cover_thinning_factor`) lets
+          deep metamorphic basement rise slightly faster than the brittle
+          sedimentary roof, thinning and piercing the cover at high-uplift
+          cores while preserving cover on low-uplift spurs.
+        - Strictly above `decollement_elevation_m` (`z_m > decollement_elevation_m`),
+          the thin-skinned nappe displacement `(step_nappe_ux_m, step_nappe_uy_m,
+          step_nappe_uz_m)` is added so foreland sedimentary cover folds and
+          overthrusts without disturbing the metamorphic basement below.
+
+    Boundary conditions guarantee zero voids and crisp categorical rock codes:
+    source coordinates with `z_src < 0` sample metamorphic basement (`2`),
+    `z_src >= n_z` sample air (`0`), and horizontal indices clamp to grid
+    edges.
+
+    IMPLEMENTATION ARCHITECTURE:
+        - Delegates the inner `(z, y, x)` pull-warp to a pure-array Numba leaf
+          kernel (`@njit(parallel=True)` with `prange` across `y` rows on
+          `n_workers` threads) taking only contiguous NumPy arrays and scalars.
+        - Never materializes 3D `float32` coordinate or displacement arrays:
+          all input fields are 2D `float32` and `z`-dependent terms are
+          computed on the fly inside the kernel so 15 GB production volumes
+          require only the input/output `uint8` buffers.
+        - Supports optional `(y, x)` spatial tiling (`tile_size`) with a
+          horizontal halo derived from max per-step horizontal displacement so
+          500 m production runs can later stream across host RAM or split
+          across multiple GPUs without rewriting the algorithm.
 
     ARGS:
-        spine_location
-        [DISTANCE DISTRIBUTION PARAMETERS]
-        [NAPPE HEIGHT PARAMETERS]
+        geology_volume (NDArray[np.uint8]): Current 3D geology array of shape
+            `(n_z, height, width)`.
+        step_uplift_m (NDArray[np.float32]): Vertical orogenic uplift increment
+            in meters for this step, shape `(height, width)`.
+        vergence_x (NDArray[np.float32]): Unit foreland-vergence x-component,
+            shape `(height, width)`.
+        vergence_y (NDArray[np.float32]): Unit foreland-vergence y-component,
+            shape `(height, width)`.
+        step_nappe_ux_m (NDArray[np.float32]): Foreland nappe x-displacement
+            increment in meters (above décollement), shape `(height, width)`.
+        step_nappe_uy_m (NDArray[np.float32]): Foreland nappe y-displacement
+            increment in meters (above décollement), shape `(height, width)`.
+        step_nappe_uz_m (NDArray[np.float32]): Foreland nappe vertical uplift
+            increment in meters (above décollement), shape `(height, width)`.
+        geology_xy_resolution (int): Horizontal pixel size in meters.
+        geology_z_resolution (int): Vertical slice thickness in meters.
+        thrust_dip_deg (float): Dip angle in `(5.0, 90.0]` degrees of the
+            orogenic thrust ramp (`90.0` = purely vertical uplift, lower values
+            produce stronger asymmetric foreland overhang). Defaults to `35.0`.
+        decollement_elevation_m (float): Elevation in meters relative to datum
+            of the basal nappe detachment surface (typically `-1_000.0`).
+            Defaults to `-1_000.0`.
+        core_pierce_threshold_m (float): Cumulative uplift in meters above
+            which differential basement extrusion begins thinning the overlying
+            cover. Defaults to `2_500.0`.
+        cover_thinning_factor (float): Strength in `[0.0, 1.0)` of vertical
+            cover thinning above `core_pierce_threshold_m` (`0.0` disables
+            tectonic cover thinning, relying purely on erosion/talus for
+            unroofing). Defaults to `0.35`.
+        cumulative_uplift_m (NDArray[np.float32] | None): Optional cumulative
+            orogenic uplift array of shape `(height, width)` reached so far
+            across prior steps (used to trigger `core_pierce_threshold_m`).
+            Defaults to `None` (uses `step_uplift_m`).
+        n_workers (int): Number of Numba CPU threads (`>= 1`) used by the leaf
+            kernel. Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked haloed advection (`None` = single full-grid pass).
+            Defaults to `None`.
 
+    RETURNS:
+        NDArray[np.uint8]: Newly advected 3D geology volume of shape
+            `(n_z, height, width)` with rock codes in `{0, 1, 2, 3, 4}`.
+
+    RAISES:
+        ValueError: If `geology_volume` is not 3D, 2D field shapes do not match
+            `(height, width)`, resolutions are `<= 0`, `thrust_dip_deg` is
+            outside `(5.0, 90.0]`, `cover_thinning_factor` is outside
+            `[0.0, 1.0)`, `n_workers < 1`, or `tile_size < 1` (when provided).
+
+    TESTS:
+        - None (visual test by the user)
     """
+    ## 1. Validate 3D volume shape, matching 2D field shapes, resolutions, n_workers, tile_size,
+    ##    and dip/thinning bounds
+    ## 2. Allocate output array out_vol = np.empty_like(geology_volume) (no 3D float32 arrays)
+    ## 3. Compute thrust horizontal coupling ratio = 1.0 / tan(radians(thrust_dip_deg)),
+    ##    1D slice base elevations z_m[k] = k * geology_z_resolution - _GEOLOGY_DATUM_OFFSET_M,
+    ##    and tile halo_px = ceil(max_horizontal_displacement_m / geology_xy_resolution) + 1
+    ## 4. Partition (height, width) into (y, x) tiles (single tile if tile_size is None)
+    ## 5. For each tile (with read halo on geology_volume), invoke pure-array @njit(parallel=True)
+    ##    leaf kernel (configured for n_workers threads, prange over tile rows y):
+    ##      - For each output voxel (k, y, x):
+    ##          - Base thrust displacement from 2D fields:
+    ##              du_z = step_uplift_m[y, x]
+    ##              du_x = du_z * thrust_ratio * vergence_x[y, x]
+    ##              du_y = du_z * thrust_ratio * vergence_y[y, x]
+    ##          - If cover_thinning_factor > 0 and cumulative_uplift[y, x] > core_pierce_threshold_m
+    ##            and z_m[k] > decollement_elevation_m:
+    ##              apply on-the-fly depth-attenuated vertical velocity so deep basement rises faster
+    ##              than overlying cover, pinching out sedimentary rock over the highest uplift cores
+    ##          - If z_m[k] > decollement_elevation_m:
+    ##              add thin-skinned nappe displacement (step_nappe_ux_m, step_nappe_uy_m, step_nappe_uz_m)
+    ##          - Trace backward to source index:
+    ##              k_src = round(k - du_z / geology_z_resolution)
+    ##              y_src = clip(round(y - du_y / geology_xy_resolution), 0, height - 1)
+    ##              x_src = clip(round(x - du_x / geology_xy_resolution), 0, width - 1)
+    ##          - Sample with boundary conditions:
+    ##              if k_src < 0: out_vol[k, y, x] = _ROCK_METAMORPHIC (2)
+    ##              elif k_src >= n_z: out_vol[k, y, x] = _ROCK_AIR (0)
+    ##              else: out_vol[k, y, x] = geology_volume[k_src, y_src, x_src]
+    ## 6. Return out_vol
+    raise NotImplementedError
 
-def _elevate_nappe ():
+
+def _apply_talus_sloughing(
+    geology_volume: NDArray[np.uint8],
+    geology_xy_resolution: int,
+    geology_z_resolution: int,
+    critical_slope_deg: float = 32.0,
+    max_relaxation_passes: int = 3,
+    deposit_regolith: bool = True,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> NDArray[np.uint8]:
     """
-    The function simulates the secondary folding of the surface layers at a distance from the original point of collision.
-    It uplifts the surface layers (first 1000m) in long, soft, wavy hills that run parallel to the main compression axes.
-    The gap below is infilled with the material that is just below the material beinmg pushed up.
+    Relax over-steepened mountain flanks via critical-slope talus sloughing.
 
-    Nappe locvation is chosen by dropping a vector of a certain length at a distance drawn from a probability distribution from the original canonical spine location. 
-    """
+    Complements tectonic advection by stripping unstable top voxel(s) wherever
+    local surface slope exceeds `critical_slope_deg` and optionally depositing
+    slumped debris downslope as regolith (`4`). Steep high-uplift cores shed
+    their sedimentary cap down onto adjacent foothills—reinforcing natural
+    basement exposure on steep summits—while gentle low-uplift spurs and wavy
+    nappes remain below the critical angle and retain their original surface
+    cover intact.
 
-
-def elevate_geology ():
-    """
-    This function takes the generated mountain spines and their associated peak locations and altitudes, and modifies the underlying geology raster to reflect the uplift of the mountains.
-    The operations are parallelized, with multiple peaks being elevated at once. After elevation of the main ranges we elevate the nappes.
+    IMPLEMENTATION ARCHITECTURE:
+        - Extracts a 2D `int16` surface-top index map `top_k` (never allocates
+          3D float arrays) via a pure-array Numba leaf kernel (`@njit(parallel=True)`
+          with `prange` on `n_workers` threads).
+        - Runs deterministic double-buffered cellular relaxation sweeps in a
+          pure-array leaf kernel (halo width `max_relaxation_passes` when
+          `tile_size` is set) so future GPU/ROCm substitution is isolated to
+          the leaf kernel.
 
     ARGS:
-        
+        geology_volume (NDArray[np.uint8]): 3D geology array of shape
+            `(n_z, height, width)`.
+        geology_xy_resolution (int): Horizontal pixel size in meters.
+        geology_z_resolution (int): Vertical slice thickness in meters.
+        critical_slope_deg (float): Angle of repose / critical failure slope in
+            `(0.0, 90.0)` degrees above which surface voxels slough downhill.
+            Defaults to `32.0`.
+        max_relaxation_passes (int): Maximum cellular relaxation sweeps per
+            tectonic step (`>= 0`). `0` disables sloughing. Defaults to `3`.
+        deposit_regolith (bool): If `True`, slumped voxels are deposited on the
+            steepest downslope neighbor as regolith (`4`); if `False`, stripped
+            material is removed cleanly (mass-wasting export). Defaults to
+            `True`.
+        n_workers (int): Number of Numba CPU threads (`>= 1`) used by the leaf
+            kernels. Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked haloed relaxation (`None` = single full-grid pass).
+            Defaults to `None`.
+
+    RETURNS:
+        NDArray[np.uint8]: Updated 3D `uint8` geology volume of shape
+            `(n_z, height, width)`.
+
+    RAISES:
+        ValueError: If `geology_volume` is not 3D, resolutions are `<= 0`,
+            `critical_slope_deg` is outside `(0.0, 90.0)`,
+            `max_relaxation_passes < 0`, `n_workers < 1`, or `tile_size < 1`
+            (when provided).
+
+    TESTS:
+        - None (visual test by the user)
     """
-    ### READ GEOLOGY RASTER
+    ## 1. Validate volume dimensions, resolutions, critical_slope_deg, max_relaxation_passes,
+    ##    n_workers, and tile_size
+    ## 2. If max_relaxation_passes == 0: return geology_volume.copy()
+    ## 3. Compute max_dz_slices = floor((geology_xy_resolution * tan(radians(critical_slope_deg))) / geology_z_resolution)
+    ## 4. Extract 2D int16 surface-top z-index map top_k[y, x] via pure-array @njit(parallel=True) kernel
+    ##    (highest k with geology_volume[k, y, x] != 0, or -1 for all-air columns)
+    ## 5. Partition into (y, x) tiles with halo = max_relaxation_passes (single tile if tile_size is None)
+    ## 6. For _pass in range(max_relaxation_passes):
+    ##      - Run pure-array leaf kernel (n_workers threads) to find columns (y, x) whose height
+    ##        difference to their lowest 8-connected neighbor exceeds max_dz_slices
+    ##      - Strip top voxel(s) (set to _ROCK_AIR = 0) and decrement top_k[y, x]
+    ##      - If deposit_regolith: place _ROCK_REGOLITH (4) atop the steepest downslope neighbor
+    ##        (capped below n_z) and increment its top_k
+    ##      - Stop early if no column exceeded critical_slope_deg
+    ## 7. Return updated geology volume
+    raise NotImplementedError
 
-    ### READ the spines
 
-    ###  FIND and assess peak height
+def elevate_geology(
+    geology_input_raster_path: str | Path,
+    geology_output_raster_path: str | Path,
+    spine_gpkg_path: str | Path,
+    spine_layer_name: str,
+    spine_epoch: int,
+    geology_xy_resolution: int,
+    geology_z_resolution: int,
+    geology_bbox: tuple[float, float, float, float],
+    seed: int,
+    n_steps: int = 8,
+    peak_spacing_m: float = 80_000.0,
+    peak_height_range_m: tuple[float, float] = (1_500.0, 6_500.0),
+    peak_height_decay_scale: float = 0.35,
+    generation_height_decay: float = 0.65,
+    saddle_decay_rate: float = 0.000015,
+    foreland_half_width_m: float = 65_000.0,
+    hinterland_half_width_m: float = 120_000.0,
+    vergence_column: str | None = None,
+    thrust_dip_deg: float = 35.0,
+    decollement_elevation_m: float = -1_000.0,
+    core_pierce_threshold_m: float = 2_500.0,
+    cover_thinning_factor: float = 0.35,
+    nappe_offset_m: float = 90_000.0,
+    nappe_belt_width_m: float = 220_000.0,
+    nappe_wavelength_m: float = 55_000.0,
+    nappe_amplitude_m: float = 450.0,
+    nappe_shortening_m: float = 15_000.0,
+    nappe_asymmetry: float = 0.35,
+    nappe_perlin_frequency: float = 2.5e-6,
+    nappe_perlin_warp_m: float = 45_000.0,
+    critical_slope_deg: float = 32.0,
+    talus_relaxation_passes: int = 3,
+    deposit_regolith: bool = True,
+    erosion_step_fn: Callable[[NDArray[np.uint8], int, int], NDArray[np.uint8]]
+    | None = None,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> None:
+    """
+    Elevate the 3D geology volume for one orogenic epoch with nappes and erosion hooks.
 
-    ### ELEVATE PEAKS (RUN IN PARALLEL)
+    Orchestrates incremental 3D kinematic tectonic uplift and thin-skinned
+    foreland nappe folding over `n_steps` increments so prospective erosion
+    processes can run interleaved with uplift:
+        1. Read the input 3D `uint8` geology GeoTIFF and the epoch's mountain
+           spine network (`spine_layer_name`, filtered to `spine_epoch`).
+        2. Build the continuous asymmetric 2D orogenic uplift field and
+           foreland vergence vectors (`_build_spine_uplift_field`).
+        3. Build the 2D thin-skinned foreland nappe displacement field active
+           above `decollement_elevation_m` (`_build_nappe_displacement_field`).
+        4. Divide total epoch displacements across `n_steps` increments (with
+           sub-slice remainder tracking so small increments do not vanish under
+           integer z-slice rounding) and iterate:
+               a. Apply one 3D backward-advection step (`_advect_geology_step`).
+               b. Apply critical-slope talus sloughing (`_apply_talus_sloughing`).
+               c. If `erosion_step_fn` is provided, invoke
+                  `erosion_step_fn(geology_volume, step_index, n_steps)` so
+                  fluvial/hillslope unroofing evolves concurrently with uplift.
+        5. Write the updated 3D `uint8` geology GeoTIFF (preserving CRS and
+           transform) to `geology_output_raster_path`.
 
-    ### ELEVATE NAPPES (RUN IN PARALLEL)
+    EXECUTION & SCALING ARCHITECTURE:
+        - Uses pure-array Numba `@njit(parallel=True)` leaf kernels running
+          across `n_workers` CPU threads (e.g., `6` on a laptop, up to `30` on
+          a workstation), keeping kernel boundaries clean for any future
+          ROCm/GPU swap.
+        - Keeps all displacement/uplift fields strictly 2D `float32` (never
+          allocates 3D float arrays) so 500 m (~15 GB `uint8`) production grids
+          stay memory-safe.
+        - Supports optional `(y, x)` spatial tiling with halo (`tile_size`;
+          `None` = single pass on downscaled dev grids, or e.g. `1024`–`2048`
+          for 15 GB production / multi-GPU runs).
 
-    ###  WRITE GEOLOGY RASTER
+    ARGS:
+        geology_input_raster_path (str | Path): Path to the input 3D `uint8`
+            geology GeoTIFF raster.
+        geology_output_raster_path (str | Path): Path where the uplifted 3D
+            `uint8` geology GeoTIFF raster will be saved.
+        spine_gpkg_path (str | Path): Path to the GeoPackage containing the
+            generated multi-generation mountain spines.
+        spine_layer_name (str): Layer name inside `spine_gpkg_path` to read.
+        spine_epoch (int): Tectonic epoch filter (`uplift_epoch == spine_epoch`).
+        geology_xy_resolution (int): Horizontal pixel size in meters.
+        geology_z_resolution (int): Vertical slice thickness in meters.
+        geology_bbox (tuple[float, float, float, float]): Geology raster extent
+            `(minx, miny, maxx, maxy)` in CRS meters.
+        seed (int): Random seed for deterministic peak heights, vergence
+            defaults, and nappe Perlin warping.
+        n_steps (int): Number of incremental uplift steps (`>= 1`) over which
+            the epoch's total displacement is applied and interleaved with
+            talus/erosion. Defaults to `8`.
+        peak_spacing_m (float): Nominal along-spine spacing in meters between
+            peaks. Defaults to `80_000.0`.
+        peak_height_range_m (tuple[float, float]): `(min_m, max_m)` base master
+            peak uplift range before `uplift_strength` scaling. Defaults to
+            `(1_500.0, 6_500.0)`.
+        peak_height_decay_scale (float): Exponential decay scale on `[0, 1]`
+            controlling rarity of maximum peaks. Defaults to `0.35`.
+        generation_height_decay (float): Multiplicative peak-height decay per
+            branch generation. Defaults to `0.65`.
+        saddle_decay_rate (float): Along-spine exponential decay rate (per
+            meter) forming cols/saddles between peaks. Defaults to `0.000015`.
+        foreland_half_width_m (float): Cross-ridge decay half-width in meters
+            on the steeper foreland side. Defaults to `65_000.0`.
+        hinterland_half_width_m (float): Cross-ridge decay half-width in meters
+            on the broader hinterland side. Defaults to `120_000.0`.
+        vergence_column (str | None): Optional column in the spine layer giving
+            explicit foreland side (`+1` / `-1`) per master spine. Defaults to
+            `None`.
+        thrust_dip_deg (float): Dip angle in `(5.0, 90.0]` degrees of the
+            orogenic thrust ramp. Defaults to `35.0`.
+        decollement_elevation_m (float): Elevation in meters relative to datum
+            of the basal nappe detachment plane. Defaults to `-1_000.0`.
+        core_pierce_threshold_m (float): Cumulative uplift in meters above
+            which tectonic cover thinning begins. Defaults to `2_500.0`.
+        cover_thinning_factor (float): Vertical cover-thinning strength in
+            `[0.0, 1.0)` above `core_pierce_threshold_m`. Defaults to `0.35`.
+        nappe_offset_m (float): Foreland offset in meters from master axes
+            where the nappe belt begins. Defaults to `90_000.0`.
+        nappe_belt_width_m (float): Width in meters of the foreland nappe belt.
+            Defaults to `220_000.0`.
+        nappe_wavelength_m (float): Dominant spacing in meters between parallel
+            nappe anticline crests. Defaults to `55_000.0`.
+        nappe_amplitude_m (float): Peak vertical fold amplitude in meters of
+            the foreland nappes. Defaults to `450.0`.
+        nappe_shortening_m (float): Horizontal foreland overthrust shortening in
+            meters above the décollement. Defaults to `15_000.0`.
+        nappe_asymmetry (float): Foreland fold skew in `[0.0, 0.8]`. Defaults
+            to `0.35`.
+        nappe_perlin_frequency (float): Spatial frequency in cycles per meter
+            warping nappe fronts into salients/recesses. Defaults to `2.5e-6`.
+        nappe_perlin_warp_m (float): Maximum foreland distance warp in meters.
+            Defaults to `45_000.0`.
+        critical_slope_deg (float): Angle of repose in `(0.0, 90.0)` degrees
+            triggering talus sloughing. Defaults to `32.0`.
+        talus_relaxation_passes (int): Number of talus relaxation sweeps per
+            step (`0` disables sloughing). Defaults to `3`.
+        deposit_regolith (bool): Whether sloughed cover deposits downslope as
+            regolith (`4`). Defaults to `True`.
+        erosion_step_fn (Callable[[NDArray[np.uint8], int, int], NDArray[np.uint8]] | None):
+            Optional hook `(geology_volume, step_index, n_steps) ->
+            geology_volume` called after each tectonic step to interleave
+            prospective fluvial or glacial erosion with uplift. Defaults to
+            `None`.
+        n_workers (int): Number of Numba CPU threads (`>= 1`) passed to all
+            leaf kernels (e.g., `6` on laptop, up to `30` in production).
+            Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked haloed execution (`None` = single pass). Defaults to
+            `None`.
+
+    RETURNS:
+        None: Saves the updated 3D `uint8` geology GeoTIFF to
+            `geology_output_raster_path`.
+
+    RAISES:
+        FileNotFoundError: If `geology_input_raster_path` or `spine_gpkg_path`
+            does not exist.
+        ValueError: If `n_steps < 1`, `n_workers < 1`, `tile_size < 1` (when
+            provided), `spine_layer_name` is missing or empty, the geology
+            raster metadata mismatches `geology_xy_resolution` /
+            `geology_bbox`, or any uplift/nappe/sloughing parameter fails
+            validation.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate paths, n_steps >= 1, n_workers >= 1, tile_size, and wrapper arguments;
+    ##    configure numba.set_num_threads(n_workers) and initialize rng = np.random.default_rng(seed)
+    ## 2. Read 3D uint8 geology_volume (n_z, height, width), crs, and transform via rasterio
+    ## 3. Load and epoch-filter spine network from spine_gpkg_path (layer=spine_layer_name, uplift_epoch==spine_epoch),
+    ##    reprojecting to the geology CRS if needed
+    ## 4. Build total epoch 2D float32 displacement fields (never 3D float arrays):
+    ##      uplift_m, vergence_x, vergence_y = _build_spine_uplift_field(..., n_workers=n_workers, tile_size=tile_size)
+    ##      nappe_ux_m, nappe_uy_m, nappe_uz_m = _build_nappe_displacement_field(..., n_workers=n_workers, tile_size=tile_size)
+    ## 5. Initialize cumulative_uplift_m = np.zeros((height, width), dtype=np.float32)
+    ##    and per-step 2D float32 displacement increments (with sub-slice remainder accumulation
+    ##    so fractional z-slice increments carry across steps without vanishing):
+    ##      step_uplift = uplift_m / n_steps
+    ##      step_nappe = (nappe_ux_m / n_steps, nappe_uy_m / n_steps, nappe_uz_m / n_steps)
+    ## 6. For step_index in range(n_steps):
+    ##      - cumulative_uplift_m += step_uplift
+    ##      - geology_volume = _advect_geology_step(
+    ##            geology_volume, step_uplift, vergence_x, vergence_y,
+    ##            step_nappe_ux, step_nappe_uy, step_nappe_uz,
+    ##            geology_xy_resolution, geology_z_resolution,
+    ##            thrust_dip_deg=thrust_dip_deg,
+    ##            decollement_elevation_m=decollement_elevation_m,
+    ##            core_pierce_threshold_m=core_pierce_threshold_m,
+    ##            cover_thinning_factor=cover_thinning_factor,
+    ##            cumulative_uplift_m=cumulative_uplift_m,
+    ##            n_workers=n_workers,
+    ##            tile_size=tile_size,
+    ##        )
+    ##      - geology_volume = _apply_talus_sloughing(
+    ##            geology_volume, geology_xy_resolution, geology_z_resolution,
+    ##            critical_slope_deg=critical_slope_deg,
+    ##            max_relaxation_passes=talus_relaxation_passes,
+    ##            deposit_regolith=deposit_regolith,
+    ##            n_workers=n_workers,
+    ##            tile_size=tile_size,
+    ##        )
+    ##      - If erosion_step_fn is not None:
+    ##            geology_volume = erosion_step_fn(geology_volume, step_index, n_steps)
+    ## 7. Ensure output directory exists and write geology_volume as multi-band uint8 GeoTIFF
+    ##    to geology_output_raster_path preserving CRS and affine transform
