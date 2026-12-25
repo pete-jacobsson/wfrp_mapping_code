@@ -6,10 +6,10 @@ from pathlib import Path
 from typing import Any
 
 import geopandas as gpd  # type: ignore[import-untyped]
-import matplotlib.pyplot as plt  # type: ignore[import-untyped]
+import matplotlib.pyplot as plt
 import rasterio  # type: ignore[import-untyped]
-from geopandas import GeoDataFrame  # type: ignore[import-untyped]
-from matplotlib.patches import Patch  # type: ignore[import-untyped]
+from geopandas import GeoDataFrame
+from matplotlib.patches import Patch
 from pyproj import CRS
 
 
@@ -230,13 +230,32 @@ def visualize_topography(
             mask_names=mask_names,
             target_crs=raster_crs,
         )
-        _plot_vector_masks(ax, masks, mask_color=mask_color)
+        _plot_vector_masks(
+            ax,
+            masks,
+            mask_color=mask_color,
+            mask_alpha=1.0,
+        )
         legend_handles = []
         for index, (label, _gdf) in enumerate(masks):
             color = mask_color if isinstance(mask_color, str) else mask_color[index]
-            legend_handles.append(Patch(facecolor=color, edgecolor=color, label=label))
+            legend_handles.append(
+                Patch(
+                    facecolor=color,
+                    edgecolor=color,
+                    label=label,
+                    alpha=1.0,
+                )
+            )
         if legend_handles:
             ax.legend(handles=legend_handles, loc="lower right")
+
+    ax.set_xlim(extent[0], extent[1])
+    ax.set_ylim(extent[2], extent[3])
+    ax.set_autoscale_on(False)
+    for artist in (*ax.collections, *ax.patches, *ax.images, *ax.lines):
+        artist.set_clip_on(True)
+        artist.set_clip_path(ax.patch)
 
     if title is not None:
         ax.set_title(title)
