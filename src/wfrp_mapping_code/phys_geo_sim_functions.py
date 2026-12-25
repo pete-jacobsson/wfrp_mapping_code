@@ -2797,16 +2797,21 @@ def _seed_distances(length_m: float, spacing_m: float) -> list[float]:
 def _sample_corridor_attractors(
     corridor: BaseGeometry,
     master_union: BaseGeometry,
+    corridor_half_width_m: float,
     spacing_m: float,
     kill_radius_m: float,
     rng: np.random.Generator,
+    falloff_power: float = 1.5,
+    perlin_frequency: float = 3.0e-6,
+    perlin_floor: float = 0.25,
 ) -> list[tuple[float, float]]:
     minx, miny, maxx, maxy = corridor.bounds
     if maxx < minx or maxy < miny:
         return []
     xs = np.arange(minx, maxx + spacing_m, spacing_m)
     ys = np.arange(miny, maxy + spacing_m, spacing_m)
-    attractors: list[tuple[float, float]] = []
+    candidates: list[tuple[float, float]] = []
+    candidate_distances: list[float] = []
     jitter_scale = 0.45 * spacing_m
     for x_coord in xs:
         for y_coord in ys:
@@ -2815,10 +2820,48 @@ def _sample_corridor_attractors(
             point = Point(float(x_coord) + jitter_x, float(y_coord) + jitter_y)
             if not corridor.contains(point):
                 continue
-            if float(point.distance(master_union)) <= kill_radius_m:
+            distance = float(point.distance(master_union))
+            if distance <= kill_radius_m:
                 continue
-            attractors.append((float(point.x), float(point.y)))
-    return attractors
+            candidates.append((float(point.x), float(point.y)))
+            candidate_distances.append(distance)
+
+    if not candidates:
+        return []
+
+    n_candidates = len(candidates)
+    distances_arr = np.asarray(candidate_distances, dtype=np.float64)
+    if falloff_power == 0.0:
+        radial_weights = np.ones(n_candidates, dtype=np.float64)
+    else:
+        normalized = np.clip(
+            1.0 - distances_arr / corridor_half_width_m,
+            0.0,
+            1.0,
+        )
+        radial_weights = np.power(normalized, falloff_power)
+
+    if perlin_floor == 1.0:
+        perlin_weights = np.ones(n_candidates, dtype=np.float64)
+    else:
+        coords_arr = np.asarray(candidates, dtype=np.float64)
+        perlin_seed = int(rng.integers(0, 2**31 - 1))
+        perlin_x = (coords_arr[:, 0] * perlin_frequency).astype(np.float32)[None, :]
+        perlin_y = (coords_arr[:, 1] * perlin_frequency).astype(np.float32)[None, :]
+        perlin_vals = perlin_noise_2d(
+            perlin_x,
+            perlin_y,
+            perlin_seed,
+        )[0].astype(np.float64)
+        perlin_weights = perlin_floor + (1.0 - perlin_floor) * perlin_vals
+
+    keep_probs = radial_weights * perlin_weights
+    draws = rng.random(n_candidates)
+    return [
+        coord
+        for coord, keep in zip(candidates, draws < keep_probs, strict=True)
+        if bool(keep)
+    ]
 
 
 def _kill_consumed_attractors(
@@ -3202,6 +3245,9 @@ def _colonize_mountain_spines(
     rng: np.random.Generator,
     corridor_half_width_m: float = 250_000.0,
     attractor_spacing_m: float = 35_000.0,
+    attractor_falloff_power: float = 1.5,
+    attractor_perlin_frequency: float = 3.0e-6,
+    attractor_perlin_floor: float = 0.25,
     influence_radius_m: float = 180_000.0,
     kill_radius_m: float = 30_000.0,
     step_length_m: float = 20_000.0,
@@ -3218,11 +3264,14 @@ def _colonize_mountain_spines(
 
     Scatters attractor points inside an uplift corridor around the canonical
     master spines (`generation == 0`)—optionally excluding forbidden zones such
-    as ocean polygons—and iteratively grows ridge branches outward from seed
-    nodes sampled along the master spines. On each tick, every active attractor
-    pulls only its nearest ridge node within `influence_radius_m`, so competing
-    branches naturally curve away from each other, fill the mountain belt, and
-    terminate once attractors are consumed within `kill_radius_m`.
+    as ocean polygons—thinned by radial distance falloff from the master spines
+    and a low-frequency 2D Perlin density field (`perlin_noise_2d`) so mountain
+    belts taper naturally into outer foothills and form organic salients rather
+    than uniform-width bands. Iteratively grows ridge branches outward from
+    seed nodes sampled along the master spines; on each tick, every active
+    attractor pulls only its nearest ridge node within `influence_radius_m`, so
+    competing branches naturally curve away from each other, fill the mountain
+    belt, and terminate once attractors are consumed within `kill_radius_m`.
 
     After growth stops, the emergent node-edge tree is decomposed into branch
     `LineString`s, pruned below `min_spur_length_m`, and assigned hierarchical
@@ -3243,6 +3292,16 @@ def _colonize_mountain_spines(
         attractor_spacing_m (float): Nominal spacing in meters between jittered
             attractor points (smaller = denser, bushier ridge network).
             Defaults to `35_000.0`.
+        attractor_falloff_power (float): Exponent (`>= 0.0`) for radial
+            distance thinning `(1 - d / corridor_half_width_m) ** power`;
+            `0.0` disables radial decay, higher values concentrate spurs near
+            the master axis and taper outer foothills. Defaults to `1.5`.
+        attractor_perlin_frequency (float): Spatial frequency in cycles per
+            meter (`> 0.0`) for low-frequency Perlin clustering of attractors
+            into salients and massifs. Defaults to `3.0e-6`.
+        attractor_perlin_floor (float): Minimum multiplier in `[0.0, 1.0]` for
+            Perlin troughs (`floor + (1 - floor) * perlin`); `1.0` disables
+            Perlin modulation. Defaults to `0.25`.
         influence_radius_m (float): Maximum distance in meters at which an
             attractor can attract a ridge node (`> kill_radius_m`). Defaults to
             `180_000.0`.
@@ -3280,8 +3339,9 @@ def _colonize_mountain_spines(
         ValueError: If lineage columns are missing, distance/radius bounds are
             inconsistent (`kill_radius_m >= influence_radius_m`,
             `step_length_m <= 0`, `corridor_half_width_m <= 0`,
-            `attractor_spacing_m <= 0`), `max_steps < 1`, or
-            `max_generations < 1`.
+            `attractor_spacing_m <= 0`), `attractor_falloff_power < 0`,
+            `attractor_perlin_frequency <= 0`, `attractor_perlin_floor` is
+            outside `[0.0, 1.0]`, `max_steps < 1`, or `max_generations < 1`.
 
     TESTS:
         - None (visual test by the user)
@@ -3291,9 +3351,11 @@ def _colonize_mountain_spines(
     ##     corridor_half_width_m > 0, attractor_spacing_m > 0, max_steps >= 1, max_generations >= 1)
     ## 2. Build uplift corridor union around generation == 0 master spines buffered by corridor_half_width_m
     ##    (optionally weighted per spine by uplift_strength); subtract exclusion_mask_geoms if provided
-    ## 3. Sample jittered attractor points across the corridor at nominal spacing attractor_spacing_m:
+    ## 3. Sample jittered attractor points across the corridor at nominal spacing attractor_spacing_m,
+    ##    thinned by radial distance falloff and low-frequency Perlin density modulation:
     ##      - Generate grid over corridor bounds, add uniform jitter in [-0.45, 0.45] * spacing
     ##      - Filter to points strictly inside the corridor and farther than kill_radius_m from master spines
+    ##      - Keep each point with probability (1 - d / corridor_half_width_m)**falloff * (floor + (1 - floor) * perlin)
     ## 4. Seed initial graph nodes along every master spine at seed_node_spacing_m:
     ##      - Each seed node stores (xy, root_spine_id, parent_node_idx=-1, master_metadata)
     ##      - Initialize batched STRtree over existing master LineStrings + empty pending_segments list
@@ -3323,6 +3385,12 @@ def _colonize_mountain_spines(
         raise ValueError("corridor_half_width_m must be > 0")
     if attractor_spacing_m <= 0.0:
         raise ValueError("attractor_spacing_m must be > 0")
+    if attractor_falloff_power < 0.0:
+        raise ValueError("attractor_falloff_power must be >= 0")
+    if attractor_perlin_frequency <= 0.0:
+        raise ValueError("attractor_perlin_frequency must be > 0")
+    if attractor_perlin_floor < 0.0 or attractor_perlin_floor > 1.0:
+        raise ValueError("attractor_perlin_floor must be in [0.0, 1.0]")
     if kill_radius_m >= influence_radius_m:
         raise ValueError("kill_radius_m must be < influence_radius_m")
     if kill_radius_m < step_length_m:
@@ -3378,9 +3446,13 @@ def _colonize_mountain_spines(
     attractors = _sample_corridor_attractors(
         corridor,
         master_union,
+        corridor_half_width_m,
         attractor_spacing_m,
         kill_radius_m,
         rng,
+        falloff_power=attractor_falloff_power,
+        perlin_frequency=attractor_perlin_frequency,
+        perlin_floor=attractor_perlin_floor,
     )
 
     node_xy: list[tuple[float, float]] = []
@@ -3875,6 +3947,9 @@ def draw_mountain_spines(
     seed: int,
     corridor_half_width_m: float = 250_000.0,
     attractor_spacing_m: float = 35_000.0,
+    attractor_falloff_power: float = 1.5,
+    attractor_perlin_frequency: float = 3.0e-6,
+    attractor_perlin_floor: float = 0.25,
     influence_radius_m: float = 180_000.0,
     kill_radius_m: float = 30_000.0,
     step_length_m: float = 20_000.0,
@@ -3907,8 +3982,10 @@ def draw_mountain_spines(
            are discarded.
         3. Grow a non-overlapping branching ridge hierarchy outward from the
            canonical master spines via Space Colonization
-           (`_colonize_mountain_spines`), mapping inverted Horton–Strahler
-           order onto `generation` in `1..max_generations`.
+           (`_colonize_mountain_spines`), using radial distance falloff and
+           low-frequency Perlin density modulation on the attractor field and
+           mapping inverted Horton–Strahler order onto `generation` in
+           `1..max_generations`.
         4. Node all spines at child junctions (pinning endpoints and junctions)
            and apply collision-checked recursive multifractal midpoint
            displacement (`_displace_spines_midpoint`), giving every generation
@@ -3939,6 +4016,15 @@ def draw_mountain_spines(
         attractor_spacing_m (float): Nominal spacing in meters between jittered
             attractor points (smaller = denser branching). Defaults to
             `35_000.0`.
+        attractor_falloff_power (float): Exponent (`>= 0.0`) for radial
+            distance thinning `(1 - d / corridor_half_width_m) ** power`;
+            `0.0` disables radial decay. Defaults to `1.5`.
+        attractor_perlin_frequency (float): Spatial frequency in cycles per
+            meter (`> 0.0`) for low-frequency Perlin attractor clustering into
+            salients and massifs. Defaults to `3.0e-6`.
+        attractor_perlin_floor (float): Minimum multiplier in `[0.0, 1.0]` for
+            Perlin troughs; `1.0` disables Perlin modulation. Defaults to
+            `0.25`.
         influence_radius_m (float): Maximum distance in meters at which an
             attractor pulls a ridge node (`> kill_radius_m`). Defaults to
             `180_000.0`.
@@ -4062,6 +4148,9 @@ def draw_mountain_spines(
         rng=rng,
         corridor_half_width_m=corridor_half_width_m,
         attractor_spacing_m=attractor_spacing_m,
+        attractor_falloff_power=attractor_falloff_power,
+        attractor_perlin_frequency=attractor_perlin_frequency,
+        attractor_perlin_floor=attractor_perlin_floor,
         influence_radius_m=influence_radius_m,
         kill_radius_m=kill_radius_m,
         step_length_m=step_length_m,
@@ -4090,3 +4179,76 @@ def draw_mountain_spines(
     output_path = Path(spine_output_gpkg_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     spines.to_file(output_path, layer=output_layer, driver="GPKG")
+
+
+
+
+######################################################################################################
+##### ELEVATE GEOLOGY
+######################################################################################################
+
+
+def _draw_peak_locations ():
+    """
+    This helper function determines the location of peaks along the mountain spines based on the generated geometry.
+
+    ARGS:
+        peak_frequency (float): Frequency of peaks along the spines (e.g., 0.1 for a peak every 10% of the spine length).
+        spine_geometry (LineString): The geometry of the mountain spine.
+    """
+
+
+
+def _draw_peak_altitudes ():
+    """
+    This helper function assigns altitudes to the peaks based on a specified distribution.
+    This distribution likely follows some kind of statistical distribution (e.g., normal, log-normal) to simulate realistic mountain peak heights.
+    It needs to read spine geometry generational data: the further away from the original canonical spine the lower the peak altitude.
+    It also needs to read the spine_uplift from the original canonical spine to determine the maximum peak altitude.
+
+    ARGS:
+        peak_altitude_distribution (callable): A function that returns a random altitude based on the desired distribution.
+    """
+
+
+def _push_single_peak ():
+    """
+    This function takes a point on the geology raster underneath a peak, starts at 5000m below datum (the bottom of the 3D geology raster) and pushes that pixel up until there is a pixel in the said column reaching the height of the peak.
+    As the drive up happens surrounding pixels are also uplifted and there is a chance that the steeper the mountain, the higher the chance that the pixel on top "rolls down" - hence simulating the breaking of the surface layers by lower geology being pushed from the bottom.
+
+    ARGS:
+        spine_location
+        [DISTANCE DISTRIBUTION PARAMETERS]
+        [NAPPE HEIGHT PARAMETERS]
+
+    """
+
+def _elevate_nappe ():
+    """
+    The function simulates the secondary folding of the surface layers at a distance from the original point of collision.
+    It uplifts the surface layers (first 1000m) in long, soft, wavy hills that run parallel to the main compression axes.
+    The gap below is infilled with the material that is just below the material beinmg pushed up.
+
+    Nappe locvation is chosen by dropping a vector of a certain length at a distance drawn from a probability distribution from the original canonical spine location. 
+    """
+
+
+def elevate_geology ():
+    """
+    This function takes the generated mountain spines and their associated peak locations and altitudes, and modifies the underlying geology raster to reflect the uplift of the mountains.
+    The operations are parallelized, with multiple peaks being elevated at once. After elevation of the main ranges we elevate the nappes.
+
+    ARGS:
+        
+    """
+    ### READ GEOLOGY RASTER
+
+    ### READ the spines
+
+    ###  FIND and assess peak height
+
+    ### ELEVATE PEAKS (RUN IN PARALLEL)
+
+    ### ELEVATE NAPPES (RUN IN PARALLEL)
+
+    ###  WRITE GEOLOGY RASTER
