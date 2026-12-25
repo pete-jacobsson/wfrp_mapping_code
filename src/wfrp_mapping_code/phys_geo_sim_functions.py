@@ -12,6 +12,8 @@ from numpy.typing import NDArray
 from pyproj import CRS
 from rasterio.transform import from_origin  # type: ignore[import-untyped]
 
+#### CONSTANTS & utilities ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
 _PERM_CACHE: dict[int, NDArray[np.int32]] = {}
 _GRAD2: NDArray[np.float32] = np.array(
     [
@@ -170,6 +172,8 @@ def _tile_coordinate_grid(
     return grid_x.astype(np.float32), grid_y.astype(np.float32)
 
 
+
+#### Base topography (ancient seafloor) ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 def perlin_noise_2d(
     x: NDArray[np.float32],
     y: NDArray[np.float32],
@@ -1203,3 +1207,74 @@ def make_ocean_floor(
         transform=transform,
     ) as dataset:
         dataset.write(raster, 1)
+
+
+
+#### Base geology (ancient seafloor) ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+def make_base_geology(
+    base_geology_raster_path: str | Path,
+    base_topography_raster_path: str | Path,
+    base_geology_raster_crs: str | CRS,
+    base_geology_xy_raster_resolution: int,
+    base_geology_z_raster_resolution: int,
+    base_geology_raster_bbox: tuple[float, float, float, float],
+) -> None:
+    """
+    Create the base geology raster from the base topography raster.
+    3. Generate the base geology raster (make_base_geology)
+        3.1 Structure of the geology raster
+            * A three-dimensional raster where xy are horizontal directions (xy) and z is altitude
+            * The total height of the raster is 15,000m, with slice thickness determine by z resolution (e.g. z_resolution makes for slices where one slice is 100m thick)
+            * The 5,000m point corresponds to datum (zero) on the topography raster
+            * At base geology the individual pixels are set up as follows:
+                - Pixels at 1,000 - 5,000m below datum (first 4000m of geology): metamorphic rock
+                - Pixels at 0 - 1,000 m below datum (geology 4000 to 5000m): sedimentary rock
+                - Pixels at 0m above datum up to local altitude from the topography are sedimentary
+                - Pixels above tpography are empty (np.nan) reflecting that they are "air"
+            * The general coding of values of the raster is:
+                - 0 = air
+                - 1 = sedimentary
+                - 2 = metamorphic
+                - 3 = volcanic
+                - 4 = regolith
+            * We use unint 8
+        3.2 Derivation of the geology raster
+            * Downsize the topography raster to the geology_xy_res
+            * Write an all null 3D raster of the required dimensions
+            * Fill in the first two layers (metamorphic rock and sedimentary rock up to the topographic datum)
+            * Fill in sedimentary rock up to the heights indicated on the in-memory downsized topographic raster
+            * Sink raster to disk
+
+    ARGS:
+        base_geology_raster_path (str | Path): File path where the generated
+            base geology GeoTIFF raster will be saved as `uint8`.
+        base_topography_raster_path (str | Path): File path to the base topography raster.
+        base_geology_raster_crs (str | CRS): Coordinate reference system for the
+            output raster (e.g., WKT, EPSG string, or `pyproj.CRS`).
+        base_geology_xy_raster_resolution (int): Spatial resolution of the
+            raster in CRS units (typically meters) per pixel.
+        base_geology_z_raster_resolution (int): Vertical resolution of the
+            raster in CRS units (typically meters) per pixel.
+        base_geology_raster_bbox (tuple[float, float, float, float]): Bounding
+            box coordinates `(minx, miny, maxx, maxy)` for the raster extent.
+
+    RETURNS:
+        None: Saves the generated `uint8` raster to `base_geology_raster_path`.
+            Pixel values lie on a scale where 0=air, 1=sedimentary, 2=metamorphic, 3=volcanic, 4=regolith. 
+
+    """
+
+    ##base_geo_raster = _make_base_geology_blank(base_geology_xy_raster_resolution, base_geology_z_raster_resolution, base_geology_raster_bbox)
+
+    ##slice_1_dimensions = "CREATE a mask for the -5000 to -1000m slice (metamorphic rock)"   
+    ##base_geo_raster = _populate_base_geo(base_geo_raster, rock_type = 2, slice_dimensions = slice_1_dimensions)
+
+    ##slice_2_dimensions = "CREATE a mask for the -1000 to 0m slice (sedimentary rock)"
+    ##base_geo_raster = _populate_base_geo(base_geo_raster, rock_type = 1, slice_dimensions = slice_2_dimensions)
+
+    ###slice_3_dimensions = "CREATE a mask for the 0m to topography slice (sedimentary rock) using the _create_topography_mask function to create a mask for the topography"
+    ###base_geo_raster = _populate_base_geo(base_geo_raster, rock_type = 1, slice_dimensions = slice_3_dimensions)
+
+    ## Save to disk at uint8
+    ##base_geo_raster = base_geo_raster.astype(np.uint8)

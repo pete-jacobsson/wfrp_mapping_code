@@ -12,6 +12,7 @@ dependencies = [
     "geopandas>=1.2.1",
     "ipykernel>=7.4.0",
     "matplotlib>=3.11.2",
+    "numba>=0.68.1",
     "pyproj>=3.8.0",
     "rasterio>=1.5.2",
 ]
