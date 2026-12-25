@@ -1,6 +1,7 @@
 """Visualization functions for the WFRP physical geography mapping pipeline."""
 
 ### IMPORTS ###
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -301,7 +302,20 @@ def _extract_surface_geology(
     Tests:
         - None (visual test by the user)
     """
-    raise NotImplementedError
+    if geology_volume.ndim != 3 or geology_volume.shape[0] == 0:
+        raise ValueError("geology_volume must be a 3D array with at least one z-slice")
+
+    non_air = geology_volume != 0
+    has_rock = non_air.any(axis=0)
+    highest_from_top = non_air[::-1, :, :].argmax(axis=0)
+    z_index = geology_volume.shape[0] - 1 - highest_from_top
+    surface = np.take_along_axis(
+        geology_volume,
+        z_index[np.newaxis, :, :],
+        axis=0,
+    )[0]
+    surface = np.where(has_rock, surface, np.uint8(0))
+    return np.asarray(surface, dtype=np.uint8)
 
 
 def _extract_geology_slice(
@@ -337,7 +351,15 @@ def _extract_geology_slice(
     Tests:
         - None (visual test by the user)
     """
-    raise NotImplementedError
+    if geology_volume.ndim != 3:
+        raise ValueError("geology_volume must be a 3D array")
+    if z_resolution <= 0:
+        raise ValueError("z_resolution must be > 0")
+
+    slice_index = math.floor((elevation_m + datum_offset_m) / z_resolution)
+    if slice_index < 0 or slice_index >= geology_volume.shape[0]:
+        raise ValueError("elevation_m maps outside the geology volume")
+    return np.asarray(geology_volume[slice_index], dtype=np.uint8)
 
 
 def _build_geology_palette(
@@ -367,7 +389,30 @@ def _build_geology_palette(
     Tests:
         - None (visual test by the user)
     """
-    raise NotImplementedError
+    resolved_palette = _DEFAULT_GEOLOGY_PALETTE if palette is None else palette
+    if len(resolved_palette) == 0:
+        raise ValueError("palette must not be empty")
+
+    codes = sorted(resolved_palette)
+    if codes[0] < 0:
+        raise ValueError("palette rock codes must be non-negative")
+    if codes != list(range(codes[0], codes[-1] + 1)):
+        raise ValueError("palette rock codes must be contiguous")
+
+    colors = [resolved_palette[code][1] for code in codes]
+    cmap = ListedColormap(colors)
+    boundaries = np.arange(codes[0] - 0.5, codes[-1] + 1.0, 1.0)
+    norm = BoundaryNorm(boundaries, ncolors=cmap.N)
+    legend_handles = [
+        Patch(
+            facecolor=resolved_palette[code][1],
+            edgecolor=resolved_palette[code][1],
+            label=resolved_palette[code][0],
+            alpha=1.0,
+        )
+        for code in codes
+    ]
+    return cmap, norm, legend_handles
 
 
 def visualize_geology(
@@ -435,35 +480,101 @@ def visualize_geology(
     Tests:
         - None (visual test by the user)
     """
-    ## 1. Validate inputs (raster_path exists, z_resolution > 0, mask arg lengths match)
+    raster_file = Path(raster_path)
+    if not raster_file.exists():
+        raise FileNotFoundError(f"Raster file does not exist: {raster_file}")
+    if z_resolution <= 0:
+        raise ValueError("z_resolution must be > 0")
+    if mask_paths is not None:
+        if mask_layers is not None and len(mask_layers) != len(mask_paths):
+            raise ValueError("mask_layers length must match mask_paths")
+        if mask_names is not None and len(mask_names) != len(mask_paths):
+            raise ValueError("mask_names length must match mask_paths")
+        if not isinstance(mask_color, str) and len(mask_color) != len(mask_paths):
+            raise ValueError("mask_color sequence length must match mask_paths")
 
-    ## 2. Read 3D geology volume (n_z, height, width), extent, and CRS via rasterio
-    ##    volume = dataset.read()  # uint8, band-first (n_z, height, width)
+    with rasterio.open(raster_file) as dataset:
+        volume = np.asarray(dataset.read(), dtype=np.uint8)
+        extent = (
+            dataset.bounds.left,
+            dataset.bounds.right,
+            dataset.bounds.bottom,
+            dataset.bounds.top,
+        )
+        raster_crs = dataset.crs
 
-    ## 3. Derive the three 2D panels:
-    ##    surface_map = _extract_surface_geology(volume)
-    ##    datum_slice = _extract_geology_slice(volume, elevation_m=0.0, z_resolution=z_resolution)
-    ##    subsurface_slice = _extract_geology_slice(volume, elevation_m=-500.0, z_resolution=z_resolution)
+    surface_map = _extract_surface_geology(volume)
+    datum_slice = _extract_geology_slice(
+        volume,
+        elevation_m=0.0,
+        z_resolution=z_resolution,
+    )
+    subsurface_slice = _extract_geology_slice(
+        volume,
+        elevation_m=-500.0,
+        z_resolution=z_resolution,
+    )
+    cmap, norm, legend_handles = _build_geology_palette(palette)
 
-    ## 4. Build discrete tone-based color-blind friendly colormap, norm, and rock legend handles:
-    ##    cmap, norm, legend_handles = _build_geology_palette(palette)
+    masks: list[tuple[str, GeoDataFrame]] = []
+    if mask_paths is not None:
+        masks = _load_vector_masks(
+            mask_paths,
+            mask_layers=mask_layers,
+            mask_names=mask_names,
+            target_crs=raster_crs,
+        )
+        for index, (label, _gdf) in enumerate(masks):
+            color = mask_color if isinstance(mask_color, str) else mask_color[index]
+            legend_handles.append(
+                Patch(
+                    facecolor=color,
+                    edgecolor=color,
+                    label=label,
+                    alpha=1.0,
+                )
+            )
 
-    ## 5. If mask_paths is provided, load and align masks once via _load_vector_masks(..., target_crs=raster_crs)
-    ##    and append mask Patch handles to legend_handles
+    figure, axes = plt.subplots(1, 3, figsize=figsize, sharex=True, sharey=True)
+    panels = (
+        (axes[0], "Surface Geology", surface_map, True),
+        (axes[1], "Datum (0 m)", datum_slice, True),
+        (axes[2], "Subsurface (-500 m)", subsurface_slice, False),
+    )
+    for ax, panel_title, data_2d, apply_masks in panels:
+        ax.imshow(
+            data_2d,
+            cmap=cmap,
+            norm=norm,
+            extent=extent,
+            origin="upper",
+            interpolation="nearest",
+        )
+        if apply_masks and masks:
+            _plot_vector_masks(
+                ax,
+                masks,
+                mask_color=mask_color,
+                mask_alpha=1.0,
+            )
+        ax.set_xlim(extent[0], extent[1])
+        ax.set_ylim(extent[2], extent[3])
+        ax.set_autoscale_on(False)
+        for artist in (*ax.collections, *ax.patches, *ax.images, *ax.lines):
+            artist.set_clip_on(True)
+            artist.set_clip_path(ax.patch)
+        ax.set_title(panel_title)
+        ax.set_xlabel("Easting")
+    axes[0].set_ylabel("Northing")
 
-    ## 6. Create 1x3 horizontal subplot grid: fig, axes = plt.subplots(1, 3, figsize=figsize, sharex=True, sharey=True)
-    ##    panels = [
-    ##        ("Surface Geology", surface_map, True),
-    ##        ("Datum (0 m)", datum_slice, True),
-    ##        ("Subsurface (-500 m)", subsurface_slice, False),
-    ##    ]
-
-    ## 7. For each (ax, (panel_title, data_2d, apply_masks)):
-    ##    - ax.imshow(data_2d, cmap=cmap, norm=norm, extent=extent, origin="upper", interpolation="nearest")
-    ##    - If apply_masks and masks loaded:
-    ##        _plot_vector_masks(ax, masks, mask_color=mask_color, mask_alpha=1.0)
-    ##    - Set extent limits, disable autoscale, clip artists to ax.patch
-    ##    - Set panel_title and axis labels (Easting on all, Northing on leftmost panel)
-
-    ## 8. Attach a single shared figure-level legend (rock classes + mask labels) below or to the right of the panels
-    ##    Set optional fig.suptitle(title), apply layout adjustment, and call plt.show()
+    figure.legend(
+        handles=legend_handles,
+        loc="lower center",
+        ncol=min(len(legend_handles), 6),
+        bbox_to_anchor=(0.5, -0.02),
+    )
+    if title is not None:
+        figure.suptitle(title)
+    figure.tight_layout()
+    figure.subplots_adjust(bottom=0.22)
+    plt.show()
