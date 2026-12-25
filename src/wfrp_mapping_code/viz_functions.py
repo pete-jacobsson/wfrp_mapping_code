@@ -1,16 +1,28 @@
 """Visualization functions for the WFRP physical geography mapping pipeline."""
 
 ### IMPORTS ###
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import geopandas as gpd  # type: ignore[import-untyped]
 import matplotlib.pyplot as plt
+import numpy as np
 import rasterio  # type: ignore[import-untyped]
 from geopandas import GeoDataFrame
+from matplotlib.colors import BoundaryNorm, ListedColormap
 from matplotlib.patches import Patch
+from numpy.typing import NDArray
 from pyproj import CRS
+
+_GEOLOGY_DATUM_OFFSET_M = 5_000
+_DEFAULT_GEOLOGY_PALETTE: dict[int, tuple[str, str]] = {
+    0: ("Air", "#F2F2F2"),
+    1: ("Sedimentary", "#E6D59B"),
+    2: ("Metamorphic", "#8C6BB1"),
+    3: ("Volcanic", "#C84B31"),
+    4: ("Regolith", "#66A68D"),
+}
 
 
 def _load_vector_masks(
@@ -265,47 +277,193 @@ def visualize_topography(
     plt.show()
 
 
-def visualize_geology(
-    raster_path: str | Path,
-    mask_paths: Sequence[str | Path] | None = None,
-    mask_layers: Sequence[str | None] | None = None,
-    mask_names: Sequence[str] | None = None,
-    cmap: str = "tab20",
-    mask_color: str | Sequence[str] = "#3B4B59",
-    facet_by_band: bool = False,
-) -> None:
+def _extract_surface_geology(
+    geology_volume: NDArray[np.uint8],
+) -> NDArray[np.uint8]:
     """
-    Visualize a categorical/multi-layer geology raster with vector masks.
+    Derive the 2D surface geology map from a 3D geology volume.
 
-    Sparse placeholder sharing the same mask loading and plotting helpers
-    (`_load_vector_masks`, `_plot_vector_masks`) as `visualize_raster`. Differs
-    from `visualize_raster` in three main ways (to be expanded once geology
-    layers are defined):
-        - Discrete/categorical color scale for rock types instead of a
-          continuous topography gradient.
-        - Categorical legend (rock classes + mask labels) instead of a
-          continuous colorbar.
-        - Optional multi-panel faceting across geology bands/epochs.
+    For each `(y, x)` column in `geology_volume` (ordered from lowest z-slice
+    at index `0` to highest z-slice at index `n_z - 1`), selects the value of
+    the highest non-air (`!= 0`) voxel. Columns containing only air (`0`)
+    remain `0`.
 
     ARGS:
-        raster_path (str | Path): Path to the geology raster file to visualize.
-        mask_paths (Sequence[str | Path] | None): Optional sequence of vector
-            mask file paths to overlay on the raster. Defaults to `None`.
-        mask_layers (Sequence[str | None] | None): Optional layer names
-            corresponding to `mask_paths`. Defaults to `None`.
-        mask_names (Sequence[str] | None): Optional display labels for masks.
-            Defaults to `None`.
-        cmap (str): Discrete Matplotlib colormap name for rock-type classes.
-            Defaults to `"tab20"`.
-        mask_color (str | Sequence[str]): Separate color (or per-mask colors)
-            used to draw mask overlays. Defaults to dark steel-gray
-            (`"#3B4B59"`).
-        facet_by_band (bool): Whether to facet multi-band geology rasters into
-            separate subplots. Defaults to `False`.
+        geology_volume (NDArray[np.uint8]): 3D geology array of shape
+            `(n_z, height, width)` with rock-type codes `0`–`4`.
 
     RETURNS:
-        None: Displays the geology visualization in the Jupyter cell output.
+        NDArray[np.uint8]: 2D surface geology array of shape `(height, width)`.
+
+    RAISES:
+        ValueError: If `geology_volume` is not a 3D array or has zero z-slices.
 
     Tests:
         - None (visual test by the user)
     """
+    raise NotImplementedError
+
+
+def _extract_geology_slice(
+    geology_volume: NDArray[np.uint8],
+    elevation_m: float,
+    z_resolution: int,
+    datum_offset_m: int = _GEOLOGY_DATUM_OFFSET_M,
+) -> NDArray[np.uint8]:
+    """
+    Extract a single 2D horizontal slice at a given elevation relative to datum.
+
+    Converts `elevation_m` (where `0` m is the topographic datum and negative
+    values lie below datum) into a z-slice index using
+    `floor((elevation_m + datum_offset_m) / z_resolution)`.
+
+    ARGS:
+        geology_volume (NDArray[np.uint8]): 3D geology array of shape
+            `(n_z, height, width)`.
+        elevation_m (float): Target elevation in meters relative to datum
+            (e.g., `0.0` for datum, `-500.0` for 500 m below datum).
+        z_resolution (int): Vertical slice thickness in meters.
+        datum_offset_m (int): Height of datum above the base of the geology
+            volume in meters. Defaults to `5000`.
+
+    RETURNS:
+        NDArray[np.uint8]: 2D horizontal geology slice of shape
+            `(height, width)`.
+
+    RAISES:
+        ValueError: If `geology_volume` is not 3D, `z_resolution <= 0`, or the
+            requested `elevation_m` maps outside `[0, n_z - 1]`.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    raise NotImplementedError
+
+
+def _build_geology_palette(
+    palette: Mapping[int, tuple[str, str]] | None = None,
+) -> tuple[ListedColormap, BoundaryNorm, list[Patch]]:
+    """
+    Build a discrete colormap, norm, and legend patches for geology rock types.
+
+    Uses a tone-based, color-blind friendly discrete palette by default
+    (`_DEFAULT_GEOLOGY_PALETTE`) covering rock codes `0` (Air) through
+    `4` (Regolith), distinct from the dark steel-gray vector mask color.
+
+    ARGS:
+        palette (Mapping[int, tuple[str, str]] | None): Optional mapping from
+            integer rock code to `(label, hex_color)`. Defaults to
+            `_DEFAULT_GEOLOGY_PALETTE`.
+
+    RETURNS:
+        tuple[ListedColormap, BoundaryNorm, list[Patch]]: Discrete Matplotlib
+            colormap, boundary normalization aligning each integer code to its
+            color bin, and legend `Patch` handles for all rock classes.
+
+    RAISES:
+        ValueError: If `palette` is empty or contains non-contiguous/negative
+            rock codes.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    raise NotImplementedError
+
+
+def visualize_geology(
+    raster_path: str | Path,
+    z_resolution: int = 100,
+    mask_paths: Sequence[str | Path] | None = None,
+    mask_layers: Sequence[str | None] | None = None,
+    mask_names: Sequence[str] | None = None,
+    palette: Mapping[int, tuple[str, str]] | None = None,
+    mask_color: str | Sequence[str] = "#3B4B59",
+    title: str | None = None,
+    figsize: tuple[float, float] = (18.0, 6.0),
+) -> None:
+    """
+    Visualize a 3D geology raster across three horizontal panels with a shared legend.
+
+    Reads a multi-band `uint8` geology GeoTIFF of shape `(n_z, height, width)`
+    where bands are ordered bottom-to-top and datum (`0` m) sits at `5,000` m
+    above the base, then displays three horizontally arranged panels:
+        1. **Surface geology** — highest non-air (`!= 0`) rock code per pixel;
+           vector masks overlaid.
+        2. **Datum (`0` m)** — horizontal slice at topographic datum; vector
+           masks overlaid.
+        3. **Subsurface (`-500` m)** — horizontal slice 500 m below datum;
+           displayed unmasked.
+
+    Re-uses `_load_vector_masks` and `_plot_vector_masks` for consistent mask
+    handling across visualization functions, and renders all three panels with
+    a single shared figure-level legend using a tone-based, color-blind
+    friendly categorical palette.
+
+    ARGS:
+        raster_path (str | Path): Path to the 3D multi-band `uint8` geology
+            GeoTIFF raster.
+        z_resolution (int): Vertical slice thickness in meters used to index
+            elevation slices. Defaults to `100`.
+        mask_paths (Sequence[str | Path] | None): Optional sequence of vector
+            mask file paths (e.g., ocean polygon) to overlay on the surface and
+            datum panels only. Defaults to `None`.
+        mask_layers (Sequence[str | None] | None): Optional layer names
+            corresponding to `mask_paths` (for multi-layer GeoPackages).
+            Defaults to `None`.
+        mask_names (Sequence[str] | None): Optional display labels for masks in
+            the shared legend. Defaults to `None`.
+        palette (Mapping[int, tuple[str, str]] | None): Optional mapping of
+            rock code to `(label, hex_color)`. Defaults to the module's
+            tone-based color-blind friendly palette (`_DEFAULT_GEOLOGY_PALETTE`).
+        mask_color (str | Sequence[str]): Fill color (or per-mask colors) for
+            vector mask overlays on the surface and datum panels. Defaults to
+            dark steel-gray (`"#3B4B59"`).
+        title (str | None): Optional overall figure title (`suptitle`).
+            Defaults to `None`.
+        figsize (tuple[float, float]): Figure `(width, height)` in inches for
+            the 1×3 horizontal layout. Defaults to `(18.0, 6.0)`.
+
+    RETURNS:
+        None: Displays the 3-panel geology figure in the Jupyter cell output.
+
+    RAISES:
+        FileNotFoundError: If `raster_path` or any path in `mask_paths` does
+            not exist.
+        ValueError: If `z_resolution <= 0`, mask argument lengths mismatch, or
+            slice extraction fails.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    ## 1. Validate inputs (raster_path exists, z_resolution > 0, mask arg lengths match)
+
+    ## 2. Read 3D geology volume (n_z, height, width), extent, and CRS via rasterio
+    ##    volume = dataset.read()  # uint8, band-first (n_z, height, width)
+
+    ## 3. Derive the three 2D panels:
+    ##    surface_map = _extract_surface_geology(volume)
+    ##    datum_slice = _extract_geology_slice(volume, elevation_m=0.0, z_resolution=z_resolution)
+    ##    subsurface_slice = _extract_geology_slice(volume, elevation_m=-500.0, z_resolution=z_resolution)
+
+    ## 4. Build discrete tone-based color-blind friendly colormap, norm, and rock legend handles:
+    ##    cmap, norm, legend_handles = _build_geology_palette(palette)
+
+    ## 5. If mask_paths is provided, load and align masks once via _load_vector_masks(..., target_crs=raster_crs)
+    ##    and append mask Patch handles to legend_handles
+
+    ## 6. Create 1x3 horizontal subplot grid: fig, axes = plt.subplots(1, 3, figsize=figsize, sharex=True, sharey=True)
+    ##    panels = [
+    ##        ("Surface Geology", surface_map, True),
+    ##        ("Datum (0 m)", datum_slice, True),
+    ##        ("Subsurface (-500 m)", subsurface_slice, False),
+    ##    ]
+
+    ## 7. For each (ax, (panel_title, data_2d, apply_masks)):
+    ##    - ax.imshow(data_2d, cmap=cmap, norm=norm, extent=extent, origin="upper", interpolation="nearest")
+    ##    - If apply_masks and masks loaded:
+    ##        _plot_vector_masks(ax, masks, mask_color=mask_color, mask_alpha=1.0)
+    ##    - Set extent limits, disable autoscale, clip artists to ax.patch
+    ##    - Set panel_title and axis labels (Easting on all, Northing on leftmost panel)
+
+    ## 8. Attach a single shared figure-level legend (rock classes + mask labels) below or to the right of the panels
+    ##    Set optional fig.suptitle(title), apply layout adjustment, and call plt.show()

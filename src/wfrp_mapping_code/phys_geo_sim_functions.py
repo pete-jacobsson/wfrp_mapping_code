@@ -1215,7 +1215,10 @@ def make_ocean_floor(
 
 _GEOLOGY_TOTAL_HEIGHT_M = 15_000
 _GEOLOGY_DATUM_OFFSET_M = 5_000
+_GEOLOGY_SEDIMENT_THICKNESS_M = 1_000
 _VALID_ROCK_TYPES = frozenset({0, 1, 2, 3, 4})
+_ROCK_SEDIMENTARY = 1
+_ROCK_METAMORPHIC = 2
 
 
 def _make_base_geology_blank(
@@ -1371,6 +1374,27 @@ def _create_topography_mask(
     return (z_elevations >= np.float32(0.0)) & (z_elevations < topo_downsampled[None, :, :])
 
 
+def _slice_base_elevations(
+    n_z: int,
+    base_geology_z_raster_resolution: int,
+) -> NDArray[np.float32]:
+    return (
+        np.arange(n_z, dtype=np.float32)
+        * np.float32(base_geology_z_raster_resolution)
+        - np.float32(_GEOLOGY_DATUM_OFFSET_M)
+    )
+
+
+def _z_range_mask(
+    shape: tuple[int, int, int],
+    z_elevations: NDArray[np.float32],
+    z_min: float,
+    z_max: float,
+) -> NDArray[np.bool_]:
+    in_range = (z_elevations >= np.float32(z_min)) & (z_elevations < np.float32(z_max))
+    return np.broadcast_to(in_range[:, None, None], shape).copy()
+
+
 def make_base_geology(
     base_geology_raster_path: str | Path,
     base_topography_raster_path: str | Path,
@@ -1424,16 +1448,73 @@ def make_base_geology(
 
     """
 
-    ##base_geo_raster = _make_base_geology_blank(base_geology_xy_raster_resolution, base_geology_z_raster_resolution, base_geology_raster_bbox)
+    base_geo_raster = _make_base_geology_blank(
+        base_geology_xy_raster_resolution,
+        base_geology_z_raster_resolution,
+        base_geology_raster_bbox,
+    )
+    z_elevations = _slice_base_elevations(
+        base_geo_raster.shape[0],
+        base_geology_z_raster_resolution,
+    )
 
-    ##slice_1_dimensions = "CREATE a mask for the -5000 to -1000m slice (metamorphic rock)"   
-    ##base_geo_raster = _populate_base_geo(base_geo_raster, rock_type = 2, slice_dimensions = slice_1_dimensions)
+    slice_1_dimensions = _z_range_mask(
+        base_geo_raster.shape,
+        z_elevations,
+        -float(_GEOLOGY_DATUM_OFFSET_M),
+        -float(_GEOLOGY_SEDIMENT_THICKNESS_M),
+    )
+    base_geo_raster = _populate_base_geo(
+        base_geo_raster,
+        rock_type=_ROCK_METAMORPHIC,
+        slice_dimensions=slice_1_dimensions,
+    )
 
-    ##slice_2_dimensions = "CREATE a mask for the -1000 to 0m slice (sedimentary rock)"
-    ##base_geo_raster = _populate_base_geo(base_geo_raster, rock_type = 1, slice_dimensions = slice_2_dimensions)
+    slice_2_dimensions = _z_range_mask(
+        base_geo_raster.shape,
+        z_elevations,
+        -float(_GEOLOGY_SEDIMENT_THICKNESS_M),
+        0.0,
+    )
+    base_geo_raster = _populate_base_geo(
+        base_geo_raster,
+        rock_type=_ROCK_SEDIMENTARY,
+        slice_dimensions=slice_2_dimensions,
+    )
 
-    ###slice_3_dimensions = "CREATE a mask for the 0m to topography slice (sedimentary rock) using the _create_topography_mask function to create a mask for the topography"
-    ###base_geo_raster = _populate_base_geo(base_geo_raster, rock_type = 1, slice_dimensions = slice_3_dimensions)
+    slice_3_dimensions = _create_topography_mask(
+        base_topography_raster_path,
+        base_geology_raster_crs,
+        base_geology_xy_raster_resolution,
+        base_geology_z_raster_resolution,
+        base_geology_raster_bbox,
+    )
+    base_geo_raster = _populate_base_geo(
+        base_geo_raster,
+        rock_type=_ROCK_SEDIMENTARY,
+        slice_dimensions=slice_3_dimensions,
+    )
 
-    ## Save to disk at uint8
-    ##base_geo_raster = base_geo_raster.astype(np.uint8)
+    output_path = Path(base_geology_raster_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    minx, _miny, _maxx, maxy = base_geology_raster_bbox
+    crs = CRS.from_user_input(base_geology_raster_crs)
+    transform = from_origin(
+        minx,
+        maxy,
+        base_geology_xy_raster_resolution,
+        base_geology_xy_raster_resolution,
+    )
+    n_z, height, width = base_geo_raster.shape
+    with rasterio.open(
+        output_path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=n_z,
+        dtype="uint8",
+        crs=crs.to_wkt(),
+        transform=transform,
+    ) as dataset:
+        dataset.write(base_geo_raster.astype(np.uint8))

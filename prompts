@@ -1,3 +1,28 @@
+# 2026-12-25-005
+Antigrav
+
+Can you now please re-write the visualize_geology placoholder in viz_functions.py so that it matches the spec from the runner notebook (visualizes surface, datum and -500m). 
+
+The re-write includes:
+An update to the docstrings, defining (but not coding) any new helper functions, and writing the pseudocode for the visualization wrapper
+Re-use extant helper functions as far as possible
+Both the datum and the surface cells should be masked. The -500m should be unmasked.
+The display should use a single legend (use a tone-based color-blind friendly palette)
+The visualization cells shoul;d be arranged horizontally.
+
+
+
+
+# 2026-12-25-004
+
+Please review phys_geo_sim_functions.md for the make_base_geology wrapper and its helpers.
+Fix any errors you find in the helpers. 
+Then finish implementing the wrapper
+
+Then update the runner notebook (20261223_phys_geo_dev_runner) to run make_base_geology
+
+
+
 # 2026-12-25-003
 
 Please amend the visualize_topography function so that:
