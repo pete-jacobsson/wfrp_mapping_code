@@ -35,6 +35,7 @@
 
 ## Files and data
 - Work only inside /workspaces/wfrp_mapping_code. Do not read, write or delete anything outside it.
+    * EXCEPTION: iterative development runs for parameter fine tuning on dev notebooks is permissible.
 - Do not read, print or commit secrets: .env files, keys, credentials, tokens.
 - Do not modify raw input scans or source data. Write outputs to the designated output folder only.
 - Do not delete files without asking me first.
