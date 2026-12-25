@@ -3,9 +3,10 @@
 ### IMPORTS ###
 import itertools
 import math
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import geopandas as gpd  # type: ignore[import-untyped]
 import numpy as np
@@ -18,6 +19,7 @@ from rasterio.transform import from_origin  # type: ignore[import-untyped]
 from rasterio.warp import Resampling, reproject  # type: ignore[import-untyped]
 from shapely.geometry import LineString, Point  # type: ignore[import-untyped]
 from shapely.geometry.base import BaseGeometry  # type: ignore[import-untyped]
+from shapely.ops import unary_union  # type: ignore[import-untyped]
 from shapely.strtree import STRtree  # type: ignore[import-untyped]
 
 #### CONSTANTS & utilities ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -2772,6 +2774,1098 @@ def _break_spines(
     return GeoDataFrame(working, crs=spines.crs)
 
 
+def _branch_int(value: object) -> int:
+    return int(cast(int, value))
+
+
+def _branch_line(value: object) -> LineString:
+    return _as_linestring(value)
+
+
+def _seed_distances(length_m: float, spacing_m: float) -> list[float]:
+    if length_m <= 0.0:
+        return []
+    distances = [
+        float(distance)
+        for distance in np.arange(0.0, length_m, spacing_m)
+    ]
+    if not distances or length_m - distances[-1] > _SPINE_EPS_M:
+        distances.append(length_m)
+    return distances
+
+
+def _sample_corridor_attractors(
+    corridor: BaseGeometry,
+    master_union: BaseGeometry,
+    spacing_m: float,
+    kill_radius_m: float,
+    rng: np.random.Generator,
+) -> list[tuple[float, float]]:
+    minx, miny, maxx, maxy = corridor.bounds
+    if maxx < minx or maxy < miny:
+        return []
+    xs = np.arange(minx, maxx + spacing_m, spacing_m)
+    ys = np.arange(miny, maxy + spacing_m, spacing_m)
+    attractors: list[tuple[float, float]] = []
+    jitter_scale = 0.45 * spacing_m
+    for x_coord in xs:
+        for y_coord in ys:
+            jitter_x = float(rng.uniform(-jitter_scale, jitter_scale))
+            jitter_y = float(rng.uniform(-jitter_scale, jitter_scale))
+            point = Point(float(x_coord) + jitter_x, float(y_coord) + jitter_y)
+            if not corridor.contains(point):
+                continue
+            if float(point.distance(master_union)) <= kill_radius_m:
+                continue
+            attractors.append((float(point.x), float(point.y)))
+    return attractors
+
+
+def _kill_consumed_attractors(
+    attractors: list[tuple[float, float]],
+    node_xy: list[tuple[float, float]],
+    kill_radius_m: float,
+) -> list[tuple[float, float]]:
+    if not attractors or not node_xy:
+        return attractors
+    attractor_xy = np.asarray(attractors, dtype=np.float64)
+    nodes = np.asarray(node_xy, dtype=np.float64)
+    delta = attractor_xy[:, None, :] - nodes[None, :, :]
+    min_dist = np.sqrt(np.min(np.sum(delta * delta, axis=2), axis=1))
+    keep = min_dist > kill_radius_m
+    return [
+        (float(x_coord), float(y_coord))
+        for (x_coord, y_coord), kept in zip(attractors, keep, strict=True)
+        if bool(kept)
+    ]
+
+
+def _assign_attractor_pulls(
+    attractors: list[tuple[float, float]],
+    node_xy: list[tuple[float, float]],
+    influence_radius_m: float,
+) -> dict[int, list[tuple[float, float]]]:
+    if not attractors or not node_xy:
+        return {}
+    attractor_xy = np.asarray(attractors, dtype=np.float64)
+    nodes = np.asarray(node_xy, dtype=np.float64)
+    delta = attractor_xy[:, None, :] - nodes[None, :, :]
+    distances = np.sqrt(np.sum(delta * delta, axis=2))
+    nearest_idx = np.argmin(distances, axis=1)
+    nearest_dist = distances[np.arange(len(attractors)), nearest_idx]
+    pulls: dict[int, list[tuple[float, float]]] = {}
+    for attractor, node_idx, distance in zip(
+        attractors,
+        nearest_idx,
+        nearest_dist,
+        strict=True,
+    ):
+        if float(distance) <= influence_radius_m:
+            pulls.setdefault(int(node_idx), []).append(attractor)
+    return pulls
+
+
+def _mean_unit_direction(
+    node: tuple[float, float],
+    attractors: list[tuple[float, float]],
+) -> tuple[float, float] | None:
+    sum_x = 0.0
+    sum_y = 0.0
+    for attractor in attractors:
+        dx = attractor[0] - node[0]
+        dy = attractor[1] - node[1]
+        length = math.hypot(dx, dy)
+        if length <= _SPINE_EPS_M:
+            continue
+        sum_x += dx / length
+        sum_y += dy / length
+    magnitude = math.hypot(sum_x, sum_y)
+    if magnitude <= _SPINE_EPS_M:
+        return None
+    return (sum_x / magnitude, sum_y / magnitude)
+
+
+def _colonization_parent_geom(
+    node_idx: int,
+    node_xy: list[tuple[float, float]],
+    node_parent: list[int],
+    node_root: list[int],
+    master_geoms: dict[int, LineString],
+) -> LineString:
+    parent_idx = node_parent[node_idx]
+    if parent_idx < 0:
+        return master_geoms[node_root[node_idx]]
+    return LineString([node_xy[parent_idx], node_xy[node_idx]])
+
+
+def _intersection_is_shared_junction(
+    geom_a: LineString,
+    geom_b: LineString,
+) -> bool:
+    if geom_a.crosses(geom_b):
+        return False
+    inter = geom_a.intersection(geom_b)
+    if inter.is_empty:
+        return False
+    if inter.geom_type in {"LineString", "MultiLineString"}:
+        return False
+    points = _collect_points(inter)
+    if not points:
+        return False
+    ends_a = (Point(geom_a.coords[0]), Point(geom_a.coords[-1]))
+    ends_b = (Point(geom_b.coords[0]), Point(geom_b.coords[-1]))
+    for point in points:
+        near_a = min(float(point.distance(end)) for end in ends_a) <= _SPINE_EPS_M
+        near_b = min(float(point.distance(end)) for end in ends_b) <= _SPINE_EPS_M
+        if not (near_a and near_b):
+            return False
+    return True
+
+
+def _colonization_candidate_ok(
+    candidate: LineString,
+    parent_geom: LineString,
+    indexed_geoms: list[LineString],
+    spatial_index: STRtree,
+    pending_geoms: list[LineString],
+    min_clearance_m: float,
+) -> bool:
+    if candidate.is_empty or float(candidate.length) <= _SPINE_EPS_M:
+        return False
+    if not candidate.is_simple:
+        return False
+    if _parent_child_conflict(parent_geom, candidate):
+        return False
+    query_distance = max(min_clearance_m, _SPINE_EPS_M)
+    hit_idx = spatial_index.query(
+        candidate,
+        predicate="dwithin",
+        distance=query_distance,
+    )
+    neighbors = [indexed_geoms[int(index)] for index in hit_idx]
+    neighbors.extend(pending_geoms)
+    seen: set[int] = set()
+    for other in neighbors:
+        other_key = id(other)
+        if other_key in seen or other is parent_geom:
+            continue
+        seen.add(other_key)
+        if other.equals(parent_geom):
+            continue
+        if _intersection_is_shared_junction(candidate, other):
+            continue
+        if candidate.crosses(other):
+            return False
+        if float(candidate.distance(other)) < min_clearance_m:
+            return False
+    return True
+
+
+def _node_degree(
+    node_idx: int,
+    node_parent: list[int],
+    node_children: list[list[int]],
+) -> int:
+    degree = len(node_children[node_idx])
+    if node_parent[node_idx] >= 0:
+        degree += 1
+    return degree
+
+
+def _walk_branch_nodes(
+    start_idx: int,
+    next_idx: int,
+    node_parent: list[int],
+    node_children: list[list[int]],
+) -> list[int]:
+    chain = [start_idx, next_idx]
+    current = next_idx
+    while _node_degree(current, node_parent, node_children) == 2:
+        children = node_children[current]
+        if len(children) != 1:
+            break
+        current = children[0]
+        chain.append(current)
+    return chain
+
+
+def _extract_colonized_branches(
+    node_xy: list[tuple[float, float]],
+    node_parent: list[int],
+    node_root: list[int],
+    node_children: list[list[int]],
+    min_spur_length_m: float,
+) -> list[dict[str, object]]:
+    raw_branches: list[dict[str, object]] = []
+    next_branch_id = 0
+    start_nodes = [
+        node_idx
+        for node_idx in range(len(node_xy))
+        if node_children[node_idx]
+        and (
+            node_parent[node_idx] < 0
+            or _node_degree(node_idx, node_parent, node_children) != 2
+        )
+    ]
+    branch_ending_at: dict[int, int] = {}
+    for start_idx in start_nodes:
+        for child_idx in node_children[start_idx]:
+            chain = _walk_branch_nodes(
+                start_idx,
+                child_idx,
+                node_parent,
+                node_children,
+            )
+            geom = LineString([node_xy[node_idx] for node_idx in chain])
+            if float(geom.length) <= _SPINE_EPS_M:
+                continue
+            raw_branches.append(
+                {
+                    "branch_id": next_branch_id,
+                    "start_idx": start_idx,
+                    "end_idx": chain[-1],
+                    "root_spine_id": node_root[start_idx],
+                    "geometry": geom,
+                    "parent_branch_id": None,
+                }
+            )
+            branch_ending_at[chain[-1]] = next_branch_id
+            next_branch_id += 1
+
+    for branch in raw_branches:
+        start_idx = _branch_int(branch["start_idx"])
+        if node_parent[start_idx] >= 0:
+            branch["parent_branch_id"] = branch_ending_at.get(start_idx)
+
+    changed = True
+    while changed:
+        changed = False
+        children_of: dict[int, list[int]] = {
+            _branch_int(branch["branch_id"]): [] for branch in raw_branches
+        }
+        for branch in raw_branches:
+            parent_branch_id = branch["parent_branch_id"]
+            if parent_branch_id is not None:
+                children_of[_branch_int(parent_branch_id)].append(
+                    _branch_int(branch["branch_id"])
+                )
+        survivors: list[dict[str, object]] = []
+        for branch in raw_branches:
+            branch_id = _branch_int(branch["branch_id"])
+            geom = _branch_line(branch["geometry"])
+            is_terminal = not children_of[branch_id]
+            if is_terminal and float(geom.length) < min_spur_length_m:
+                changed = True
+                continue
+            survivors.append(branch)
+        raw_branches = survivors
+
+    if not raw_branches:
+        return []
+
+    # Re-collapse any degree-2 joints left by pruning.
+    by_id = {
+        _branch_int(branch["branch_id"]): branch for branch in raw_branches
+    }
+    children_of = {branch_id: [] for branch_id in by_id}
+    for branch in raw_branches:
+        parent_branch_id = branch["parent_branch_id"]
+        if (
+            parent_branch_id is not None
+            and _branch_int(parent_branch_id) in by_id
+        ):
+            children_of[_branch_int(parent_branch_id)].append(
+                _branch_int(branch["branch_id"])
+            )
+        elif parent_branch_id is not None:
+            branch["parent_branch_id"] = None
+
+    collapsed: list[dict[str, object]] = []
+    consumed: set[int] = set()
+
+    def _collapse_from(branch_id: int) -> dict[str, object]:
+        branch = by_id[branch_id]
+        coords = _line_coords(_branch_line(branch["geometry"]))
+        current_id = branch_id
+        while len(children_of[current_id]) == 1:
+            child_id = children_of[current_id][0]
+            child_coords = _line_coords(_branch_line(by_id[child_id]["geometry"]))
+            coords.extend(child_coords[1:])
+            consumed.add(child_id)
+            current_id = child_id
+        collapsed_branch = dict(branch)
+        collapsed_branch["geometry"] = LineString(coords)
+        collapsed_branch["end_idx"] = by_id[current_id]["end_idx"]
+        collapsed_branch["child_source_id"] = current_id
+        return collapsed_branch
+
+    roots = [
+        _branch_int(branch["branch_id"])
+        for branch in raw_branches
+        if branch["parent_branch_id"] is None
+    ]
+    queue = list(roots)
+    collapsed_by_source: dict[int, dict[str, object]] = {}
+    while queue:
+        branch_id = queue.pop(0)
+        if branch_id in consumed:
+            continue
+        collapsed_branch = _collapse_from(branch_id)
+        collapsed.append(collapsed_branch)
+        collapsed_by_source[branch_id] = collapsed_branch
+        source_id = _branch_int(collapsed_branch["child_source_id"])
+        queue.extend(children_of[source_id])
+
+    for collapsed_branch in collapsed:
+        parent_branch_id = collapsed_branch["parent_branch_id"]
+        if parent_branch_id is None:
+            continue
+        parent_source = _branch_int(parent_branch_id)
+        while parent_source in consumed:
+            parent_branch = by_id[parent_source]
+            ancestor = parent_branch["parent_branch_id"]
+            if ancestor is None:
+                break
+            parent_source = _branch_int(ancestor)
+        if parent_source in collapsed_by_source:
+            collapsed_branch["parent_branch_id"] = parent_source
+        else:
+            collapsed_branch["parent_branch_id"] = None
+
+    children_collapsed: dict[int, list[int]] = {
+        _branch_int(branch["branch_id"]): [] for branch in collapsed
+    }
+    for branch in collapsed:
+        parent_branch_id = branch["parent_branch_id"]
+        if parent_branch_id is not None:
+            children_collapsed[_branch_int(parent_branch_id)].append(
+                _branch_int(branch["branch_id"])
+            )
+
+    strahler: dict[int, int] = {}
+
+    def _assign_strahler(branch_id: int) -> int:
+        child_ids = children_collapsed[branch_id]
+        if not child_ids:
+            strahler[branch_id] = 1
+            return 1
+        child_orders = [_assign_strahler(child_id) for child_id in child_ids]
+        highest = max(child_orders)
+        if child_orders.count(highest) >= 2:
+            strahler[branch_id] = highest + 1
+        else:
+            strahler[branch_id] = highest
+        return strahler[branch_id]
+
+    for branch in collapsed:
+        if branch["parent_branch_id"] is None:
+            _assign_strahler(_branch_int(branch["branch_id"]))
+    for branch in collapsed:
+        branch["strahler"] = strahler[_branch_int(branch["branch_id"])]
+
+    # Stable outward order so parent ids are assigned before children.
+    ordered: list[dict[str, object]] = []
+    remaining = {
+        _branch_int(branch["branch_id"]): branch for branch in collapsed
+    }
+    ready = [
+        branch
+        for branch in collapsed
+        if branch["parent_branch_id"] is None
+    ]
+    while ready:
+        branch = ready.pop(0)
+        ordered.append(branch)
+        remaining.pop(_branch_int(branch["branch_id"]), None)
+        ready.extend(
+            remaining[child_id]
+            for child_id in children_collapsed[_branch_int(branch["branch_id"])]
+            if child_id in remaining
+        )
+    return ordered
+
+
+def _map_inverted_strahler(
+    order: int,
+    order_max: int,
+    max_generations: int,
+) -> int:
+    if max_generations <= 1 or order_max <= 1:
+        return 1
+    scaled = (order_max - order) / (order_max - 1)
+    generation = 1 + int(scaled * (max_generations - 1) + 0.5)
+    return min(max_generations, max(1, generation))
+
+
+def _colonize_mountain_spines(
+    spines: GeoDataFrame,
+    rng: np.random.Generator,
+    corridor_half_width_m: float = 250_000.0,
+    attractor_spacing_m: float = 35_000.0,
+    influence_radius_m: float = 180_000.0,
+    kill_radius_m: float = 30_000.0,
+    step_length_m: float = 20_000.0,
+    seed_node_spacing_m: float = 40_000.0,
+    max_steps: int = 200,
+    max_generations: int = 3,
+    min_spur_length_m: float = 15_000.0,
+    min_clearance_m: float = 4_000.0,
+    direction_jitter_deg: float = 8.0,
+    exclusion_mask_geoms: Sequence[BaseGeometry] | None = None,
+) -> GeoDataFrame:
+    """
+    Grow a non-overlapping branching mountain spine network via Space Colonization.
+
+    Scatters attractor points inside an uplift corridor around the canonical
+    master spines (`generation == 0`)—optionally excluding forbidden zones such
+    as ocean polygons—and iteratively grows ridge branches outward from seed
+    nodes sampled along the master spines. On each tick, every active attractor
+    pulls only its nearest ridge node within `influence_radius_m`, so competing
+    branches naturally curve away from each other, fill the mountain belt, and
+    terminate once attractors are consumed within `kill_radius_m`.
+
+    After growth stops, the emergent node-edge tree is decomposed into branch
+    `LineString`s, pruned below `min_spur_length_m`, and assigned hierarchical
+    `generation` values in `1..max_generations` by inverting Horton–Strahler
+    branch order (so major primary spurs receive `generation == 1` and the
+    finest outer foothills receive `generation == max_generations`). Uses pure
+    NumPy + Shapely `STRtree` (batched rebuilds every
+    `_STRTREE_REBUILD_BATCH_SIZE` segments) with no extra package dependencies.
+
+    ARGS:
+        spines (GeoDataFrame): Master spine network (`generation == 0`) loaded
+            by `_load_epoch_spines`.
+        rng (np.random.Generator): Seeded random generator passed from
+            `draw_mountain_spines` for deterministic reproducibility.
+        corridor_half_width_m (float): Maximum distance in meters from master
+            spines defining the attractor scattering belt (scales mountain-belt
+            width). Defaults to `250_000.0`.
+        attractor_spacing_m (float): Nominal spacing in meters between jittered
+            attractor points (smaller = denser, bushier ridge network).
+            Defaults to `35_000.0`.
+        influence_radius_m (float): Maximum distance in meters at which an
+            attractor can attract a ridge node (`> kill_radius_m`). Defaults to
+            `180_000.0`.
+        kill_radius_m (float): Distance in meters within which a ridge node
+            consumes and removes nearby attractors (`>= step_length_m`).
+            Defaults to `30_000.0`.
+        step_length_m (float): Growth increment in meters added per active node
+            on each colonization tick. Defaults to `20_000.0`.
+        seed_node_spacing_m (float): Arc-length spacing in meters for initial
+            seed nodes placed along each master spine. Defaults to `40_000.0`.
+        max_steps (int): Hard cap on colonization ticks to guarantee
+            termination. Defaults to `200`.
+        max_generations (int): Maximum derived generation depth (`>= 1`) mapped
+            from inverted Strahler branch order. Defaults to `3`.
+        min_spur_length_m (float): Minimum branch length in meters retained
+            after tree extraction; shorter terminal stubs are pruned. Defaults
+            to `15_000.0`.
+        min_clearance_m (float): Minimum separation in meters enforced between
+            newly grown segments and non-parent ridges. Defaults to `4_000.0`.
+        direction_jitter_deg (float): Small angular noise in degrees added to
+            each growth step for organic curvature. Defaults to `8.0`.
+        exclusion_mask_geoms (Sequence[BaseGeometry] | None): Optional polygons
+            (e.g., ocean masks) in the spine CRS where attractors are discarded
+            so spurs stop/curve short of coastlines. Defaults to `None`.
+
+    RETURNS:
+        GeoDataFrame: Multi-generation `LineString` spine network containing
+            the original `generation == 0` master spines plus colonized derived
+            branches (`generation` in `1..max_generations`) preserving the
+            standard lineage schema (`spine_id`, `parent_id`, `generation`,
+            `length_m`, `spine_name`, `uplift_epoch`, `uplift_strength`,
+            `geometry`).
+
+    RAISES:
+        ValueError: If lineage columns are missing, distance/radius bounds are
+            inconsistent (`kill_radius_m >= influence_radius_m`,
+            `step_length_m <= 0`, `corridor_half_width_m <= 0`,
+            `attractor_spacing_m <= 0`), `max_steps < 1`, or
+            `max_generations < 1`.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate lineage columns and geometric parameter bounds
+    ##    (0 < step_length_m <= kill_radius_m < influence_radius_m,
+    ##     corridor_half_width_m > 0, attractor_spacing_m > 0, max_steps >= 1, max_generations >= 1)
+    ## 2. Build uplift corridor union around generation == 0 master spines buffered by corridor_half_width_m
+    ##    (optionally weighted per spine by uplift_strength); subtract exclusion_mask_geoms if provided
+    ## 3. Sample jittered attractor points across the corridor at nominal spacing attractor_spacing_m:
+    ##      - Generate grid over corridor bounds, add uniform jitter in [-0.45, 0.45] * spacing
+    ##      - Filter to points strictly inside the corridor and farther than kill_radius_m from master spines
+    ## 4. Seed initial graph nodes along every master spine at seed_node_spacing_m:
+    ##      - Each seed node stores (xy, root_spine_id, parent_node_idx=-1, master_metadata)
+    ##      - Initialize batched STRtree over existing master LineStrings + empty pending_segments list
+    ## 5. Run space colonization loop for up to max_steps ticks (stopping early if no attractors remain
+    ##    or no node is pulled):
+    ##      a. Remove attractors within kill_radius_m of any existing ridge node (vectorized NumPy / STRtree)
+    ##      b. For each remaining attractor, find nearest ridge node within influence_radius_m
+    ##      c. For each pulled node, average unit vectors toward its assigned attractors,
+    ##         apply small random rotation in [-direction_jitter_deg, +direction_jitter_deg],
+    ##         and propose new_node = node_xy + step_length_m * unit_dir
+    ##      d. Reject proposed segment if it crosses or violates min_clearance_m against non-parent segments
+    ##         (checked via batched STRtree + pending_segments; rebuild STRtree every _STRTREE_REBUILD_BATCH_SIZE)
+    ##      e. Append accepted node & directed tree edge (parent_node -> child_node)
+    ## 6. Extract branch LineStrings from the directed node tree:
+    ##      - Collapse degree-2 chains between branch forks / tips into single LineStrings
+    ##      - Prune terminal stub branches shorter than min_spur_length_m
+    ##      - Compute Horton-Strahler order bottom-up from tips to master junctions, then map inverted order
+    ##        onto generation in 1..max_generations (largest/longest branches -> 1, finest tips -> max_generations)
+    ##      - Assign sequential spine_id, parent_id (parent branch or master spine_id), length_m,
+    ##        and inherit (spine_name, uplift_epoch, uplift_strength) from the root master spine
+    ## 7. Concatenate master spines with derived branch GeoDataFrame (preserving CRS) and return
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("spines are missing required lineage columns")
+    if step_length_m <= 0.0:
+        raise ValueError("step_length_m must be > 0")
+    if corridor_half_width_m <= 0.0:
+        raise ValueError("corridor_half_width_m must be > 0")
+    if attractor_spacing_m <= 0.0:
+        raise ValueError("attractor_spacing_m must be > 0")
+    if kill_radius_m >= influence_radius_m:
+        raise ValueError("kill_radius_m must be < influence_radius_m")
+    if kill_radius_m < step_length_m:
+        raise ValueError("kill_radius_m must be >= step_length_m")
+    if max_steps < 1:
+        raise ValueError("max_steps must be >= 1")
+    if max_generations < 1:
+        raise ValueError("max_generations must be >= 1")
+    if seed_node_spacing_m <= 0.0:
+        raise ValueError("seed_node_spacing_m must be > 0")
+    if min_spur_length_m < 0.0:
+        raise ValueError("min_spur_length_m must be >= 0")
+    if min_clearance_m < 0.0:
+        raise ValueError("min_clearance_m must be >= 0")
+
+    masters = spines[spines["generation"] == 0].copy().reset_index(drop=True)
+    if masters.empty:
+        return spines.copy()
+
+    master_ids = [int(spine_id) for spine_id in masters["spine_id"].tolist()]
+    master_geoms = {
+        int(row.spine_id): _as_linestring(row.geometry)
+        for row in masters.itertuples(index=False)
+    }
+    master_meta = {
+        int(row.spine_id): (
+            row.spine_name,
+            row.uplift_epoch,
+            row.uplift_strength,
+        )
+        for row in masters.itertuples(index=False)
+    }
+    master_union = unary_union(list(master_geoms.values()))
+    corridor: BaseGeometry = unary_union(
+        [
+            geom.buffer(corridor_half_width_m)
+            for geom in master_geoms.values()
+        ]
+    )
+    if exclusion_mask_geoms:
+        exclusion_union = unary_union(
+            [
+                geom
+                for geom in exclusion_mask_geoms
+                if geom is not None and not geom.is_empty
+            ]
+        )
+        if not exclusion_union.is_empty:
+            corridor = corridor.difference(exclusion_union)
+    if corridor.is_empty:
+        return masters
+
+    attractors = _sample_corridor_attractors(
+        corridor,
+        master_union,
+        attractor_spacing_m,
+        kill_radius_m,
+        rng,
+    )
+
+    node_xy: list[tuple[float, float]] = []
+    node_parent: list[int] = []
+    node_root: list[int] = []
+    node_children: list[list[int]] = []
+    for master_id in master_ids:
+        master_line = master_geoms[master_id]
+        for distance in _seed_distances(
+            float(master_line.length),
+            seed_node_spacing_m,
+        ):
+            point = master_line.interpolate(distance)
+            node_xy.append((float(point.x), float(point.y)))
+            node_parent.append(-1)
+            node_root.append(master_id)
+            node_children.append([])
+
+    grown_geoms: list[LineString] = []
+    grown_nodes: list[int] = []
+    indexed_geoms: list[LineString] = [
+        master_geoms[master_id] for master_id in master_ids
+    ]
+    spatial_index = STRtree(indexed_geoms)
+    pending_geoms: list[LineString] = []
+    pending_nodes: list[int] = []
+
+    for _step in range(max_steps):
+        if not attractors:
+            break
+        attractors = _kill_consumed_attractors(
+            attractors,
+            node_xy,
+            kill_radius_m,
+        )
+        if not attractors:
+            break
+        pulls = _assign_attractor_pulls(
+            attractors,
+            node_xy,
+            influence_radius_m,
+        )
+        if not pulls:
+            break
+
+        grew = False
+        for node_idx in sorted(pulls):
+            direction = _mean_unit_direction(node_xy[node_idx], pulls[node_idx])
+            if direction is None:
+                continue
+            jitter_deg = float(
+                rng.uniform(-direction_jitter_deg, direction_jitter_deg)
+            )
+            heading = math.atan2(direction[1], direction[0]) + math.radians(
+                jitter_deg
+            )
+            start_xy = node_xy[node_idx]
+            end_xy = (
+                start_xy[0] + step_length_m * math.cos(heading),
+                start_xy[1] + step_length_m * math.sin(heading),
+            )
+            candidate = LineString([start_xy, end_xy])
+            parent_geom = _colonization_parent_geom(
+                node_idx,
+                node_xy,
+                node_parent,
+                node_root,
+                master_geoms,
+            )
+            if not _colonization_candidate_ok(
+                candidate,
+                parent_geom,
+                indexed_geoms,
+                spatial_index,
+                pending_geoms,
+                min_clearance_m,
+            ):
+                continue
+            child_idx = len(node_xy)
+            node_xy.append(end_xy)
+            node_parent.append(node_idx)
+            node_root.append(node_root[node_idx])
+            node_children.append([])
+            node_children[node_idx].append(child_idx)
+            pending_geoms.append(candidate)
+            pending_nodes.append(child_idx)
+            grew = True
+            if len(pending_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+                indexed_geoms.extend(pending_geoms)
+                grown_geoms.extend(pending_geoms)
+                grown_nodes.extend(pending_nodes)
+                pending_geoms.clear()
+                pending_nodes.clear()
+                spatial_index = STRtree(indexed_geoms)
+        if pending_geoms:
+            indexed_geoms.extend(pending_geoms)
+            grown_geoms.extend(pending_geoms)
+            grown_nodes.extend(pending_nodes)
+            pending_geoms.clear()
+            pending_nodes.clear()
+            spatial_index = STRtree(indexed_geoms)
+        if not grew:
+            break
+
+    branches = _extract_colonized_branches(
+        node_xy,
+        node_parent,
+        node_root,
+        node_children,
+        min_spur_length_m,
+    )
+    if not branches:
+        masters["length_m"] = masters.geometry.length.astype(float)
+        return GeoDataFrame(masters, crs=spines.crs)
+
+    order_max = max(_branch_int(branch["strahler"]) for branch in branches)
+    next_spine_id = int(masters["spine_id"].max()) + 1
+    branch_spine_id: dict[int, int] = {}
+    records: list[dict[str, object]] = []
+    for branch in branches:
+        spine_id = next_spine_id
+        next_spine_id += 1
+        branch_spine_id[_branch_int(branch["branch_id"])] = spine_id
+        parent_branch_id = branch["parent_branch_id"]
+        if parent_branch_id is None:
+            parent_id = _branch_int(branch["root_spine_id"])
+        else:
+            parent_id = branch_spine_id[_branch_int(parent_branch_id)]
+        geom = _branch_line(branch["geometry"])
+        spine_name, uplift_epoch, uplift_strength = master_meta[
+            _branch_int(branch["root_spine_id"])
+        ]
+        records.append(
+            {
+                "spine_id": spine_id,
+                "parent_id": parent_id,
+                "generation": _map_inverted_strahler(
+                    _branch_int(branch["strahler"]),
+                    order_max,
+                    max_generations,
+                ),
+                "length_m": float(geom.length),
+                "spine_name": spine_name,
+                "uplift_epoch": uplift_epoch,
+                "uplift_strength": uplift_strength,
+                "geometry": geom,
+            }
+        )
+
+    derived = GeoDataFrame(records, crs=spines.crs)
+    masters["length_m"] = masters.geometry.length.astype(float)
+    combined = pd.concat([masters, derived], ignore_index=True)
+    return GeoDataFrame(combined, crs=spines.crs)
+
+
+def _displace_spines_midpoint(
+    spines: GeoDataFrame,
+    rng: np.random.Generator,
+    recursion_depth: int = 4,
+    roughness: float = 0.25,
+    hurst: float = 0.7,
+    multifractal_spread: float = 0.35,
+    min_segment_length_m: float = 5_000.0,
+    max_displacement_m: float = 25_000.0,
+    perturb_master_spines: bool = True,
+    junction_snap_tolerance_m: float = 1.0,
+    min_clearance_m: float = 4_000.0,
+) -> GeoDataFrame:
+    """
+    Apply collision-checked recursive multifractal midpoint displacement to spines.
+
+    Nodes every parent `LineString` at all direct child origin points (within
+    `junction_snap_tolerance_m`) and marks those junction vertices—plus spine
+    endpoints—as pinned so the ridge graph remains strictly connected. Each
+    straight span between consecutive vertices is then recursively subdivided
+    up to `recursion_depth` levels (stopping when a sub-segment falls below
+    `min_segment_length_m`), displacing each midpoint perpendicular to its
+    chord by a scale-decaying fractal amplitude (`2 ** (-hurst * level)`)
+    modulated by a local multiplicative cascade (`multifractal_spread`) so
+    roughness clusters organically into craggy cores and smoother flanks.
+
+    Every candidate midpoint displacement is capped at `max_displacement_m`
+    (keeping canonical axes within tens of kilometers) and verified against
+    BOTH intra-spine simplicity (no self-crossing) and inter-spine clearance
+    (`min_clearance_m`, excluding exact parent–child junction touches) via a
+    batched `STRtree` plus `dirty_geoms` overlay rebuilt every
+    `_STRTREE_REBUILD_BATCH_SIZE` updates. On collision, the midpoint's shift
+    is halved up to 4 retries or zeroed so the output remains strictly
+    non-overlapping.
+
+    ARGS:
+        spines (GeoDataFrame): Multi-generation spine network (e.g., from
+            `_colonize_mountain_spines`).
+        rng (np.random.Generator): Seeded random generator passed from
+            `draw_mountain_spines` for deterministic reproducibility.
+        recursion_depth (int): Maximum number of midpoint-subdivision levels
+            (`>= 0`). Higher values add finer-scale alpine cragginess. Defaults
+            to `4`.
+        roughness (float): Base lateral displacement scale as a fraction of
+            segment length at recursion level `0` (e.g., `0.25`). Defaults to
+            `0.25`.
+        hurst (float): Fractal persistence exponent in `(0.0, 1.0)`; lower
+            values produce rougher/more jagged ridges, higher values produce
+            smoother arcs. Defaults to `0.7`.
+        multifractal_spread (float): Standard deviation (`>= 0.0`) of the
+            log-normal multiplicative cascade applied across sub-segments to
+            create spatially varying (multifractal) roughness; `0.0` reduces to
+            monofractal fBm. Defaults to `0.35`.
+        min_segment_length_m (float): Minimum segment length in meters below
+            which subdivision stops (match to DEM/geology grid resolution).
+            Defaults to `5_000.0`.
+        max_displacement_m (float): Hard upper bound in meters on any single
+            midpoint displacement (order of tens of kilometers). Defaults to
+            `25_000.0`.
+        perturb_master_spines (bool): Whether to apply midpoint displacement to
+            canonical master spines (`generation == 0`) between pinned child
+            junctions. Defaults to `True`.
+        junction_snap_tolerance_m (float): Distance tolerance in meters when
+            noding child origins onto parent spines. Defaults to `1.0`.
+        min_clearance_m (float): Minimum separation in meters enforced between
+            non-adjacent spines during displacement. Defaults to `4_000.0`.
+
+    RETURNS:
+        GeoDataFrame: Noded, multifractally displaced spine network preserving
+            all lineage columns, CRS, junction connectivity, and strict
+            non-overlap.
+
+    RAISES:
+        ValueError: If lineage columns are missing, `recursion_depth < 0`,
+            `roughness < 0`, `hurst` is outside `(0.0, 1.0)`,
+            `multifractal_spread < 0`, `min_segment_length_m <= 0`,
+            `max_displacement_m < 0`, `min_clearance_m < 0`, or a child origin
+            exceeds `junction_snap_tolerance_m` from its parent.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate lineage columns and parameters (recursion_depth >= 0, roughness >= 0,
+    ##    0 < hurst < 1, multifractal_spread >= 0, min_segment_length_m > 0, max_displacement_m >= 0)
+    ## 2. Node every parent spine at exact direct-child origin points (within junction_snap_tolerance_m)
+    ##    and mark all endpoints + child junction coordinates as pinned vertices
+    ## 3. If recursion_depth == 0 or roughness == 0.0 or max_displacement_m == 0.0:
+    ##      recompute length_m and return noded GeoDataFrame
+    ## 4. Build initial spatial_index = STRtree(current_geoms) and empty dirty_geoms: dict[int, LineString]
+    ## 5. Traverse spines in ascending (generation, spine_id) order:
+    ##      - If generation == 0 and not perturb_master_spines: skip displacement
+    ##      - Initialize per-segment multifractal weight = 1.0 along the spine's initial chords
+    ##      - For level in range(recursion_depth):
+    ##          - Iterate over current segments (A, B) with length >= 2 * min_segment_length_m:
+    ##              a. Draw child multifractal multipliers m_left, m_right ~ exp(Normal(0, multifractal_spread))
+    ##                 normalized to preserve mean scale (clamped to avoid extreme spikes)
+    ##              b. Compute midpoint M = 0.5 * (A + B) and unit normal N perpendicular to (A -> B)
+    ##              c. Compute signed offset delta = rng.normal(0, 1) * roughness * seg_len
+    ##                 * (2 ** (-hurst * level)) * local_multifractal_weight,
+    ##                 clamped to [-max_displacement_m, +max_displacement_m]
+    ##              d. Test candidate spine with M' = M + delta * N inserted between A and B:
+    ##                   - Intra-spine check: candidate.is_simple (no self-crossing)
+    ##                   - Inter-spine check: query batched STRtree (skipping dirty_geoms) + linear scan
+    ##                     over dirty_geoms; verify _parent_child_conflict for parent/child pairs and
+    ##                     distance >= min_clearance_m for all other spines
+    ##              e. If conflict: halve delta (up to 4 retries), or fall back to unshifted midpoint M
+    ##          - Commit updated spine into current_geoms & dirty_geoms
+    ##          - If len(dirty_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+    ##              rebuild spatial_index = STRtree(current_geoms) and clear dirty_geoms
+    ## 6. Recompute length_m for all spines and return updated GeoDataFrame preserving CRS and lineage
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("spines are missing required lineage columns")
+    if recursion_depth < 0:
+        raise ValueError("recursion_depth must be >= 0")
+    if roughness < 0.0:
+        raise ValueError("roughness must be >= 0")
+    if not (0.0 < hurst < 1.0):
+        raise ValueError("hurst must be in (0.0, 1.0)")
+    if multifractal_spread < 0.0:
+        raise ValueError("multifractal_spread must be >= 0")
+    if min_segment_length_m <= 0.0:
+        raise ValueError("min_segment_length_m must be > 0")
+    if max_displacement_m < 0.0:
+        raise ValueError("max_displacement_m must be >= 0")
+    if min_clearance_m < 0.0:
+        raise ValueError("min_clearance_m must be >= 0")
+    if junction_snap_tolerance_m < 0.0:
+        raise ValueError("junction_snap_tolerance_m must be >= 0")
+
+    working = spines.copy().reset_index(drop=True)
+    geom_by_id: dict[int, LineString] = {
+        int(row.spine_id): _as_linestring(row.geometry)
+        for row in working.itertuples(index=False)
+    }
+    parent_of: dict[int, int] = {
+        int(row.spine_id): int(row.parent_id)
+        for row in working.itertuples(index=False)
+    }
+    generation_of: dict[int, int] = {
+        int(row.spine_id): int(row.generation)
+        for row in working.itertuples(index=False)
+    }
+    children_of: dict[int, list[int]] = {spine_id: [] for spine_id in geom_by_id}
+    for spine_id, parent_id in parent_of.items():
+        if parent_id >= 0:
+            if parent_id not in children_of:
+                raise ValueError("parent_id does not match any spine_id")
+            children_of[parent_id].append(spine_id)
+
+    for parent_id, child_ids in children_of.items():
+        parent_line = geom_by_id[parent_id]
+        junction_distances: list[float] = []
+        for child_id in child_ids:
+            child_line = geom_by_id[child_id]
+            child_start = Point(child_line.coords[0])
+            if float(child_start.distance(parent_line)) > junction_snap_tolerance_m:
+                raise ValueError(
+                    "child origin is farther than junction_snap_tolerance_m"
+                )
+            snap_distance = float(parent_line.project(child_start))
+            snapped = parent_line.interpolate(snap_distance)
+            child_coords = _line_coords(child_line)
+            child_coords[0] = (float(snapped.x), float(snapped.y))
+            geom_by_id[child_id] = LineString(child_coords)
+            junction_distances.append(snap_distance)
+        geom_by_id[parent_id] = _insert_distances_on_line(
+            parent_line,
+            junction_distances,
+        )
+
+    if (
+        recursion_depth == 0
+        or roughness == 0.0
+        or max_displacement_m == 0.0
+    ):
+        working["geometry"] = [
+            geom_by_id[int(spine_id)]
+            for spine_id in working["spine_id"].tolist()
+        ]
+        working["length_m"] = working.geometry.length.astype(float)
+        return GeoDataFrame(working, crs=spines.crs)
+
+    spine_ids = [
+        int(spine_id)
+        for spine_id in working.sort_values(
+            ["generation", "spine_id"]
+        )["spine_id"].tolist()
+    ]
+    current_ids = list(geom_by_id)
+    current_geoms = [geom_by_id[spine_id] for spine_id in current_ids]
+    spatial_index = STRtree(current_geoms)
+    dirty_geoms: dict[int, LineString] = {}
+    id_to_index = {
+        spine_id: index for index, spine_id in enumerate(current_ids)
+    }
+
+    def _geom_for(spine_id: int, candidate: LineString | None = None) -> LineString:
+        if candidate is not None:
+            return candidate
+        if spine_id in dirty_geoms:
+            return dirty_geoms[spine_id]
+        return geom_by_id[spine_id]
+
+    def _candidate_ok(spine_id: int, candidate: LineString) -> bool:
+        if not candidate.is_simple:
+            return False
+        query_distance = max(min_clearance_m, _SPINE_EPS_M)
+        hit_idx = spatial_index.query(
+            candidate,
+            predicate="dwithin",
+            distance=query_distance,
+        )
+        neighbor_ids = {
+            current_ids[int(index)]
+            for index in hit_idx
+            if current_ids[int(index)] not in dirty_geoms
+            and current_ids[int(index)] != spine_id
+        }
+        neighbor_ids.update(
+            dirty_id for dirty_id in dirty_geoms if dirty_id != spine_id
+        )
+        for other_id in neighbor_ids:
+            other_geom = _geom_for(other_id)
+            parent_child = (
+                parent_of.get(spine_id) == other_id
+                or parent_of.get(other_id) == spine_id
+            )
+            if parent_child:
+                if parent_of.get(spine_id) == other_id:
+                    conflict = _parent_child_conflict(other_geom, candidate)
+                else:
+                    conflict = _parent_child_conflict(candidate, other_geom)
+            elif _intersection_is_shared_junction(candidate, other_geom):
+                conflict = False
+            else:
+                conflict = float(candidate.distance(other_geom)) < min_clearance_m
+            if conflict:
+                return False
+        return True
+
+    def _cascade_pair() -> tuple[float, float]:
+        if multifractal_spread == 0.0:
+            return (1.0, 1.0)
+        raw_left = math.exp(float(rng.normal(0.0, multifractal_spread)))
+        raw_right = math.exp(float(rng.normal(0.0, multifractal_spread)))
+        mean = 0.5 * (raw_left + raw_right)
+        left = raw_left / mean
+        right = raw_right / mean
+        left = min(4.0, max(0.25, left))
+        right = min(4.0, max(0.25, right))
+        renorm = 0.5 * (left + right)
+        return (left / renorm, right / renorm)
+
+    for spine_id in spine_ids:
+        if generation_of[spine_id] == 0 and not perturb_master_spines:
+            continue
+        coords = _line_coords(geom_by_id[spine_id])
+        if len(coords) < 2:
+            continue
+        weights = [1.0] * (len(coords) - 1)
+        spine_changed = False
+        for level in range(recursion_depth):
+            new_coords = [coords[0]]
+            new_weights: list[float] = []
+            for seg_index, (start, end) in enumerate(
+                itertools.pairwise(coords)
+            ):
+                seg_len = math.hypot(end[0] - start[0], end[1] - start[1])
+                if seg_len < 2.0 * min_segment_length_m:
+                    new_coords.append(end)
+                    new_weights.append(weights[seg_index])
+                    continue
+                left_mult, right_mult = _cascade_pair()
+                mid = (
+                    0.5 * (start[0] + end[0]),
+                    0.5 * (start[1] + end[1]),
+                )
+                perp_x, perp_y = _unit_perp(
+                    end[0] - start[0],
+                    end[1] - start[1],
+                )
+                delta = (
+                    float(rng.normal(0.0, 1.0))
+                    * roughness
+                    * seg_len
+                    * (2.0 ** (-hurst * level))
+                    * weights[seg_index]
+                )
+                delta = min(max_displacement_m, max(-max_displacement_m, delta))
+                accepted_mid = mid
+                for _retry in range(_BREAK_HALVING_RETRIES + 1):
+                    trial_mid = (
+                        mid[0] + delta * perp_x,
+                        mid[1] + delta * perp_y,
+                    )
+                    trial_coords = new_coords + [trial_mid, end]
+                    trial_coords.extend(coords[seg_index + 2 :])
+                    trial_geom = LineString(trial_coords)
+                    if _candidate_ok(spine_id, trial_geom):
+                        accepted_mid = trial_mid
+                        break
+                    delta *= 0.5
+                else:
+                    accepted_mid = mid
+                new_coords.append(accepted_mid)
+                new_coords.append(end)
+                new_weights.append(weights[seg_index] * left_mult)
+                new_weights.append(weights[seg_index] * right_mult)
+                spine_changed = True
+            coords = new_coords
+            weights = new_weights
+            geom_by_id[spine_id] = LineString(coords)
+            current_geoms[id_to_index[spine_id]] = geom_by_id[spine_id]
+            dirty_geoms[spine_id] = geom_by_id[spine_id]
+            if len(dirty_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+                current_geoms = [
+                    geom_by_id[current_id] for current_id in current_ids
+                ]
+                spatial_index = STRtree(current_geoms)
+                dirty_geoms.clear()
+        if spine_changed:
+            dirty_geoms[spine_id] = geom_by_id[spine_id]
+
+    working["geometry"] = [
+        geom_by_id[int(spine_id)] for spine_id in working["spine_id"].tolist()
+    ]
+    working["length_m"] = working.geometry.length.astype(float)
+    return GeoDataFrame(working, crs=spines.crs)
+
+
 def draw_mountain_spines(
     spine_input_gpkg_path: str | Path,
     spine_output_gpkg_path: str | Path,
@@ -2779,49 +3873,48 @@ def draw_mountain_spines(
     output_layer: str,
     spine_epoch: int,
     seed: int,
-    process_iterations: int = 2,
-    new_spines_range: tuple[float, float] = (3.0, 6.0),
-    new_spines_length_range: tuple[float, float] = (100_000.0, 300_000.0),
-    new_spines_angle_range: tuple[float, float] = (15.0, 75.0),
-    length_scale_per_iter: float = 0.6,
-    parent_length_ratio_cap: float = 0.85,
-    reference_length_m: float = 500_000.0,
-    min_junction_spacing_m: float = 25_000.0,
-    min_allowed_length_m: float = 15_000.0,
-    min_clearance_m: float = 5_000.0,
-    end_margin_frac: float = 0.05,
-    max_angle_attempts: int = 8,
-    max_break_angle_deg: float = 5.0,
-    angle_decay_scale: float = 1.5,
-    max_segment_shift_m: float = 25_000.0,
-    max_segment_offset_m: float = 20_000.0,
-    max_segment_length_m: float | None = None,
+    corridor_half_width_m: float = 250_000.0,
+    attractor_spacing_m: float = 35_000.0,
+    influence_radius_m: float = 180_000.0,
+    kill_radius_m: float = 30_000.0,
+    step_length_m: float = 20_000.0,
+    seed_node_spacing_m: float = 40_000.0,
+    max_steps: int = 200,
+    max_generations: int = 3,
+    min_spur_length_m: float = 15_000.0,
+    min_clearance_m: float = 4_000.0,
+    direction_jitter_deg: float = 8.0,
+    exclusion_mask_paths: Sequence[str | Path] | None = None,
+    exclusion_mask_layers: Sequence[str | None] | None = None,
+    recursion_depth: int = 4,
+    roughness: float = 0.25,
+    hurst: float = 0.7,
+    multifractal_spread: float = 0.35,
+    min_segment_length_m: float = 5_000.0,
+    max_displacement_m: float = 25_000.0,
     perturb_master_spines: bool = True,
     junction_snap_tolerance_m: float = 1.0,
 ) -> None:
     """
-    Fractally generate branching mountain spines from manually drawn range axes.
+    Generate a multifractal branching mountain spine network from manual axes.
 
-    Orchestrates the full mountain-spine generation workflow for a single
-    tectonic epoch:
+    Orchestrates the Space Colonization + Recursive Multifractal Midpoint
+    Displacement workflow for a single tectonic epoch:
         1. Load and validate the manual spine axes for `spine_epoch` from
            `input_layer` in `spine_input_gpkg_path` (`_load_epoch_spines`).
-        2. Run `process_iterations` generational branching passes
-           (`_fractal_draw_spines`), where each iteration branches new spurs
-           only off the previous generation while enforcing strict non-overlap
-           against the entire accumulated network via dynamic flipping, angle
-           retries, and ray-cast length trimming. Direct parent spines are
-           excluded from child clearance queries; parent-child contact is
-           allowed only at the shared junction.
-        3. Node all spines at child junctions, subdivide long master and
-           derived segments when `max_segment_length_m` is set, and apply
-           collision-checked local jitter (`_break_spines`). Canonical master
-           spines are perturbed by default. Each break rotates only the next
-           segment, translates the remaining downstream chain, and inserts a
-           bounded lateral jog so neighbouring range pieces step sideways,
-           with broken-section shifts on the order of tens of kilometers and
-           no overlaps among broken-up sections and adjacent spines.
-        4. Save the complete multi-generation `LineString` network (with
+        2. Optionally load and reproject vector exclusion masks (e.g., ocean
+           polygons) into the spine CRS so attractors inside forbidden zones
+           are discarded.
+        3. Grow a non-overlapping branching ridge hierarchy outward from the
+           canonical master spines via Space Colonization
+           (`_colonize_mountain_spines`), mapping inverted Horton–Strahler
+           order onto `generation` in `1..max_generations`.
+        4. Node all spines at child junctions (pinning endpoints and junctions)
+           and apply collision-checked recursive multifractal midpoint
+           displacement (`_displace_spines_midpoint`), giving every generation
+           organic multi-scale alpine curvature while preserving strict
+           non-overlap and bounded displacement (`max_displacement_m`).
+        5. Save the complete multi-generation `LineString` network (with
            lineage attributes `spine_id`, `parent_id`, `generation`,
            `length_m`, `spine_name`, `uplift_epoch`, `uplift_strength`) to
            `output_layer` in `spine_output_gpkg_path`. If that layer already
@@ -2838,50 +3931,58 @@ def draw_mountain_spines(
             (caller-defined in the runner notebook).
         spine_epoch (int): Tectonic epoch used to filter the input spines
             (`uplift_epoch == spine_epoch`).
-        seed (int): Random seed for deterministic spine generation and jitter.
-        process_iterations (int): Number of fractal branching iterations.
-            Each iteration generates spurs from the previous generation only.
-            Defaults to `2`.
-        new_spines_range (tuple[float, float]): `(min_count, max_count)` number
-            of spurs per `reference_length_m` of parent spine. Defaults to
-            `(3.0, 6.0)`.
-        new_spines_length_range (tuple[float, float]): Base `(min_len, max_len)`
-            spur length in meters for iteration `0`. Defaults to
-            `(100_000.0, 300_000.0)`.
-        new_spines_angle_range (tuple[float, float]): `(min_deg, max_deg)`
-            acute branching angle deviation from the parent tangent. Defaults
-            to `(15.0, 75.0)`.
-        length_scale_per_iter (float): Multiplicative length decay factor in
-            `(0, 1]` applied each iteration. Defaults to `0.6`.
-        parent_length_ratio_cap (float): Maximum ratio of child spur length to
-            parent spine length. Defaults to `0.85`.
-        reference_length_m (float): Reference parent length in meters for
-            proportional spur-count scaling. Defaults to `500_000.0`.
-        min_junction_spacing_m (float): Minimum spacing in meters between
-            consecutive junctions along a parent spine. Defaults to `25_000.0`.
-        min_allowed_length_m (float): Minimum spur length in meters retained
-            after dynamic ray-cast trimming. Defaults to `15_000.0`.
-        min_clearance_m (float): Minimum separation buffer in meters between
-            non-joined spines and broken-up sections. Defaults to `5_000.0`.
-        end_margin_frac (float): Fractional margin excluded at both ends of
-            each parent spine. Defaults to `0.05`.
-        max_angle_attempts (int): Maximum alternate angle samples per junction
-            before ray-cast trimming. Defaults to `8`.
-        max_break_angle_deg (float): Maximum angle perturbation in degrees per
-            broken-up section. Defaults to `5.0`.
-        angle_decay_scale (float): Exponential decay scale in degrees for break
-            perturbation magnitudes. Defaults to `1.5`.
-        max_segment_shift_m (float): Maximum shift in meters permitted for any
-            broken-up section during jitter (order of tens of kilometers).
-            Defaults to `25_000.0`.
-        max_segment_offset_m (float): Maximum absolute lateral offset in meters
-            applied to the downstream section at each break. Defaults to
-            `20_000.0`.
-        max_segment_length_m (float | None): Optional maximum straight segment
-            length in meters for additional subdivision between junctions on
-            master and derived spines. Defaults to `None`.
-        perturb_master_spines (bool): Whether to jitter canonical master spines
-            (`generation == 0`) along with derived spines. Defaults to `True`.
+        seed (int): Random seed for deterministic colonization and fractal
+            displacement.
+        corridor_half_width_m (float): Maximum distance in meters from master
+            spines defining the attractor scattering belt. Defaults to
+            `250_000.0`.
+        attractor_spacing_m (float): Nominal spacing in meters between jittered
+            attractor points (smaller = denser branching). Defaults to
+            `35_000.0`.
+        influence_radius_m (float): Maximum distance in meters at which an
+            attractor pulls a ridge node (`> kill_radius_m`). Defaults to
+            `180_000.0`.
+        kill_radius_m (float): Distance in meters within which a ridge node
+            consumes nearby attractors (`>= step_length_m`). Defaults to
+            `30_000.0`.
+        step_length_m (float): Growth increment in meters per colonization
+            tick. Defaults to `20_000.0`.
+        seed_node_spacing_m (float): Arc-length spacing in meters for initial
+            seed nodes along each canonical master spine. Defaults to
+            `40_000.0`.
+        max_steps (int): Hard cap on colonization ticks. Defaults to `200`.
+        max_generations (int): Maximum derived generation depth (`>= 1`) mapped
+            from inverted Strahler branch order. Defaults to `3`.
+        min_spur_length_m (float): Minimum branch length in meters retained
+            after colonization pruning. Defaults to `15_000.0`.
+        min_clearance_m (float): Minimum separation in meters enforced between
+            non-parent spines during both colonization and midpoint
+            displacement. Defaults to `4_000.0`.
+        direction_jitter_deg (float): Small angular noise in degrees added per
+            colonization growth step. Defaults to `8.0`.
+        exclusion_mask_paths (Sequence[str | Path] | None): Optional sequence
+            of vector mask file paths (e.g., ocean polygons) where attractors
+            are excluded so ridges stop short of coastlines. Defaults to `None`.
+        exclusion_mask_layers (Sequence[str | None] | None): Optional layer
+            names matching `exclusion_mask_paths` (for multi-layer
+            GeoPackages). Defaults to `None`.
+        recursion_depth (int): Number of recursive midpoint-subdivision levels
+            (`>= 0`). Defaults to `4`.
+        roughness (float): Base lateral displacement scale as a fraction of
+            segment length at recursion level `0`. Defaults to `0.25`.
+        hurst (float): Fractal persistence exponent in `(0.0, 1.0)`; lower =
+            more jagged, higher = smoother arcs. Defaults to `0.7`.
+        multifractal_spread (float): Log-normal cascade spread (`>= 0.0`) for
+            spatially varying roughness (`0.0` = monofractal). Defaults to
+            `0.35`.
+        min_segment_length_m (float): Minimum segment length in meters below
+            which midpoint subdivision stops. Defaults to `5_000.0`.
+        max_displacement_m (float): Hard upper bound in meters on any single
+            midpoint displacement (order of tens of kilometers). Defaults to
+            `25_000.0`.
+        perturb_master_spines (bool): Whether to apply midpoint displacement to
+            canonical master spines (`generation == 0`) between pinned
+            junctions. Defaults to `True`.
         junction_snap_tolerance_m (float): Distance tolerance in meters when
             noding child origins onto parent spines. Defaults to `1.0`.
 
@@ -2890,19 +3991,31 @@ def draw_mountain_spines(
             to `output_layer` in `spine_output_gpkg_path`.
 
     RAISES:
-        FileNotFoundError: If `spine_input_gpkg_path` does not exist.
+        FileNotFoundError: If `spine_input_gpkg_path` or any path in
+            `exclusion_mask_paths` does not exist.
         ValueError: If `input_layer` or `output_layer` is empty, `input_layer`
             is missing, required columns are missing, `spine_epoch` yields no
-            spines, `process_iterations < 0`, or any fractal/break parameter
+            spines, `exclusion_mask_layers` length mismatches
+            `exclusion_mask_paths`, or any colonization/displacement parameter
             fails validation.
 
     TESTS:
         - None (visual test by the user)
     """
-    if process_iterations < 0:
-        raise ValueError("process_iterations must be >= 0")
     if input_layer == "" or output_layer == "":
         raise ValueError("input_layer and output_layer must be non-empty")
+    if exclusion_mask_paths is None:
+        if exclusion_mask_layers is not None:
+            raise ValueError(
+                "exclusion_mask_layers requires exclusion_mask_paths"
+            )
+    elif (
+        exclusion_mask_layers is not None
+        and len(exclusion_mask_layers) != len(exclusion_mask_paths)
+    ):
+        raise ValueError(
+            "exclusion_mask_layers length must match exclusion_mask_paths"
+        )
 
     rng = np.random.default_rng(seed)
     spines = _load_epoch_spines(
@@ -2910,32 +4023,65 @@ def draw_mountain_spines(
         input_layer,
         spine_epoch,
     )
-    for iteration in range(process_iterations):
-        spines = _fractal_draw_spines(
-            spines=spines,
-            current_iteration=iteration,
-            new_spines_range=new_spines_range,
-            new_spines_length_range=new_spines_length_range,
-            new_spines_angle_range=new_spines_angle_range,
-            rng=rng,
-            length_scale_per_iter=length_scale_per_iter,
-            parent_length_ratio_cap=parent_length_ratio_cap,
-            reference_length_m=reference_length_m,
-            min_junction_spacing_m=min_junction_spacing_m,
-            min_allowed_length_m=min_allowed_length_m,
-            min_clearance_m=min_clearance_m,
-            end_margin_frac=end_margin_frac,
-            max_angle_attempts=max_angle_attempts,
-        )
 
-    spines = _break_spines(
+    exclusion_mask_geoms: list[BaseGeometry] | None = None
+    if exclusion_mask_paths is not None:
+        exclusion_mask_geoms = []
+        for index, mask_path in enumerate(exclusion_mask_paths):
+            path = Path(mask_path)
+            if not path.exists():
+                raise FileNotFoundError(
+                    f"Exclusion mask file does not exist: {path}"
+                )
+            layer = (
+                None
+                if exclusion_mask_layers is None
+                else exclusion_mask_layers[index]
+            )
+            mask_gdf = (
+                gpd.read_file(path)
+                if layer is None
+                else gpd.read_file(path, layer=layer)
+            )
+            if spines.crs is not None and mask_gdf.crs != spines.crs:
+                mask_gdf = mask_gdf.to_crs(spines.crs)
+            exclusion_mask_geoms.extend(
+                geom
+                for geom in mask_gdf.geometry
+                if geom is not None and not geom.is_empty
+            )
+
+    # --- Previous ray-branching + step-break mechanism (commented out) ---
+    # for iteration in range(process_iterations):
+    #     spines = _fractal_draw_spines(...)
+    # spines = _break_spines(...)
+
+    # --- Space Colonization + Recursive Multifractal Midpoint Displacement ---
+    spines = _colonize_mountain_spines(
         spines=spines,
         rng=rng,
-        max_break_angle_deg=max_break_angle_deg,
-        angle_decay_scale=angle_decay_scale,
-        max_segment_shift_m=max_segment_shift_m,
-        max_segment_offset_m=max_segment_offset_m,
-        max_segment_length_m=max_segment_length_m,
+        corridor_half_width_m=corridor_half_width_m,
+        attractor_spacing_m=attractor_spacing_m,
+        influence_radius_m=influence_radius_m,
+        kill_radius_m=kill_radius_m,
+        step_length_m=step_length_m,
+        seed_node_spacing_m=seed_node_spacing_m,
+        max_steps=max_steps,
+        max_generations=max_generations,
+        min_spur_length_m=min_spur_length_m,
+        min_clearance_m=min_clearance_m,
+        direction_jitter_deg=direction_jitter_deg,
+        exclusion_mask_geoms=exclusion_mask_geoms,
+    )
+    spines = _displace_spines_midpoint(
+        spines=spines,
+        rng=rng,
+        recursion_depth=recursion_depth,
+        roughness=roughness,
+        hurst=hurst,
+        multifractal_spread=multifractal_spread,
+        min_segment_length_m=min_segment_length_m,
+        max_displacement_m=max_displacement_m,
         perturb_master_spines=perturb_master_spines,
         junction_snap_tolerance_m=junction_snap_tolerance_m,
         min_clearance_m=min_clearance_m,

@@ -1,3 +1,14 @@
+# 2026-12-25-012
+GROK
+
+Review again the phys_geo_sim_functions. As you can see we are trying a slightly different approach.
+Please check you understand the new approach. If not halt.
+If you do understand the new approach, implement the two helper functions _colonize_mountain_spines and _displace_spines_midpoint and check they are wired correctly with draw_mountain_spines.
+
+Ensure that the runner notebook ais also connected accrding to expectations.
+
+
+
 # 2026-12-25-011
 GROK
 
