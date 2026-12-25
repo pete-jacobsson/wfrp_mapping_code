@@ -1,3 +1,11 @@
+# 2026-12-25-009
+Antigrav
+
+Now please populate he three cells in the runner notebook. Note that the parameter definitions are required in the cell just above running and visualizing the spine generation so we can easily iterate on adjusting the ideal composition. This means that the parameters themselves need to be described in the comments for what should happen when we tweak them.
+
+Once done evaluate the speed of this fractal calculation: will we need to parallelize, or will a single thread do.
+
+
 
 # 2026-12-25-008
 Antigrav
