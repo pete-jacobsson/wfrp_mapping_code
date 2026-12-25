@@ -12,6 +12,7 @@ import numpy as np
 import rasterio  # type: ignore[import-untyped]
 from geopandas import GeoDataFrame
 from matplotlib.colors import BoundaryNorm, ListedColormap
+from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from numpy.typing import NDArray
 from pyproj import CRS
@@ -578,3 +579,195 @@ def visualize_geology(
     figure.tight_layout()
     figure.subplots_adjust(bottom=0.22)
     plt.show()
+
+
+
+def _read_spines(
+    spine_gpkg_path: str | Path,
+    spine_layer_name: str,
+    spine_epoch: int,
+) -> GeoDataFrame:
+    """
+    Read, validate, and epoch-filter a mountain spine layer from a GeoPackage.
+
+    Confirms the GeoPackage file exists and contains `spine_layer_name`, checks
+    for the required columns (`geometry`, `generation`, `uplift_epoch`), and
+    returns only rows matching `spine_epoch`.
+
+    ARGS:
+        spine_gpkg_path (str | Path): Path to the GeoPackage containing the
+            generated mountain spine network.
+        spine_layer_name (str): Name of the layer to read from the GeoPackage.
+        spine_epoch (int): Tectonic epoch to filter on
+            (`uplift_epoch == spine_epoch`).
+
+    RETURNS:
+        GeoDataFrame: Filtered spine network containing `geometry`,
+            `generation`, and `uplift_epoch` (plus any lineage metadata).
+
+    RAISES:
+        FileNotFoundError: If `spine_gpkg_path` does not exist.
+        ValueError: If `spine_layer_name` is empty or missing from the
+            GeoPackage, required columns are missing, or no rows match
+            `spine_epoch`.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    ## 1. Validate spine_gpkg_path exists and spine_layer_name is non-empty
+    ## 2. List layers via geopandas.list_layers(spine_gpkg_path); raise ValueError if spine_layer_name is absent
+    ## 3. Read gdf = gpd.read_file(spine_gpkg_path, layer=spine_layer_name)
+    ## 4. Verify {"geometry", "generation", "uplift_epoch"} <= set(gdf.columns)
+    ## 5. Filter rows where gdf["uplift_epoch"] == spine_epoch; raise ValueError if empty
+    ## 6. Return filtered GeoDataFrame
+    raise NotImplementedError
+
+
+def _build_spine_generation_style(
+    generations: Sequence[int],
+    cmap_name: str = "Greys_r",
+    max_shade: float = 0.5,
+    base_linewidth: float = 2.0,
+    min_linewidth: float = 0.6,
+) -> tuple[dict[int, Any], dict[int, float], list[Line2D]]:
+    """
+    Build per-generation colors, linewidths, and legend handles for spines.
+
+    Maps sorted unique `generation` integers evenly onto `[0.0, max_shade]` of
+    `cmap_name` (defaulting to inverted Matplotlib `"Greys_r"` capped at `0.5`
+    so canonical master spines at generation `0` are darkest and the highest
+    generation stops at mid-gray). Optionally tapers linewidths from
+    `base_linewidth` (generation `0`) down to `min_linewidth` (highest
+    generation).
+
+    ARGS:
+        generations (Sequence[int]): Generation indices present in the spine
+            network (e.g., `[0, 1, 2]`).
+        cmap_name (str): Matplotlib colormap name used to assign grayscale
+            shades. Defaults to `"Greys_r"`.
+        max_shade (float): Upper cutoff in `(0.0, 1.0]` along the colormap so
+            the finest generation remains visible. Defaults to `0.5`.
+        base_linewidth (float): Line width in points for the lowest generation
+            (canonical master spines). Defaults to `2.0`.
+        min_linewidth (float): Line width in points for the highest generation.
+            Defaults to `0.6`.
+
+    RETURNS:
+        tuple[dict[int, Any], dict[int, float], list[Line2D]]:
+            - `color_map`: maps `generation -> RGBA color`.
+            - `linewidth_map`: maps `generation -> linewidth`.
+            - `legend_handles`: `Line2D` handles ordered from lowest to highest
+              generation.
+
+    RAISES:
+        ValueError: If `generations` is empty, `cmap_name` is invalid,
+            `max_shade` is outside `(0.0, 1.0]`, or linewidths are non-positive
+            / `min_linewidth > base_linewidth`.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    ## 1. Validate inputs (non-empty generations, valid plt.get_cmap(cmap_name),
+    ##    0.0 < max_shade <= 1.0, 0.0 < min_linewidth <= base_linewidth)
+    ## 2. Extract sorted unique generation values: sorted_gens = sorted(set(generations))
+    ## 3. Sample n = len(sorted_gens) positions evenly across [0.0, max_shade]
+    ##    (using [0.0] if n == 1) and evaluate cmap(pos) for each generation
+    ## 4. Linearly interpolate linewidths from base_linewidth down to min_linewidth
+    ##    (using [base_linewidth] if n == 1)
+    ## 5. Build Line2D legend handles labeled e.g. "Gen 0 (master)" for 0 and "Gen k" for k > 0
+    ## 6. Return (color_map, linewidth_map, legend_handles)
+    raise NotImplementedError
+
+
+def visualize_mountain_spines(
+    spine_gpkg_path: str | Path,
+    spine_layer_name: str,
+    spine_epoch: int,
+    bbox: tuple[float, float, float, float],
+    mask_paths: Sequence[str | Path] | None = None,
+    mask_layers: Sequence[str | None] | None = None,
+    mask_names: Sequence[str] | None = None,
+    mask_color: str | Sequence[str] = "#3B4B59",
+    cmap_name: str = "Greys_r",
+    max_shade: float = 0.5,
+    base_linewidth: float = 2.0,
+    min_linewidth: float = 0.6,
+    title: str | None = None,
+    figsize: tuple[float, float] = (12.0, 10.0),
+) -> None:
+    """
+    Visualize the mountain spine network for a single epoch within a fixed bbox.
+
+    Renders a single figure color-coded by fractal `generation` using inverted
+    Matplotlib grays (darkest for canonical master spines at generation `0`,
+    lightest at the final generation capped midway through the colormap at
+    `max_shade`). Re-uses `_load_vector_masks` and `_plot_vector_masks` to
+    overlay optional vector masks (e.g., ocean polygons) aligned to the spine
+    network CRS. Spines are drawn in descending `generation` order so canonical
+    master axes sit cleanly on top of finer derived spurs.
+
+    ARGS:
+        spine_gpkg_path (str | Path): Path to the GeoPackage containing the
+            mountain spine network.
+        spine_layer_name (str): Name of the layer in the GeoPackage containing
+            the mountain spine network.
+        spine_epoch (int): Tectonic epoch of the mountain spine network to
+            visualize (e.g., `1` for the first epoch).
+        bbox (tuple[float, float, float, float]): Display bounding box
+            `(minx, miny, maxx, maxy)` in the spine CRS.
+        mask_paths (Sequence[str | Path] | None): Optional sequence of vector
+            mask file paths to overlay on the plot. Defaults to `None`.
+        mask_layers (Sequence[str | None] | None): Optional layer names
+            corresponding to `mask_paths` (for multi-layer GeoPackages).
+            Defaults to `None`.
+        mask_names (Sequence[str] | None): Optional display labels for the
+            masks in the legend. Defaults to `None`.
+        mask_color (str | Sequence[str]): Fill color (or per-mask colors) used
+            to draw mask overlays. Defaults to dark steel-gray (`"#3B4B59"`).
+        cmap_name (str): Matplotlib colormap name for generation shading.
+            Defaults to `"Greys_r"`.
+        max_shade (float): Upper cutoff in `(0.0, 1.0]` along `cmap_name` so
+            the finest generation stays legible. Defaults to `0.5`.
+        base_linewidth (float): Line width in points for canonical master
+            spines (`generation == 0`). Defaults to `2.0`.
+        min_linewidth (float): Line width in points for the highest generation.
+            Defaults to `0.6`.
+        title (str | None): Optional plot title. Defaults to `None`.
+        figsize (tuple[float, float]): Figure `(width, height)` in inches.
+            Defaults to `(12.0, 10.0)`.
+
+    RETURNS:
+        None: Displays the mountain spine network visualization in the Jupyter
+            cell output.
+
+    RAISES:
+        FileNotFoundError: If `spine_gpkg_path` or any path in `mask_paths` does
+            not exist.
+        ValueError: If `spine_layer_name` does not exist or yields no rows for
+            `spine_epoch`, `bbox` has non-positive width or height, mask
+            argument lengths mismatch, or style parameters are invalid.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    ## 1. Validate bbox (maxx > minx, maxy > miny) and mask argument lengths
+    ## 2. spines = _read_spines(spine_gpkg_path, spine_layer_name, spine_epoch)
+    ## 3. color_map, linewidth_map, legend_handles = _build_spine_generation_style(
+    ##        spines["generation"].tolist(),
+    ##        cmap_name=cmap_name,
+    ##        max_shade=max_shade,
+    ##        base_linewidth=base_linewidth,
+    ##        min_linewidth=min_linewidth,
+    ##    )
+    ## 4. Create figure and axes: figure, ax = plt.subplots(figsize=figsize)
+    ## 5. If mask_paths is provided:
+    ##      - masks = _load_vector_masks(mask_paths, mask_layers=mask_layers, mask_names=mask_names, target_crs=spines.crs)
+    ##      - _plot_vector_masks(ax, masks, mask_color=mask_color, mask_alpha=1.0)
+    ##      - Append mask Patch handles to legend_handles
+    ## 6. For generation in sorted(color_map.keys(), reverse=True):
+    ##      - subset = spines[spines["generation"] == generation]
+    ##      - subset.plot(ax=ax, color=color_map[generation], linewidth=linewidth_map[generation])
+    ## 7. Apply bbox limits (xlim=(minx, maxx), ylim=(miny, maxy)), set equal aspect,
+    ##    disable autoscale, and clip all artists to ax.patch
+    ## 8. Attach legend(handles=legend_handles, loc="lower right"), optional title,
+    ##    Easting/Northing labels, tight_layout(), and plt.show()

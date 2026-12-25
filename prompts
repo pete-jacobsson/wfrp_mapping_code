@@ -1,3 +1,20 @@
+
+# 2026-12-25-008
+Antigrav
+
+
+Propositions acepted - re-write the docstrings in the final wording (remove "Proposed..." etc.)
+Please swap the _break_spines jitter on canonical spines to be the default with shifts of any broken up segment in the order of 10s of kilometers.
+
+It is important that the jittering tests for not resulting in the overlap between the broken up sections. 
+
+Seed must be introduced.
+
+Keep input layer and output layer names agnostic to be defined by the user in the runner notebooks
+
+Add the expolicit type annotations.
+
+
 # 2026-12-25-007
 Antigrav
 
