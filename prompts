@@ -1,3 +1,17 @@
+# 2026-12-25-002
+
+Please update the runner notebook so that:
+* The manual inputs all come from /workspaces/wfrp_data/wfrp_mapping_3rd_pass/manual_defined_input
+* The programatically derived input raster (base topography and base geology) should be saved to: /workspaces/wfrp_data/wfrp_mapping_3rd_pass/manual_defined_input/programmatic_input
+* Any simulation outcomes will go to: /workspaces/wfrp_data/wfrp_mapping_3rd_pass/phys_geo_simulation
+
+
+# 2026-12-25-001
+
+Please read the runner notebook (20261223_phys_geo_dev_runner.ipynb) and src/wfrp_mapping_code/phys_geo_sim_functions: make_base_geology
+
+Please write corresponding function definitions for the helper functions indicated in the comments.
+
 
 # 2026-12-24-007
 Please review the visualize_raster function definition. The mask read and print will likely be a function or functions that will be called from the bigger wrapper.

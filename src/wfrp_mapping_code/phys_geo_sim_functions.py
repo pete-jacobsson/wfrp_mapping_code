@@ -11,6 +11,7 @@ import rasterio  # type: ignore[import-untyped]
 from numpy.typing import NDArray
 from pyproj import CRS
 from rasterio.transform import from_origin  # type: ignore[import-untyped]
+from rasterio.warp import Resampling, reproject  # type: ignore[import-untyped]
 
 #### CONSTANTS & utilities ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1212,6 +1213,164 @@ def make_ocean_floor(
 
 #### Base geology (ancient seafloor) ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+_GEOLOGY_TOTAL_HEIGHT_M = 15_000
+_GEOLOGY_DATUM_OFFSET_M = 5_000
+_VALID_ROCK_TYPES = frozenset({0, 1, 2, 3, 4})
+
+
+def _make_base_geology_blank(
+    base_geology_xy_raster_resolution: int,
+    base_geology_z_raster_resolution: int,
+    base_geology_raster_bbox: tuple[float, float, float, float],
+) -> NDArray[np.uint8]:
+    """
+    Allocate a blank 3D base geology array filled with air (`0`).
+
+    Uses rasterio's band-first layout `(n_z, height, width)` where `n_z` covers
+    a total column height of `15,000` m sliced at
+    `base_geology_z_raster_resolution`.
+
+    ARGS:
+        base_geology_xy_raster_resolution (int): Horizontal pixel size in CRS
+            units (meters).
+        base_geology_z_raster_resolution (int): Vertical slice thickness in
+            meters.
+        base_geology_raster_bbox (tuple[float, float, float, float]): Bounding
+            box `(minx, miny, maxx, maxy)` for the horizontal extent.
+
+    RETURNS:
+        NDArray[np.uint8]: Zero-initialized (`0` = air) array of shape
+            `(n_z, height, width)`.
+
+    RAISES:
+        ValueError: If either resolution is `<= 0` or the bounding box has
+            non-positive width or height.
+    """
+    if base_geology_xy_raster_resolution <= 0:
+        raise ValueError("base_geology_xy_raster_resolution must be > 0")
+    if base_geology_z_raster_resolution <= 0:
+        raise ValueError("base_geology_z_raster_resolution must be > 0")
+
+    minx, miny, maxx, maxy = base_geology_raster_bbox
+    if maxx <= minx or maxy <= miny:
+        raise ValueError("bounding box must have positive width and height")
+
+    width = math.ceil((maxx - minx) / base_geology_xy_raster_resolution)
+    height = math.ceil((maxy - miny) / base_geology_xy_raster_resolution)
+    n_z = math.ceil(_GEOLOGY_TOTAL_HEIGHT_M / base_geology_z_raster_resolution)
+    return np.zeros((n_z, height, width), dtype=np.uint8)
+
+
+def _populate_base_geo(
+    base_geo_raster: NDArray[np.uint8],
+    rock_type: int,
+    slice_dimensions: NDArray[np.bool_],
+) -> NDArray[np.uint8]:
+    """
+    Assign a rock-type code to voxels selected by a boolean mask.
+
+    ARGS:
+        base_geo_raster (NDArray[np.uint8]): 3D geology array of shape
+            `(n_z, height, width)`.
+        rock_type (int): Rock code in `{0, 1, 2, 3, 4}` (`0`=air,
+            `1`=sedimentary, `2`=metamorphic, `3`=volcanic, `4`=regolith).
+        slice_dimensions (NDArray[np.bool_]): Boolean mask with the same shape
+            as `base_geo_raster`.
+
+    RETURNS:
+        NDArray[np.uint8]: The updated `base_geo_raster` array.
+
+    RAISES:
+        ValueError: If `base_geo_raster` is not 3D, `rock_type` is invalid, or
+            `slice_dimensions` shape does not match `base_geo_raster`.
+    """
+    if base_geo_raster.ndim != 3:
+        raise ValueError("base_geo_raster must be a 3D array")
+    if rock_type not in _VALID_ROCK_TYPES:
+        raise ValueError("rock_type must be one of 0, 1, 2, 3, 4")
+    if slice_dimensions.shape != base_geo_raster.shape:
+        raise ValueError("slice_dimensions shape must match base_geo_raster")
+
+    base_geo_raster[slice_dimensions] = np.uint8(rock_type)
+    return base_geo_raster
+
+
+def _create_topography_mask(
+    base_topography_raster_path: str | Path,
+    base_geology_raster_crs: str | CRS,
+    base_geology_xy_raster_resolution: int,
+    base_geology_z_raster_resolution: int,
+    base_geology_raster_bbox: tuple[float, float, float, float],
+) -> NDArray[np.bool_]:
+    """
+    Build a 3D boolean mask for voxels from datum (`0` m) up to topography.
+
+    Downsamples `base_topography_raster_path` onto the geology horizontal grid
+    using average resampling, then marks every vertical slice whose base
+    elevation `z` satisfies `0 <= z < local_elevation`. Slice index `0` starts
+    at `-5,000` m below datum.
+
+    ARGS:
+        base_topography_raster_path (str | Path): Path to the 2D base
+            topography raster (elevations in meters relative to datum `0`).
+        base_geology_raster_crs (str | CRS): Target CRS for the geology grid.
+        base_geology_xy_raster_resolution (int): Horizontal pixel size in CRS
+            units (meters).
+        base_geology_z_raster_resolution (int): Vertical slice thickness in
+            meters.
+        base_geology_raster_bbox (tuple[float, float, float, float]): Bounding
+            box `(minx, miny, maxx, maxy)` for the horizontal extent.
+
+    RETURNS:
+        NDArray[np.bool_]: Boolean mask of shape `(n_z, height, width)` where
+            `True` indicates voxels between `0` m datum and local topography.
+
+    RAISES:
+        ValueError: If either resolution is `<= 0` or the bounding box has
+            non-positive width or height.
+    """
+    if base_geology_xy_raster_resolution <= 0:
+        raise ValueError("base_geology_xy_raster_resolution must be > 0")
+    if base_geology_z_raster_resolution <= 0:
+        raise ValueError("base_geology_z_raster_resolution must be > 0")
+
+    minx, miny, maxx, maxy = base_geology_raster_bbox
+    if maxx <= minx or maxy <= miny:
+        raise ValueError("bounding box must have positive width and height")
+
+    width = math.ceil((maxx - minx) / base_geology_xy_raster_resolution)
+    height = math.ceil((maxy - miny) / base_geology_xy_raster_resolution)
+    n_z = math.ceil(_GEOLOGY_TOTAL_HEIGHT_M / base_geology_z_raster_resolution)
+
+    dst_crs = CRS.from_user_input(base_geology_raster_crs)
+    dst_transform = from_origin(
+        minx,
+        maxy,
+        base_geology_xy_raster_resolution,
+        base_geology_xy_raster_resolution,
+    )
+    topo_downsampled = np.zeros((height, width), dtype=np.float32)
+
+    with rasterio.open(Path(base_topography_raster_path)) as src:
+        reproject(
+            source=rasterio.band(src, 1),
+            destination=topo_downsampled,
+            src_transform=src.transform,
+            src_crs=src.crs,
+            dst_transform=dst_transform,
+            dst_crs=dst_crs.to_wkt(),
+            resampling=Resampling.average,
+        )
+
+    z_elevations = (
+        np.arange(n_z, dtype=np.float32)
+        * np.float32(base_geology_z_raster_resolution)
+        - np.float32(_GEOLOGY_DATUM_OFFSET_M)
+    )[:, None, None]
+
+    return (z_elevations >= np.float32(0.0)) & (z_elevations < topo_downsampled[None, :, :])
+
+
 def make_base_geology(
     base_geology_raster_path: str | Path,
     base_topography_raster_path: str | Path,
@@ -1231,7 +1390,7 @@ def make_base_geology(
                 - Pixels at 1,000 - 5,000m below datum (first 4000m of geology): metamorphic rock
                 - Pixels at 0 - 1,000 m below datum (geology 4000 to 5000m): sedimentary rock
                 - Pixels at 0m above datum up to local altitude from the topography are sedimentary
-                - Pixels above tpography are empty (np.nan) reflecting that they are "air"
+                - Pixels above tpography are 0 reflecting that they are "air"
             * The general coding of values of the raster is:
                 - 0 = air
                 - 1 = sedimentary
@@ -1241,7 +1400,7 @@ def make_base_geology(
             * We use unint 8
         3.2 Derivation of the geology raster
             * Downsize the topography raster to the geology_xy_res
-            * Write an all null 3D raster of the required dimensions
+            * Write an all-zero (air = 0) 3D raster of the required dimensions
             * Fill in the first two layers (metamorphic rock and sedimentary rock up to the topographic datum)
             * Fill in sedimentary rock up to the heights indicated on the in-memory downsized topographic raster
             * Sink raster to disk
