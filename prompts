@@ -1,3 +1,24 @@
+# 2026-12-25-011
+GROK
+
+
+
+Please review if you can implement the draw_mountain_spines and its dependencies in phys_geo_sim_functions.py
+
+Alert me if you see any critical gaps with propositions on how to fix them.
+
+Then halt and wait for exec order.
+
+
+
+# 2026-12-25-010
+GROK
+
+Please review the proposition mountain spine visualization functions in viz_functions.py and assess whether you can implement them.
+
+If so do the implementation. 
+
+
 # 2026-12-25-009
 Antigrav
 

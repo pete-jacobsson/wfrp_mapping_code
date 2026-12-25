@@ -1,19 +1,23 @@
 """Physical geography simulation functions for the WFRP mapping pipeline."""
 
 ### IMPORTS ###
+import itertools
 import math
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
+import geopandas as gpd  # type: ignore[import-untyped]
 import numpy as np
+import pandas as pd  # type: ignore[import-untyped]
 import rasterio  # type: ignore[import-untyped]
-from geopandas import GeoDataFrame  # type: ignore[import-untyped]
+from geopandas import GeoDataFrame
 from numpy.typing import NDArray
 from pyproj import CRS
 from rasterio.transform import from_origin  # type: ignore[import-untyped]
 from rasterio.warp import Resampling, reproject  # type: ignore[import-untyped]
 from shapely.geometry import LineString, Point  # type: ignore[import-untyped]
+from shapely.geometry.base import BaseGeometry  # type: ignore[import-untyped]
 from shapely.strtree import STRtree  # type: ignore[import-untyped]
 
 #### CONSTANTS & utilities ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1531,6 +1535,337 @@ def make_base_geology(
 _SPINE_REQUIRED_COLUMNS = frozenset(
     {"geometry", "uplift_epoch", "uplift_strength", "spine_name"}
 )
+_SPINE_LINEAGE_COLUMNS = frozenset(
+    {
+        "geometry",
+        "spine_id",
+        "parent_id",
+        "generation",
+        "length_m",
+        "spine_name",
+        "uplift_epoch",
+        "uplift_strength",
+    }
+)
+_STRTREE_REBUILD_BATCH_SIZE = 64
+_SPINE_EPS_M = 1.0
+_BREAK_HALVING_RETRIES = 4
+
+
+def _stochastic_round(value: float, rng: np.random.Generator) -> int:
+    if value <= 0.0:
+        return 0
+    lower = math.floor(value)
+    frac = value - lower
+    if frac > 0.0 and float(rng.random()) < frac:
+        return lower + 1
+    return int(lower)
+
+
+def _as_linestring(geom: object) -> LineString:
+    if isinstance(geom, LineString):
+        return geom
+    raise ValueError("spine geometry must be a LineString")
+
+
+def _line_coords(line: LineString) -> list[tuple[float, float]]:
+    return [(float(x), float(y)) for x, y, *_rest in line.coords]
+
+
+def _ray_linestring(
+    origin: Point,
+    bearing_rad: float,
+    length_m: float,
+) -> LineString:
+    return LineString(
+        [
+            (float(origin.x), float(origin.y)),
+            (
+                float(origin.x) + length_m * math.cos(bearing_rad),
+                float(origin.y) + length_m * math.sin(bearing_rad),
+            ),
+        ]
+    )
+
+
+def _rotate_xy(
+    x: float,
+    y: float,
+    origin_x: float,
+    origin_y: float,
+    theta_rad: float,
+) -> tuple[float, float]:
+    dx = x - origin_x
+    dy = y - origin_y
+    cos_t = math.cos(theta_rad)
+    sin_t = math.sin(theta_rad)
+    return (
+        origin_x + cos_t * dx - sin_t * dy,
+        origin_y + sin_t * dx + cos_t * dy,
+    )
+
+
+def _rotate_linestring(
+    line: LineString,
+    origin: tuple[float, float],
+    theta_rad: float,
+) -> LineString:
+    rotated = [
+        _rotate_xy(x, y, origin[0], origin[1], theta_rad)
+        for x, y in _line_coords(line)
+    ]
+    return LineString(rotated)
+
+
+def _translate_xy(
+    x: float,
+    y: float,
+    dx: float,
+    dy: float,
+) -> tuple[float, float]:
+    return (x + dx, y + dy)
+
+
+def _translate_linestring(
+    line: LineString,
+    dx: float,
+    dy: float,
+) -> LineString:
+    translated = [
+        _translate_xy(x, y, dx, dy) for x, y in _line_coords(line)
+    ]
+    return LineString(translated)
+
+
+def _unit_perp(dx: float, dy: float) -> tuple[float, float]:
+    length = math.hypot(dx, dy)
+    if length <= 0.0:
+        return (0.0, 0.0)
+    return (-dy / length, dx / length)
+
+
+def _clamp_offset_to_shift(
+    offset_m: float,
+    rot_dx: float,
+    rot_dy: float,
+    perp_x: float,
+    perp_y: float,
+    max_shift_m: float,
+) -> float:
+    if offset_m == 0.0 or max_shift_m <= 0.0:
+        return 0.0
+
+    def _shift(offset: float) -> float:
+        return math.hypot(
+            rot_dx + offset * perp_x,
+            rot_dy + offset * perp_y,
+        )
+
+    if _shift(offset_m) <= max_shift_m:
+        return offset_m
+    if _shift(0.0) > max_shift_m:
+        return 0.0
+    lo = 0.0
+    hi = offset_m
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if _shift(mid) <= max_shift_m:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _collect_points(geom: BaseGeometry) -> list[Point]:
+    if geom.is_empty:
+        return []
+    if geom.geom_type == "Point" and isinstance(geom, Point):
+        return [geom]
+    if geom.geom_type in {"MultiPoint", "GeometryCollection"}:
+        points: list[Point] = []
+        for part in geom.geoms:
+            points.extend(_collect_points(part))
+        return points
+    if geom.geom_type in {"LineString", "LinearRing"}:
+        coords = list(geom.coords)
+        return [Point(coords[0]), Point(coords[-1])]
+    if geom.geom_type == "MultiLineString":
+        points = []
+        for part in geom.geoms:
+            points.extend(_collect_points(part))
+        return points
+    return []
+
+
+def _first_hit_distance(
+    ray: LineString,
+    geom: BaseGeometry,
+    ignore_before_m: float,
+) -> float | None:
+    inter = ray.intersection(geom)
+    hit_distances = [
+        float(ray.project(point))
+        for point in _collect_points(inter)
+        if float(ray.project(point)) > ignore_before_m
+    ]
+    if not hit_distances:
+        return None
+    return min(hit_distances)
+
+
+def _enforce_junction_spacing(
+    distances: list[float],
+    start_d: float,
+    end_d: float,
+    spacing_m: float,
+) -> list[float]:
+    placed = sorted(distances)
+    if spacing_m <= 0.0:
+        return [min(max(distance, start_d), end_d) for distance in placed]
+    while placed:
+        candidate = placed[:]
+        for index in range(1, len(candidate)):
+            min_allowed = candidate[index - 1] + spacing_m
+            candidate[index] = max(candidate[index], min_allowed)
+        if candidate[0] >= start_d and candidate[-1] <= end_d:
+            return candidate
+        if candidate[-1] > end_d:
+            candidate[-1] = end_d
+            for index in range(len(candidate) - 2, -1, -1):
+                max_allowed = candidate[index + 1] - spacing_m
+                candidate[index] = min(candidate[index], max_allowed)
+            if candidate[0] >= start_d and candidate[-1] <= end_d:
+                return candidate
+        placed = placed[:-1]
+    return []
+
+
+def _insert_distances_on_line(
+    line: LineString,
+    distances: list[float],
+) -> LineString:
+    length = float(line.length)
+    sample_distances = {0.0, length}
+    travelled = 0.0
+    coords = _line_coords(line)
+    sample_distances.add(0.0)
+    for start, end in itertools.pairwise(coords):
+        travelled += math.hypot(end[0] - start[0], end[1] - start[1])
+        sample_distances.add(travelled)
+    for distance in distances:
+        if 0.0 < distance < length:
+            sample_distances.add(distance)
+    ordered = sorted(sample_distances)
+    new_coords = [
+        (float(line.interpolate(distance).x), float(line.interpolate(distance).y))
+        for distance in ordered
+    ]
+    return LineString(new_coords)
+
+
+def _subdivide_long_segments(
+    line: LineString,
+    max_segment_length_m: float,
+) -> LineString:
+    coords = _line_coords(line)
+    new_coords = [coords[0]]
+    for start, end in itertools.pairwise(coords):
+        seg_len = math.hypot(end[0] - start[0], end[1] - start[1])
+        if seg_len > max_segment_length_m:
+            n_pieces = math.ceil(seg_len / max_segment_length_m)
+            for piece in range(1, n_pieces):
+                frac = piece / n_pieces
+                new_coords.append(
+                    (
+                        start[0] + frac * (end[0] - start[0]),
+                        start[1] + frac * (end[1] - start[1]),
+                    )
+                )
+        new_coords.append(end)
+    return LineString(new_coords)
+
+
+def _truncated_exponential(
+    rng: np.random.Generator,
+    scale: float,
+    upper: float,
+) -> float:
+    if upper <= 0.0:
+        return 0.0
+    cdf_upper = 1.0 - math.exp(-upper / scale)
+    sample_u = float(rng.uniform(0.0, cdf_upper))
+    return -scale * math.log(1.0 - sample_u)
+
+
+def _clamp_rotation_rad(
+    theta_rad: float,
+    pivot: tuple[float, float],
+    moving_points: list[tuple[float, float]],
+    max_shift_m: float,
+) -> float:
+    if max_shift_m <= 0.0 or not moving_points:
+        return 0.0
+    max_radius = max(
+        math.hypot(x - pivot[0], y - pivot[1]) for x, y in moving_points
+    )
+    if max_radius <= 0.0:
+        return theta_rad
+    max_sin = max_shift_m / (2.0 * max_radius)
+    if max_sin >= 1.0:
+        return theta_rad
+    theta_max = 2.0 * math.asin(max_sin)
+    if abs(theta_rad) <= theta_max:
+        return theta_rad
+    return math.copysign(theta_max, theta_rad)
+
+
+def _parent_child_conflict(parent: LineString, child: LineString) -> bool:
+    child_start = Point(child.coords[0])
+    if float(child_start.distance(parent)) > _SPINE_EPS_M:
+        return True
+    if parent.crosses(child):
+        return True
+    inter = parent.intersection(child)
+    if inter.is_empty:
+        return True
+    if inter.geom_type in {"LineString", "MultiLineString"}:
+        return True
+    points = _collect_points(inter)
+    extra_points = [
+        point
+        for point in points
+        if float(point.distance(child_start)) > _SPINE_EPS_M
+    ]
+    return len(extra_points) > 0
+
+
+def _find_parent_geom(
+    junction_point: Point,
+    indexed_geoms: list[LineString],
+) -> LineString | None:
+    best_geom: LineString | None = None
+    best_distance = _SPINE_EPS_M
+    for geom in indexed_geoms:
+        distance = float(geom.distance(junction_point))
+        if distance <= best_distance:
+            best_geom = geom
+            best_distance = distance
+    return best_geom
+
+
+def _collect_descendant_ids(
+    root_id: int,
+    children_of: dict[int, list[int]],
+) -> set[int]:
+    descendants: set[int] = set()
+    stack = list(children_of.get(root_id, []))
+    while stack:
+        child_id = stack.pop()
+        if child_id in descendants:
+            continue
+        descendants.add(child_id)
+        stack.extend(children_of.get(child_id, []))
+    return descendants
 
 
 def _load_epoch_spines(
@@ -1547,6 +1882,7 @@ def _load_epoch_spines(
     explodes any `MultiLineString` geometries into single `LineString` rows,
     and initializes lineage columns (`spine_id`, `parent_id`, `generation`,
     `length_m`) used across fractal iterations and downstream uplift steps.
+    A missing `input_layer` raises `ValueError`.
 
     ARGS:
         spine_input_gpkg_path (str | Path): Path to the input GeoPackage
@@ -1563,26 +1899,46 @@ def _load_epoch_spines(
 
     RAISES:
         FileNotFoundError: If `spine_input_gpkg_path` does not exist.
-        ValueError: If `input_layer` is empty, required columns are missing,
-            the CRS is missing or non-projected, non-line geometries are
-            present, or no spines match `spine_epoch`.
+        ValueError: If `input_layer` is empty or missing from the GeoPackage,
+            required columns are missing, the CRS is missing or non-projected,
+            non-line geometries are present, or no spines match `spine_epoch`.
 
     TESTS:
         - None (visual test by the user)
     """
-    ## 1. Check spine_input_gpkg_path exists and input_layer is non-empty;
-    ##    read layer via geopandas.read_file(spine_input_gpkg_path, layer=input_layer)
-    ## 2. Verify CRS is present and projected (crs.is_projected == True)
-    ## 3. Verify _SPINE_REQUIRED_COLUMNS <= set(gdf.columns)
-    ## 4. Filter rows where gdf["uplift_epoch"] == spine_epoch; raise ValueError if empty
-    ## 5. Explode MultiLineString geometries to single LineStrings; verify all geometries are valid LineStrings
-    ## 6. Reset index and populate lineage columns:
-    ##      spine_id = 0..N-1
-    ##      parent_id = -1
-    ##      generation = 0
-    ##      length_m = geometry.length
-    ## 7. Return normalized GeoDataFrame
-    raise NotImplementedError
+    spine_path = Path(spine_input_gpkg_path)
+    if not spine_path.exists():
+        raise FileNotFoundError(f"Spine GeoPackage does not exist: {spine_path}")
+    if input_layer == "":
+        raise ValueError("input_layer must be non-empty")
+
+    layers = gpd.list_layers(spine_path)
+    layer_names = {str(name) for name in layers["name"].tolist()}
+    if input_layer not in layer_names:
+        raise ValueError(f"input_layer not found: {input_layer}")
+
+    spines = gpd.read_file(spine_path, layer=input_layer)
+    if spines.crs is None or not spines.crs.is_projected:
+        raise ValueError("spine CRS must be present and projected")
+    if not _SPINE_REQUIRED_COLUMNS <= set(spines.columns):
+        raise ValueError("spine layer is missing required columns")
+
+    filtered = spines[spines["uplift_epoch"] == spine_epoch].copy()
+    if filtered.empty:
+        raise ValueError(f"no spines match spine_epoch={spine_epoch}")
+
+    exploded = filtered.explode(index_parts=False).reset_index(drop=True)
+    for geom in exploded.geometry:
+        if geom is None or geom.is_empty or geom.geom_type != "LineString":
+            raise ValueError("spine geometries must be valid LineStrings")
+        if not geom.is_valid:
+            raise ValueError("spine geometries must be valid LineStrings")
+
+    exploded["spine_id"] = np.arange(len(exploded), dtype=np.int64)
+    exploded["parent_id"] = -1
+    exploded["generation"] = 0
+    exploded["length_m"] = exploded.geometry.length.astype(float)
+    return exploded
 
 
 def _sample_junction_positions(
@@ -1603,6 +1959,13 @@ def _sample_junction_positions(
     tangent bearing (radians) along potentially curved multi-vertex parents,
     and orders junctions from the parent midpoint outward so central spurs are
     placed before outer/tip spurs.
+
+    The scaled count is drawn uniformly and rounded stochastically: a
+    fractional part `f` rounds up with probability `f`. If
+    `min_junction_spacing_m == 0`, the spacing cap is skipped. Otherwise
+    junctions are placed in stratified jittered slots on the usable arc and
+    then shifted, or dropped from the outside inward, until
+    `min_junction_spacing_m` holds. Local tangents use a `1.0` m epsilon.
 
     ARGS:
         parent_line (LineString): Parent spine geometry in projected CRS units.
@@ -1628,20 +1991,62 @@ def _sample_junction_positions(
     TESTS:
         - None (visual test by the user)
     """
-    ## 1. Validate inputs (0 <= min_count <= max_count, reference_length_m > 0,
-    ##    min_junction_spacing_m >= 0, 0 <= end_margin_frac < 0.5)
-    ## 2. Compute usable arc interval [start_d, end_d] using end_margin_frac * parent_line.length
-    ## 3. Scale count bounds by (parent_line.length / reference_length_m), draw raw count,
-    ##    round stochastically to integer k, and cap k by floor((end_d - start_d) / min_junction_spacing_m) + 1
-    ## 4. If k == 0, return []
-    ## 5. Sample k junction distances in [start_d, end_d] using stratified jittered slots
-    ##    (respecting min_junction_spacing_m) to prevent clustering
-    ## 6. For each distance d:
-    ##      - junction_pt = parent_line.interpolate(d)
-    ##      - tangent_angle_rad = local bearing of parent_line over [max(0, d - eps), min(L, d + eps)]
-    ## 7. Sort tuples by abs(d - 0.5 * parent_line.length) ascending (midpoint-outward priority)
-    ## 8. Return ordered list of (d, junction_pt, tangent_angle_rad)
-    raise NotImplementedError
+    min_count, max_count = sub_spine_count_range
+    if min_count < 0.0 or max_count < min_count:
+        raise ValueError("sub_spine_count_range is invalid")
+    if reference_length_m <= 0.0:
+        raise ValueError("reference_length_m must be > 0")
+    if min_junction_spacing_m < 0.0:
+        raise ValueError("min_junction_spacing_m must be >= 0")
+    if end_margin_frac < 0.0 or end_margin_frac >= 0.5:
+        raise ValueError("end_margin_frac must be in [0.0, 0.5)")
+
+    parent_length = float(parent_line.length)
+    if parent_length <= 0.0:
+        return []
+
+    start_d = end_margin_frac * parent_length
+    end_d = (1.0 - end_margin_frac) * parent_length
+    usable = end_d - start_d
+    length_scale = parent_length / reference_length_m
+    raw_count = float(
+        rng.uniform(min_count * length_scale, max_count * length_scale)
+    )
+    spur_count = _stochastic_round(raw_count, rng)
+    if min_junction_spacing_m > 0.0:
+        spur_cap = math.floor(usable / min_junction_spacing_m) + 1
+        spur_count = min(spur_count, spur_cap)
+    if spur_count <= 0:
+        return []
+
+    slot_width = usable / spur_count
+    sampled = [
+        float(rng.uniform(start_d + index * slot_width, start_d + (index + 1) * slot_width))
+        for index in range(spur_count)
+    ]
+    distances = _enforce_junction_spacing(
+        sampled,
+        start_d,
+        end_d,
+        min_junction_spacing_m,
+    )
+
+    junctions: list[tuple[float, Point, float]] = []
+    for distance in distances:
+        junction_pt = parent_line.interpolate(distance)
+        back_d = max(0.0, distance - _SPINE_EPS_M)
+        fwd_d = min(parent_length, distance + _SPINE_EPS_M)
+        back_pt = parent_line.interpolate(back_d)
+        fwd_pt = parent_line.interpolate(fwd_d)
+        tangent_angle_rad = math.atan2(
+            float(fwd_pt.y) - float(back_pt.y),
+            float(fwd_pt.x) - float(back_pt.x),
+        )
+        junctions.append((distance, junction_pt, tangent_angle_rad))
+
+    midpoint = 0.5 * parent_length
+    junctions.sort(key=lambda item: abs(item[0] - midpoint))
+    return junctions
 
 
 def _resolve_non_overlapping_spur(
@@ -1651,8 +2056,9 @@ def _resolve_non_overlapping_spur(
     angle_range_deg: tuple[float, float],
     min_allowed_length_m: float,
     min_clearance_m: float,
-    existing_geoms: list[LineString],
+    indexed_geoms: list[LineString],
     spatial_index: STRtree,
+    pending_geoms: list[LineString],
     rng: np.random.Generator,
     max_angle_attempts: int = 8,
 ) -> LineString | None:
@@ -1662,17 +2068,27 @@ def _resolve_non_overlapping_spur(
     Samples an acute deviation angle `alpha` in `angle_range_deg` with unbiased
     4-quadrant flipping: side in `{-1, +1}` (p=0.5) and forward/backward
     orientation in `{alpha, 180° - alpha}` (p=0.5). Collision checks offset the
-    probe by a small epsilon `eps` away from `junction_point` so contact with
-    the parent at the junction is not treated as an overlap.
+    probe by `1.0` m away from `junction_point` so contact with the parent at
+    the junction is not treated as an overlap, and evaluate against both
+    `spatial_index` (over `indexed_geoms`) and the small unindexed
+    `pending_geoms` buffer awaiting the next batched `STRtree` rebuild.
+
+    The direct parent is the indexed spine whose distance to `junction_point`
+    is at most `1.0` m. That parent is excluded from clearance queries. The
+    candidate may touch the parent at the junction and must not cross or
+    re-intersect it later. `min_clearance_m` applies only to non-parent spines.
+    Trim distance is the first intersection of the candidate ray with those
+    other spines buffered by `min_clearance_m`, or with a later parent
+    re-intersection.
 
     Dynamic collision-avoidance ladder:
         1. Try all 4 flip quadrants in randomized order at the sampled angle
            and target length.
         2. Re-sample up to `max_angle_attempts` alternate angles within
            `angle_range_deg` across all quadrants.
-        3. Ray-cast length trimming: trim the best bearing to
-           `nearest_hit_distance - min_clearance_m` and accept if the remaining
-           length is at least `min_allowed_length_m`.
+        3. Ray-cast length trimming: trim the best bearing to the clearance
+           hit distance and accept if the remaining length is at least
+           `min_allowed_length_m`.
         4. Drop the candidate (`return None`) if blocked in all directions
            below `min_allowed_length_m`.
 
@@ -1689,10 +2105,13 @@ def _resolve_non_overlapping_spur(
             permitted after dynamic length trimming.
         min_clearance_m (float): Minimum gap in meters maintained between a
             trimmed spur's tip and any blocking spine.
-        existing_geoms (list[LineString]): All spine geometries currently in
-            the network (indexed by `spatial_index`).
-        spatial_index (STRtree): Shapely `STRtree` over `existing_geoms` for
-            collision queries.
+        indexed_geoms (list[LineString]): Spine geometries currently indexed by
+            `spatial_index`.
+        spatial_index (STRtree): Shapely `STRtree` over `indexed_geoms` for
+            spatial collision queries.
+        pending_geoms (list[LineString]): Recently accepted spur geometries not
+            yet folded into `spatial_index` (checked linearly between batched
+            rebuilds).
         rng (np.random.Generator): Seeded random generator for reproducibility.
         max_angle_attempts (int): Maximum alternate angle samples tried before
             falling back to ray-cast length trimming. Defaults to `8`.
@@ -1708,31 +2127,117 @@ def _resolve_non_overlapping_spur(
     TESTS:
         - None (visual test by the user)
     """
-    ## 1. Validate ranges (0 < min_allowed_length_m <= length_min <= length_max,
-    ##    0 < angle_min <= angle_max <= 90, min_clearance_m >= 0, max_angle_attempts >= 1)
-    ## 2. Draw target_length ~ Uniform(length_range_m[0], length_range_m[1])
-    ## 3. Define helper check_ray(bearing_rad, length_m):
-    ##      - Build candidate LineString(junction_point -> endpoint at bearing_rad, length_m)
-    ##      - Build probe LineString starting at junction_point + eps * unit_vec(bearing_rad)
-    ##      - Query spatial_index for geometries intersecting probe (or within min_clearance_m)
-    ##      - If no intersections: return (True, candidate, length_m)
-    ##      - Else compute nearest intersection distance d_hit from junction_point;
-    ##        return (False, None, d_hit - min_clearance_m)
-    ## 4. Build randomized quadrant list: [(side, flip) for side in (-1, 1) for flip in (False, True)]
-    ## 5. Best-trimmed tracker = (best_len = 0.0, best_bearing = None)
-    ## 6. For attempt in range(max_angle_attempts):
-    ##      - Draw alpha_deg ~ Uniform(angle_range_deg[0], angle_range_deg[1])
-    ##      - For (side, flip) in shuffled quadrants:
-    ##          - offset_deg = (180.0 - alpha_deg) if flip else alpha_deg
-    ##          - bearing_rad = parent_tangent_rad + side * radians(offset_deg)
-    ##          - ok, geom, avail_len = check_ray(bearing_rad, target_length)
-    ##          - If ok: return geom
-    ##          - If avail_len > best_len: update best-trimmed tracker
-    ## 7. If best_len >= min_allowed_length_m:
-    ##      - Build trimmed LineString at best_bearing with length min(best_len, target_length)
-    ##      - Verify clearance one final time; return trimmed LineString if clear
-    ## 8. Return None (blocked in all directions below min_allowed_length_m)
-    raise NotImplementedError
+    length_min, length_max = length_range_m
+    angle_min, angle_max = angle_range_deg
+    if not (0.0 < min_allowed_length_m <= length_min <= length_max):
+        raise ValueError("length range is invalid")
+    if not (0.0 < angle_min <= angle_max <= 90.0):
+        raise ValueError("angle range is invalid")
+    if min_clearance_m < 0.0:
+        raise ValueError("min_clearance_m must be >= 0")
+    if max_angle_attempts < 1:
+        raise ValueError("max_angle_attempts must be >= 1")
+
+    target_length = float(rng.uniform(length_min, length_max))
+    parent_geom = _find_parent_geom(junction_point, indexed_geoms)
+
+    def _probe_line(bearing_rad: float, length_m: float) -> LineString:
+        candidate = _ray_linestring(junction_point, bearing_rad, length_m)
+        if length_m <= _SPINE_EPS_M:
+            return candidate
+        start = Point(
+            float(junction_point.x) + _SPINE_EPS_M * math.cos(bearing_rad),
+            float(junction_point.y) + _SPINE_EPS_M * math.sin(bearing_rad),
+        )
+        end = Point(candidate.coords[-1])
+        return LineString([(start.x, start.y), (end.x, end.y)])
+
+    def _clearance_blockers(probe: LineString) -> list[LineString]:
+        blockers: list[LineString] = []
+        query_distance = max(min_clearance_m, 0.0)
+        if len(indexed_geoms) > 0:
+            if query_distance > 0.0:
+                hit_idx = spatial_index.query(
+                    probe,
+                    predicate="dwithin",
+                    distance=query_distance,
+                )
+            else:
+                hit_idx = spatial_index.query(probe, predicate="intersects")
+            for index in hit_idx:
+                geom = indexed_geoms[int(index)]
+                if parent_geom is not None and geom.equals(parent_geom):
+                    continue
+                blockers.append(geom)
+        for geom in pending_geoms:
+            if parent_geom is not None and geom.equals(parent_geom):
+                continue
+            if float(probe.distance(geom)) <= min_clearance_m:
+                blockers.append(geom)
+        return blockers
+
+    def _check_ray(
+        bearing_rad: float,
+        length_m: float,
+    ) -> tuple[bool, LineString | None, float]:
+        candidate = _ray_linestring(junction_point, bearing_rad, length_m)
+        probe = _probe_line(bearing_rad, length_m)
+        parent_hit: float | None = None
+        if parent_geom is not None:
+            parent_hit = _first_hit_distance(
+                candidate,
+                parent_geom,
+                _SPINE_EPS_M,
+            )
+        blockers = _clearance_blockers(probe)
+        parent_ok = parent_geom is None or not _parent_child_conflict(
+            parent_geom,
+            candidate,
+        )
+        if parent_hit is None and not blockers and parent_ok:
+            return True, candidate, length_m
+
+        hit_distances: list[float] = []
+        if parent_hit is not None:
+            hit_distances.append(max(0.0, parent_hit - _SPINE_EPS_M))
+        ray = candidate
+        for blocker in blockers:
+            buffered: BaseGeometry = (
+                blocker.buffer(min_clearance_m)
+                if min_clearance_m > 0.0
+                else blocker
+            )
+            hit = _first_hit_distance(ray, buffered, 0.0)
+            if hit is not None:
+                hit_distances.append(hit)
+        if not hit_distances:
+            return False, None, 0.0
+        avail_len = max(0.0, min(hit_distances))
+        return False, None, avail_len
+
+    quadrants = [(side, flip) for side in (-1, 1) for flip in (False, True)]
+    best_len = 0.0
+    best_bearing: float | None = None
+    for _attempt in range(max_angle_attempts):
+        alpha_deg = float(rng.uniform(angle_min, angle_max))
+        shuffled = quadrants[:]
+        rng.shuffle(shuffled)
+        for side, flip in shuffled:
+            offset_deg = (180.0 - alpha_deg) if flip else alpha_deg
+            bearing_rad = parent_tangent_rad + side * math.radians(offset_deg)
+            ok, geom, avail_len = _check_ray(bearing_rad, target_length)
+            if ok and geom is not None:
+                return geom
+            if avail_len > best_len:
+                best_len = avail_len
+                best_bearing = bearing_rad
+
+    if best_bearing is not None and best_len >= min_allowed_length_m:
+        trimmed_len = min(best_len, target_length)
+        ok, geom, _avail = _check_ray(best_bearing, trimmed_len)
+        if ok and geom is not None:
+            return geom
+    return None
 
 
 def _fractal_draw_spines(
@@ -1757,10 +2262,17 @@ def _fractal_draw_spines(
     Selects only rows where `generation == current_iteration` as parent spines
     (so manual master spines at `generation == 0` branch only in iteration `0`)
     while checking non-overlap against all existing generations
-    (`0..current_iteration`) plus newly accepted sibling spurs via an
-    incrementally refreshed `STRtree`. Spur lengths scale down per iteration by
-    `length_scale_per_iter ** current_iteration` and are capped at
-    `parent_length_ratio_cap * parent.length_m`. Returns the concatenated
+    (`0..current_iteration`) plus newly accepted sibling spurs. Parents are
+    processed in ascending `spine_id` order. To avoid quadratic index rebuild
+    overhead, accepted spurs accumulate in a small `pending_geoms` buffer
+    checked linearly alongside `spatial_index`, and the `STRtree` is rebuilt
+    in batches every `_STRTREE_REBUILD_BATCH_SIZE` additions. Spur lengths
+    scale down per iteration by `length_scale_per_iter ** current_iteration`
+    and are capped at `parent_length_ratio_cap * parent.length_m`. After
+    capping, a parent is skipped when the capped maximum is below
+    `min_allowed_length_m`; if the capped maximum is below the scaled minimum,
+    the minimum is set equal to that maximum. Direct parent spines are
+    excluded from child clearance queries. Returns the concatenated
     `GeoDataFrame` containing all prior generations and the newly generated
     `generation == current_iteration + 1` spines with inherited metadata
     (`spine_name`, `uplift_epoch`, `uplift_strength`).
@@ -1808,34 +2320,105 @@ def _fractal_draw_spines(
     TESTS:
         - None (visual test by the user)
     """
-    ## 1. Validate spines schema (spine_id, parent_id, generation, geometry, etc.) and parameter bounds
-    ## 2. Select parent_rows = spines[spines["generation"] == current_iteration]
-    ##    If parent_rows is empty, return spines.copy()
-    ## 3. Compute iteration length scale = length_scale_per_iter ** current_iteration
-    ##    iter_len_min = new_spines_length_range[0] * scale
-    ##    iter_len_max = new_spines_length_range[1] * scale
-    ##    iter_spacing = max(min_clearance_m, min_junction_spacing_m * scale)
-    ## 4. Initialize existing_geoms = list(spines.geometry), next_spine_id = max(spine_id) + 1
-    ##    and spatial_index = STRtree(existing_geoms)
-    ## 5. Initialize new_records = []
-    ## 6. For each parent row in parent_rows:
-    ##      - Sample ordered junctions via _sample_junction_positions(...)
-    ##      - Cap parent-specific length bounds by parent_length_ratio_cap * parent.length_m
-    ##      - For (arc_dist, junction_pt, tangent_rad) in junctions:
-    ##          - candidate = _resolve_non_overlapping_spur(
-    ##                junction_pt, tangent_rad, parent_len_range, new_spines_angle_range,
-    ##                min_allowed_length_m, min_clearance_m, existing_geoms, spatial_index,
-    ##                rng, max_angle_attempts=max_angle_attempts
-    ##            )
-    ##          - If candidate is not None:
-    ##              - Append record inheriting (spine_name, uplift_epoch, uplift_strength) with:
-    ##                  spine_id = next_spine_id, parent_id = parent.spine_id,
-    ##                  generation = current_iteration + 1, length_m = candidate.length,
-    ##                  geometry = candidate
-    ##              - Increment next_spine_id
-    ##              - Append candidate to existing_geoms and refresh spatial_index
-    ## 7. Concatenate spines with GeoDataFrame(new_records, crs=spines.crs) and return
-    raise NotImplementedError
+    if current_iteration < 0:
+        raise ValueError("current_iteration must be >= 0")
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("spines are missing required lineage columns")
+    if not (0.0 < length_scale_per_iter <= 1.0):
+        raise ValueError("length_scale_per_iter must be in (0, 1]")
+    if not (0.0 < parent_length_ratio_cap <= 1.0):
+        raise ValueError("parent_length_ratio_cap must be in (0, 1]")
+    if reference_length_m <= 0.0:
+        raise ValueError("reference_length_m must be > 0")
+    if min_junction_spacing_m < 0.0 or min_clearance_m < 0.0:
+        raise ValueError("spacing and clearance must be >= 0")
+    if min_allowed_length_m <= 0.0:
+        raise ValueError("min_allowed_length_m must be > 0")
+    if end_margin_frac < 0.0 or end_margin_frac >= 0.5:
+        raise ValueError("end_margin_frac must be in [0.0, 0.5)")
+    if max_angle_attempts < 1:
+        raise ValueError("max_angle_attempts must be >= 1")
+    if new_spines_length_range[0] <= 0.0 or (
+        new_spines_length_range[1] < new_spines_length_range[0]
+    ):
+        raise ValueError("new_spines_length_range is invalid")
+
+    parent_rows = spines[spines["generation"] == current_iteration].sort_values(
+        "spine_id"
+    )
+    if parent_rows.empty:
+        return spines.copy()
+
+    scale = length_scale_per_iter**current_iteration
+    iter_len_min = new_spines_length_range[0] * scale
+    iter_len_max = new_spines_length_range[1] * scale
+    iter_spacing = max(min_clearance_m, min_junction_spacing_m * scale)
+
+    indexed_geoms = [_as_linestring(geom) for geom in spines.geometry]
+    spatial_index = STRtree(indexed_geoms)
+    pending_geoms: list[LineString] = []
+    next_spine_id = int(spines["spine_id"].max()) + 1
+    new_records: list[dict[str, object]] = []
+
+    for parent in parent_rows.itertuples(index=False):
+        parent_line = _as_linestring(parent.geometry)
+        parent_len_max = min(
+            iter_len_max,
+            parent_length_ratio_cap * float(parent.length_m),
+        )
+        parent_len_min = iter_len_min
+        if parent_len_max < min_allowed_length_m:
+            continue
+        parent_len_min = min(parent_len_min, parent_len_max)
+
+        junctions = _sample_junction_positions(
+            parent_line,
+            new_spines_range,
+            reference_length_m,
+            iter_spacing,
+            end_margin_frac,
+            rng,
+        )
+        for _arc_dist, junction_pt, tangent_rad in junctions:
+            candidate = _resolve_non_overlapping_spur(
+                junction_pt,
+                tangent_rad,
+                (parent_len_min, parent_len_max),
+                new_spines_angle_range,
+                min_allowed_length_m,
+                min_clearance_m,
+                indexed_geoms,
+                spatial_index,
+                pending_geoms,
+                rng,
+                max_angle_attempts=max_angle_attempts,
+            )
+            if candidate is None:
+                continue
+            new_records.append(
+                {
+                    "spine_id": next_spine_id,
+                    "parent_id": int(parent.spine_id),
+                    "generation": current_iteration + 1,
+                    "length_m": float(candidate.length),
+                    "spine_name": parent.spine_name,
+                    "uplift_epoch": parent.uplift_epoch,
+                    "uplift_strength": parent.uplift_strength,
+                    "geometry": candidate,
+                }
+            )
+            next_spine_id += 1
+            pending_geoms.append(candidate)
+            if len(pending_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+                indexed_geoms.extend(pending_geoms)
+                pending_geoms.clear()
+                spatial_index = STRtree(indexed_geoms)
+
+    if not new_records:
+        return spines.copy()
+    new_gdf = GeoDataFrame(new_records, crs=spines.crs)
+    combined = pd.concat([spines, new_gdf], ignore_index=True)
+    return GeoDataFrame(combined, crs=spines.crs)
 
 
 def _break_spines(
@@ -1844,36 +2427,52 @@ def _break_spines(
     max_break_angle_deg: float = 5.0,
     angle_decay_scale: float = 1.5,
     max_segment_shift_m: float = 25_000.0,
+    max_segment_offset_m: float = 20_000.0,
     max_segment_length_m: float | None = None,
     perturb_master_spines: bool = True,
     junction_snap_tolerance_m: float = 1.0,
     min_clearance_m: float = 5_000.0,
 ) -> GeoDataFrame:
     """
-    Split spines at child junctions and apply collision-checked angle jitter.
+    Split spines at child junctions and apply collision-checked local jitter.
 
     Nodes every parent `LineString` at the exact origin point of each direct
-    child (within `junction_snap_tolerance_m`), optionally subdivides long
-    unbroken stretches exceeding `max_segment_length_m`, and perturbs the
-    broken-up sections of both canonical master spines (`generation == 0`,
-    enabled by default) and derived spines using a decaying angle distribution
-    on `[0, max_break_angle_deg]`.
+    child (within `junction_snap_tolerance_m`). When `max_segment_length_m` is
+    set, subdivides long unbroken stretches on both canonical master spines
+    and derived spines, including masters that start as a single long segment.
+    Then perturbs the broken-up sections of both canonical master spines
+    (`generation == 0`, enabled by default) and derived spines. Each original
+    spine remains one row. A child origin farther than
+    `junction_snap_tolerance_m` from its parent raises `ValueError`.
 
-    Perturbation magnitudes are capped so that any broken-up section shifts by
-    at most `max_segment_shift_m` (on the order of tens of kilometers by
-    default). Before committing each perturbed section (and any rigidly shifted
+    At each internal break vertex, only the next segment is rotated around
+    that vertex, using a decaying angle distribution on
+    `[0, max_break_angle_deg]`. The remaining downstream chain is then
+    translated by the same displacement so the spine stays connected. A signed
+    lateral offset, drawn uniformly on
+    `[-max_segment_offset_m, max_segment_offset_m]` and applied perpendicular
+    to the incoming segment, then inserts a short jog and steps the downstream
+    section sideways so neighbouring range pieces show a visible discontinuity.
+    Descendants whose junction lies on the moved downstream section are
+    translated by the same vector so junctions stay connected; descendants
+    attached at the break vertex stay put. The local rotation and lateral
+    offset are capped so that any moved vertex, including descendants, shifts
+    by at most `max_segment_shift_m` (on the order of tens of kilometers by
+    default). Before committing each perturbed section (and any translated
     descendant subtrees attached to it), the candidate geometry is verified
     against BOTH:
         1. Intra-spine overlap — no self-intersection or crossing between
            broken-up sections of the same spine (excluding shared break
            vertices).
-        2. Inter-spine overlap — no crossing or clearance violation
-           (`< min_clearance_m`) against any other broken-up section or spine
-           in the network (excluding intentional junction touches).
+        2. Inter-spine overlap — parent-child pairs may touch at their shared
+           junction and must not cross later; all other pairs must also keep
+           `min_clearance_m`. Checks use a batched `STRtree` plus a small
+           `dirty_geoms` overlay of recently modified spines rebuilt every
+           `_STRTREE_REBUILD_BATCH_SIZE` updates.
 
-    If an overlap is detected, the perturbation is halved (up to bounded
-    retries) or skipped for that break vertex so the final ridge graph remains
-    connected and overlap-free.
+    If an overlap is detected, the angle and lateral offset are halved (up to
+    4 retries) or skipped for that break vertex so the final ridge graph
+    remains overlap-free, with each spine still stored as one `LineString`.
 
     ARGS:
         spines (GeoDataFrame): Complete multi-generation spine network produced
@@ -1888,10 +2487,14 @@ def _break_spines(
         max_segment_shift_m (float): Maximum allowed displacement in meters of
             any broken-up section (order of tens of kilometers). Defaults to
             `25_000.0`.
+        max_segment_offset_m (float): Maximum absolute lateral offset in meters
+            applied to the downstream section at each break, producing a
+            sideways step between neighbouring range pieces. Defaults to
+            `20_000.0`.
         max_segment_length_m (float | None): Optional maximum straight segment
             length in meters; segments longer than this are subdivided before
-            perturbation. `None` splits only at child junctions. Defaults to
-            `None`.
+            perturbation on master and derived spines alike. `None` splits
+            only at child junctions. Defaults to `None`.
         perturb_master_spines (bool): Whether to apply jitter to canonical
             master spines (`generation == 0`) in addition to derived spines.
             Defaults to `True`.
@@ -1903,47 +2506,270 @@ def _break_spines(
 
     RETURNS:
         GeoDataFrame: Topologically noded and jittered spine network preserving
-            all lineage columns, CRS, connectivity, and strict non-overlap
-            across all broken-up sections.
+            all lineage columns, CRS, and strict non-overlap across all
+            broken-up sections, with local kinks and lateral steps on the
+            perturbed spines.
 
     RAISES:
         ValueError: If `max_break_angle_deg < 0`, `angle_decay_scale <= 0`,
-            `max_segment_shift_m < 0`, `max_segment_length_m <= 0`,
-            `min_clearance_m < 0`, or required columns are missing.
+            `max_segment_shift_m < 0`, `max_segment_offset_m < 0`,
+            `max_segment_length_m <= 0`, `min_clearance_m < 0`, required
+            columns are missing, or a child origin lies farther than
+            `junction_snap_tolerance_m` from its parent.
 
     TESTS:
         - None (visual test by the user)
     """
-    ## 1. Validate parameters and required lineage columns (spine_id, parent_id, generation)
-    ## 2. Build parent -> children adjacency map from parent_id
-    ## 3. Step A — Junction noding & optional subdivision:
-    ##      For each spine:
-    ##        - Collect exact start points of all direct children (snapped within junction_snap_tolerance_m)
-    ##        - Split parent LineString into ordered broken-up sections at those junction vertices
-    ##        - If max_segment_length_m is set, subdivide any section longer than max_segment_length_m
-    ## 4. Step B — Collision-checked jitter across broken-up sections (if max_break_angle_deg > 0):
-    ##      Traverse spines in ascending generation order:
-    ##        - If generation == 0 and not perturb_master_spines: keep geometry unperturbed
-    ##        - For each internal break vertex along the spine's broken-up sections:
-    ##            - Draw deflection magnitude ~ TruncatedExponential(scale=angle_decay_scale, upper=max_break_angle_deg)
-    ##            - Draw sign in {-1, +1} with p=0.5; delta_theta = sign * magnitude
-    ##            - Clamp effective delta_theta so the max vertex shift of the affected broken-up
-    ##              section(s) does not exceed max_segment_shift_m (order of 10s of km)
-    ##            - Compute candidate perturbed sections and rigidly update attached downstream
-    ##              descendant subtrees so all junctions stay connected
-    ##            - Test candidate sections for:
-    ##                (a) Intra-spine overlap: candidate polyline is simple (no self-intersection or
-    ##                    crossing between broken-up sections of the same spine, and adjacent sections
-    ##                    meet only at their shared break vertex)
-    ##                (b) Inter-spine overlap: query STRtree over all non-descendant broken-up
-    ##                    sections/spines; reject any crossing or min_clearance_m violation
-    ##                    (excluding intentional exact junction touches)
-    ##            - If either overlap check fails: halve delta_theta (up to 4 retries) or skip this vertex
-    ##            - Commit accepted perturbed sections + updated descendants and refresh spatial index
-    ## 5. Reassemble each spine's updated broken-up sections (preserving all break/junction vertices)
-    ##    and recompute length_m
-    ## 6. Return updated GeoDataFrame preserving CRS and all lineage attributes
-    raise NotImplementedError
+    if max_break_angle_deg < 0.0:
+        raise ValueError("max_break_angle_deg must be >= 0")
+    if angle_decay_scale <= 0.0:
+        raise ValueError("angle_decay_scale must be > 0")
+    if max_segment_shift_m < 0.0:
+        raise ValueError("max_segment_shift_m must be >= 0")
+    if max_segment_offset_m < 0.0:
+        raise ValueError("max_segment_offset_m must be >= 0")
+    if max_segment_length_m is not None and max_segment_length_m <= 0.0:
+        raise ValueError("max_segment_length_m must be > 0")
+    if min_clearance_m < 0.0:
+        raise ValueError("min_clearance_m must be >= 0")
+    if junction_snap_tolerance_m < 0.0:
+        raise ValueError("junction_snap_tolerance_m must be >= 0")
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("spines are missing required lineage columns")
+
+    working = spines.copy().reset_index(drop=True)
+    geom_by_id: dict[int, LineString] = {
+        int(row.spine_id): _as_linestring(row.geometry)
+        for row in working.itertuples(index=False)
+    }
+    parent_of: dict[int, int] = {
+        int(row.spine_id): int(row.parent_id)
+        for row in working.itertuples(index=False)
+    }
+    children_of: dict[int, list[int]] = {spine_id: [] for spine_id in geom_by_id}
+    for spine_id, parent_id in parent_of.items():
+        if parent_id >= 0:
+            if parent_id not in children_of:
+                raise ValueError("parent_id does not match any spine_id")
+            children_of[parent_id].append(spine_id)
+
+    for parent_id, child_ids in children_of.items():
+        parent_line = geom_by_id[parent_id]
+        junction_distances: list[float] = []
+        for child_id in child_ids:
+            child_line = geom_by_id[child_id]
+            child_start = Point(child_line.coords[0])
+            if float(child_start.distance(parent_line)) > junction_snap_tolerance_m:
+                raise ValueError(
+                    "child origin is farther than junction_snap_tolerance_m"
+                )
+            snap_distance = float(parent_line.project(child_start))
+            snapped = parent_line.interpolate(snap_distance)
+            child_coords = _line_coords(child_line)
+            child_coords[0] = (float(snapped.x), float(snapped.y))
+            geom_by_id[child_id] = LineString(child_coords)
+            junction_distances.append(snap_distance)
+        noded = _insert_distances_on_line(parent_line, junction_distances)
+        if max_segment_length_m is not None:
+            noded = _subdivide_long_segments(noded, max_segment_length_m)
+        geom_by_id[parent_id] = noded
+
+    if max_segment_length_m is not None:
+        for spine_id, line in list(geom_by_id.items()):
+            geom_by_id[spine_id] = _subdivide_long_segments(
+                line,
+                max_segment_length_m,
+            )
+
+    if max_break_angle_deg > 0.0 or max_segment_offset_m > 0.0:
+        spine_ids = [
+            int(spine_id)
+            for spine_id in working.sort_values(
+                ["generation", "spine_id"]
+            )["spine_id"].tolist()
+        ]
+        generation_of = {
+            int(row.spine_id): int(row.generation)
+            for row in working.itertuples(index=False)
+        }
+        current_ids = list(geom_by_id)
+        current_geoms = [geom_by_id[spine_id] for spine_id in current_ids]
+        spatial_index = STRtree(current_geoms)
+        dirty_geoms: dict[int, LineString] = {}
+        id_to_index = {
+            spine_id: index for index, spine_id in enumerate(current_ids)
+        }
+
+        def _geom_for(spine_id: int, overrides: dict[int, LineString]) -> LineString:
+            if spine_id in overrides:
+                return overrides[spine_id]
+            if spine_id in dirty_geoms:
+                return dirty_geoms[spine_id]
+            return geom_by_id[spine_id]
+
+        def _candidate_ok(overrides: dict[int, LineString]) -> bool:
+            moved_ids = set(overrides)
+            for spine_id, geom in overrides.items():
+                if not geom.is_simple:
+                    return False
+            checked: set[tuple[int, int]] = set()
+            for spine_id in moved_ids:
+                geom = overrides[spine_id]
+                query_distance = max(min_clearance_m, _SPINE_EPS_M)
+                hit_idx = spatial_index.query(
+                    geom,
+                    predicate="dwithin",
+                    distance=query_distance,
+                )
+                neighbor_ids = {
+                    current_ids[int(index)]
+                    for index in hit_idx
+                    if current_ids[int(index)] not in dirty_geoms
+                    and current_ids[int(index)] not in moved_ids
+                }
+                neighbor_ids.update(
+                    dirty_id
+                    for dirty_id in dirty_geoms
+                    if dirty_id not in moved_ids
+                )
+                neighbor_ids.update(moved_ids - {spine_id})
+                for other_id in neighbor_ids:
+                    pair = (min(spine_id, other_id), max(spine_id, other_id))
+                    if pair in checked:
+                        continue
+                    checked.add(pair)
+                    other_geom = _geom_for(other_id, overrides)
+                    parent_child = (
+                        parent_of.get(spine_id) == other_id
+                        or parent_of.get(other_id) == spine_id
+                    )
+                    if parent_child:
+                        if parent_of.get(spine_id) == other_id:
+                            conflict = _parent_child_conflict(other_geom, geom)
+                        else:
+                            conflict = _parent_child_conflict(geom, other_geom)
+                    else:
+                        conflict = float(geom.distance(other_geom)) < min_clearance_m
+                    if conflict:
+                        return False
+            return True
+
+        for spine_id in spine_ids:
+            if generation_of[spine_id] == 0 and not perturb_master_spines:
+                continue
+            coords = _line_coords(geom_by_id[spine_id])
+            if len(coords) < 3:
+                continue
+            for vertex_index in range(len(coords) - 2, 0, -1):
+                coords = _line_coords(geom_by_id[spine_id])
+                pivot = coords[vertex_index]
+                prev_point = coords[vertex_index - 1]
+                next_point = coords[vertex_index + 1]
+                downstream_points = coords[vertex_index + 1 :]
+                moved_child_ids: set[int] = set()
+                for child_id in children_of[spine_id]:
+                    child_start = geom_by_id[child_id].coords[0]
+                    on_downstream = any(
+                        math.hypot(
+                            float(child_start[0]) - point[0],
+                            float(child_start[1]) - point[1],
+                        )
+                        <= _SPINE_EPS_M
+                        for point in downstream_points
+                    )
+                    if on_downstream:
+                        moved_child_ids.add(child_id)
+                        moved_child_ids.update(
+                            _collect_descendant_ids(child_id, children_of)
+                        )
+
+                if max_break_angle_deg > 0.0:
+                    magnitude = _truncated_exponential(
+                        rng,
+                        angle_decay_scale,
+                        max_break_angle_deg,
+                    )
+                    angle_sign = -1.0 if float(rng.random()) < 0.5 else 1.0
+                    delta_deg = angle_sign * magnitude
+                else:
+                    delta_deg = 0.0
+                delta_rad = _clamp_rotation_rad(
+                    math.radians(delta_deg),
+                    pivot,
+                    [next_point],
+                    max_segment_shift_m,
+                )
+                perp_x, perp_y = _unit_perp(
+                    pivot[0] - prev_point[0],
+                    pivot[1] - prev_point[1],
+                )
+                if max_segment_offset_m > 0.0 and (perp_x != 0.0 or perp_y != 0.0):
+                    offset_sign = -1.0 if float(rng.random()) < 0.5 else 1.0
+                    offset_m = offset_sign * float(
+                        rng.uniform(0.0, max_segment_offset_m)
+                    )
+                else:
+                    offset_m = 0.0
+                accepted = False
+                for _retry in range(_BREAK_HALVING_RETRIES + 1):
+                    rotated_next = _rotate_xy(
+                        next_point[0],
+                        next_point[1],
+                        pivot[0],
+                        pivot[1],
+                        delta_rad,
+                    )
+                    rot_dx = rotated_next[0] - next_point[0]
+                    rot_dy = rotated_next[1] - next_point[1]
+                    clamped_offset_m = _clamp_offset_to_shift(
+                        offset_m,
+                        rot_dx,
+                        rot_dy,
+                        perp_x,
+                        perp_y,
+                        max_segment_shift_m,
+                    )
+                    offset_dx = clamped_offset_m * perp_x
+                    offset_dy = clamped_offset_m * perp_y
+                    dx = rot_dx + offset_dx
+                    dy = rot_dy + offset_dy
+                    new_coords = list(coords[: vertex_index + 1])
+                    if math.hypot(offset_dx, offset_dy) > _SPINE_EPS_M:
+                        new_coords.append(
+                            (pivot[0] + offset_dx, pivot[1] + offset_dy)
+                        )
+                    new_coords.extend(
+                        _translate_xy(x, y, dx, dy)
+                        for x, y in coords[vertex_index + 1 :]
+                    )
+                    overrides = {spine_id: LineString(new_coords)}
+                    for moved_id in moved_child_ids:
+                        overrides[moved_id] = _translate_linestring(
+                            geom_by_id[moved_id],
+                            dx,
+                            dy,
+                        )
+                    if _candidate_ok(overrides):
+                        for moved_id, moved_geom in overrides.items():
+                            geom_by_id[moved_id] = moved_geom
+                            dirty_geoms[moved_id] = moved_geom
+                            current_geoms[id_to_index[moved_id]] = moved_geom
+                        accepted = True
+                        break
+                    delta_rad *= 0.5
+                    offset_m *= 0.5
+                if accepted and len(dirty_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+                    current_geoms = [
+                        geom_by_id[current_id] for current_id in current_ids
+                    ]
+                    spatial_index = STRtree(current_geoms)
+                    dirty_geoms.clear()
+
+    working["geometry"] = [
+        geom_by_id[int(spine_id)] for spine_id in working["spine_id"].tolist()
+    ]
+    working["length_m"] = working.geometry.length.astype(float)
+    return GeoDataFrame(working, crs=spines.crs)
 
 
 def draw_mountain_spines(
@@ -1968,6 +2794,7 @@ def draw_mountain_spines(
     max_break_angle_deg: float = 5.0,
     angle_decay_scale: float = 1.5,
     max_segment_shift_m: float = 25_000.0,
+    max_segment_offset_m: float = 20_000.0,
     max_segment_length_m: float | None = None,
     perturb_master_spines: bool = True,
     junction_snap_tolerance_m: float = 1.0,
@@ -1983,16 +2810,22 @@ def draw_mountain_spines(
            (`_fractal_draw_spines`), where each iteration branches new spurs
            only off the previous generation while enforcing strict non-overlap
            against the entire accumulated network via dynamic flipping, angle
-           retries, and ray-cast length trimming.
-        3. Node all spines at child junctions and apply collision-checked
-           decaying angle jitter (`_break_spines`), perturbing canonical master
-           spines by default with bounded broken-section shifts on the order of
-           tens of kilometers while preventing overlaps among broken-up
-           sections and adjacent spines.
+           retries, and ray-cast length trimming. Direct parent spines are
+           excluded from child clearance queries; parent-child contact is
+           allowed only at the shared junction.
+        3. Node all spines at child junctions, subdivide long master and
+           derived segments when `max_segment_length_m` is set, and apply
+           collision-checked local jitter (`_break_spines`). Canonical master
+           spines are perturbed by default. Each break rotates only the next
+           segment, translates the remaining downstream chain, and inserts a
+           bounded lateral jog so neighbouring range pieces step sideways,
+           with broken-section shifts on the order of tens of kilometers and
+           no overlaps among broken-up sections and adjacent spines.
         4. Save the complete multi-generation `LineString` network (with
            lineage attributes `spine_id`, `parent_id`, `generation`,
            `length_m`, `spine_name`, `uplift_epoch`, `uplift_strength`) to
-           `output_layer` in `spine_output_gpkg_path`.
+           `output_layer` in `spine_output_gpkg_path`. If that layer already
+           exists, it is replaced.
 
     ARGS:
         spine_input_gpkg_path (str | Path): Path to the input GeoPackage
@@ -2041,9 +2874,12 @@ def draw_mountain_spines(
         max_segment_shift_m (float): Maximum shift in meters permitted for any
             broken-up section during jitter (order of tens of kilometers).
             Defaults to `25_000.0`.
+        max_segment_offset_m (float): Maximum absolute lateral offset in meters
+            applied to the downstream section at each break. Defaults to
+            `20_000.0`.
         max_segment_length_m (float | None): Optional maximum straight segment
-            length in meters for additional subdivision between junctions.
-            Defaults to `None`.
+            length in meters for additional subdivision between junctions on
+            master and derived spines. Defaults to `None`.
         perturb_master_spines (bool): Whether to jitter canonical master spines
             (`generation == 0`) along with derived spines. Defaults to `True`.
         junction_snap_tolerance_m (float): Distance tolerance in meters when
@@ -2055,48 +2891,56 @@ def draw_mountain_spines(
 
     RAISES:
         FileNotFoundError: If `spine_input_gpkg_path` does not exist.
-        ValueError: If `input_layer` or `output_layer` is empty, required
-            columns are missing, `spine_epoch` yields no spines,
-            `process_iterations < 0`, or any fractal/break parameter fails
-            validation.
+        ValueError: If `input_layer` or `output_layer` is empty, `input_layer`
+            is missing, required columns are missing, `spine_epoch` yields no
+            spines, `process_iterations < 0`, or any fractal/break parameter
+            fails validation.
 
     TESTS:
         - None (visual test by the user)
     """
-    ## 1. Validate wrapper arguments (process_iterations >= 0, non-empty layer names)
-    ##    and initialize seeded RNG: rng = np.random.default_rng(seed)
+    if process_iterations < 0:
+        raise ValueError("process_iterations must be >= 0")
+    if input_layer == "" or output_layer == "":
+        raise ValueError("input_layer and output_layer must be non-empty")
 
-    ## 2. spines = _load_epoch_spines(spine_input_gpkg_path, input_layer, spine_epoch)
+    rng = np.random.default_rng(seed)
+    spines = _load_epoch_spines(
+        spine_input_gpkg_path,
+        input_layer,
+        spine_epoch,
+    )
+    for iteration in range(process_iterations):
+        spines = _fractal_draw_spines(
+            spines=spines,
+            current_iteration=iteration,
+            new_spines_range=new_spines_range,
+            new_spines_length_range=new_spines_length_range,
+            new_spines_angle_range=new_spines_angle_range,
+            rng=rng,
+            length_scale_per_iter=length_scale_per_iter,
+            parent_length_ratio_cap=parent_length_ratio_cap,
+            reference_length_m=reference_length_m,
+            min_junction_spacing_m=min_junction_spacing_m,
+            min_allowed_length_m=min_allowed_length_m,
+            min_clearance_m=min_clearance_m,
+            end_margin_frac=end_margin_frac,
+            max_angle_attempts=max_angle_attempts,
+        )
 
-    ## 3. For iteration in range(process_iterations):
-    ##        spines = _fractal_draw_spines(
-    ##            spines=spines,
-    ##            current_iteration=iteration,
-    ##            new_spines_range=new_spines_range,
-    ##            new_spines_length_range=new_spines_length_range,
-    ##            new_spines_angle_range=new_spines_angle_range,
-    ##            rng=rng,
-    ##            length_scale_per_iter=length_scale_per_iter,
-    ##            parent_length_ratio_cap=parent_length_ratio_cap,
-    ##            reference_length_m=reference_length_m,
-    ##            min_junction_spacing_m=min_junction_spacing_m,
-    ##            min_allowed_length_m=min_allowed_length_m,
-    ##            min_clearance_m=min_clearance_m,
-    ##            end_margin_frac=end_margin_frac,
-    ##            max_angle_attempts=max_angle_attempts,
-    ##        )
+    spines = _break_spines(
+        spines=spines,
+        rng=rng,
+        max_break_angle_deg=max_break_angle_deg,
+        angle_decay_scale=angle_decay_scale,
+        max_segment_shift_m=max_segment_shift_m,
+        max_segment_offset_m=max_segment_offset_m,
+        max_segment_length_m=max_segment_length_m,
+        perturb_master_spines=perturb_master_spines,
+        junction_snap_tolerance_m=junction_snap_tolerance_m,
+        min_clearance_m=min_clearance_m,
+    )
 
-    ## 4. spines = _break_spines(
-    ##        spines=spines,
-    ##        rng=rng,
-    ##        max_break_angle_deg=max_break_angle_deg,
-    ##        angle_decay_scale=angle_decay_scale,
-    ##        max_segment_shift_m=max_segment_shift_m,
-    ##        max_segment_length_m=max_segment_length_m,
-    ##        perturb_master_spines=perturb_master_spines,
-    ##        junction_snap_tolerance_m=junction_snap_tolerance_m,
-    ##        min_clearance_m=min_clearance_m,
-    ##    )
-
-    ## 5. Ensure parent directory of spine_output_gpkg_path exists and write spines
-    ##    to spine_output_gpkg_path (driver="GPKG", layer=output_layer)
+    output_path = Path(spine_output_gpkg_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    spines.to_file(output_path, layer=output_layer, driver="GPKG")

@@ -614,13 +614,26 @@ def _read_spines(
     Tests:
         - None (visual test by the user)
     """
-    ## 1. Validate spine_gpkg_path exists and spine_layer_name is non-empty
-    ## 2. List layers via geopandas.list_layers(spine_gpkg_path); raise ValueError if spine_layer_name is absent
-    ## 3. Read gdf = gpd.read_file(spine_gpkg_path, layer=spine_layer_name)
-    ## 4. Verify {"geometry", "generation", "uplift_epoch"} <= set(gdf.columns)
-    ## 5. Filter rows where gdf["uplift_epoch"] == spine_epoch; raise ValueError if empty
-    ## 6. Return filtered GeoDataFrame
-    raise NotImplementedError
+    spine_path = Path(spine_gpkg_path)
+    if not spine_path.exists():
+        raise FileNotFoundError(f"Spine GeoPackage does not exist: {spine_path}")
+    if spine_layer_name == "":
+        raise ValueError("spine_layer_name must be non-empty")
+
+    layers = gpd.list_layers(spine_path)
+    layer_names = {str(name) for name in layers["name"].tolist()}
+    if spine_layer_name not in layer_names:
+        raise ValueError(f"spine_layer_name not found: {spine_layer_name}")
+
+    spines = gpd.read_file(spine_path, layer=spine_layer_name)
+    required_columns = {"geometry", "generation", "uplift_epoch"}
+    if not required_columns <= set(spines.columns):
+        raise ValueError("spine layer is missing required columns")
+
+    filtered = spines[spines["uplift_epoch"] == spine_epoch]
+    if filtered.empty:
+        raise ValueError(f"no spines match spine_epoch={spine_epoch}")
+    return filtered
 
 
 def _build_spine_generation_style(
@@ -667,16 +680,51 @@ def _build_spine_generation_style(
     Tests:
         - None (visual test by the user)
     """
-    ## 1. Validate inputs (non-empty generations, valid plt.get_cmap(cmap_name),
-    ##    0.0 < max_shade <= 1.0, 0.0 < min_linewidth <= base_linewidth)
-    ## 2. Extract sorted unique generation values: sorted_gens = sorted(set(generations))
-    ## 3. Sample n = len(sorted_gens) positions evenly across [0.0, max_shade]
-    ##    (using [0.0] if n == 1) and evaluate cmap(pos) for each generation
-    ## 4. Linearly interpolate linewidths from base_linewidth down to min_linewidth
-    ##    (using [base_linewidth] if n == 1)
-    ## 5. Build Line2D legend handles labeled e.g. "Gen 0 (master)" for 0 and "Gen k" for k > 0
-    ## 6. Return (color_map, linewidth_map, legend_handles)
-    raise NotImplementedError
+    if len(generations) == 0:
+        raise ValueError("generations must be non-empty")
+    try:
+        cmap = plt.get_cmap(cmap_name)
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"Invalid cmap_name: {cmap_name}") from exc
+    if max_shade <= 0.0 or max_shade > 1.0:
+        raise ValueError("max_shade must be in (0.0, 1.0]")
+    if base_linewidth <= 0.0 or min_linewidth <= 0.0:
+        raise ValueError("linewidths must be positive")
+    if min_linewidth > base_linewidth:
+        raise ValueError("min_linewidth must be <= base_linewidth")
+
+    sorted_gens = sorted({int(generation) for generation in generations})
+    n_gens = len(sorted_gens)
+    if n_gens == 1:
+        positions = [0.0]
+        linewidths = [base_linewidth]
+    else:
+        positions = np.linspace(0.0, max_shade, n_gens).tolist()
+        linewidths = np.linspace(base_linewidth, min_linewidth, n_gens).tolist()
+
+    color_map: dict[int, Any] = {}
+    linewidth_map: dict[int, float] = {}
+    legend_handles: list[Line2D] = []
+    for generation, position, linewidth in zip(
+        sorted_gens,
+        positions,
+        linewidths,
+        strict=True,
+    ):
+        color = cmap(float(position))
+        color_map[generation] = color
+        linewidth_map[generation] = float(linewidth)
+        label = "Gen 0 (master)" if generation == 0 else f"Gen {generation}"
+        legend_handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=color,
+                linewidth=float(linewidth),
+                label=label,
+            )
+        )
+    return color_map, linewidth_map, legend_handles
 
 
 def visualize_mountain_spines(
@@ -750,24 +798,72 @@ def visualize_mountain_spines(
     Tests:
         - None (visual test by the user)
     """
-    ## 1. Validate bbox (maxx > minx, maxy > miny) and mask argument lengths
-    ## 2. spines = _read_spines(spine_gpkg_path, spine_layer_name, spine_epoch)
-    ## 3. color_map, linewidth_map, legend_handles = _build_spine_generation_style(
-    ##        spines["generation"].tolist(),
-    ##        cmap_name=cmap_name,
-    ##        max_shade=max_shade,
-    ##        base_linewidth=base_linewidth,
-    ##        min_linewidth=min_linewidth,
-    ##    )
-    ## 4. Create figure and axes: figure, ax = plt.subplots(figsize=figsize)
-    ## 5. If mask_paths is provided:
-    ##      - masks = _load_vector_masks(mask_paths, mask_layers=mask_layers, mask_names=mask_names, target_crs=spines.crs)
-    ##      - _plot_vector_masks(ax, masks, mask_color=mask_color, mask_alpha=1.0)
-    ##      - Append mask Patch handles to legend_handles
-    ## 6. For generation in sorted(color_map.keys(), reverse=True):
-    ##      - subset = spines[spines["generation"] == generation]
-    ##      - subset.plot(ax=ax, color=color_map[generation], linewidth=linewidth_map[generation])
-    ## 7. Apply bbox limits (xlim=(minx, maxx), ylim=(miny, maxy)), set equal aspect,
-    ##    disable autoscale, and clip all artists to ax.patch
-    ## 8. Attach legend(handles=legend_handles, loc="lower right"), optional title,
-    ##    Easting/Northing labels, tight_layout(), and plt.show()
+    minx, miny, maxx, maxy = bbox
+    if maxx <= minx or maxy <= miny:
+        raise ValueError("bbox must have positive width and height")
+    if mask_paths is not None:
+        if mask_layers is not None and len(mask_layers) != len(mask_paths):
+            raise ValueError("mask_layers length must match mask_paths")
+        if mask_names is not None and len(mask_names) != len(mask_paths):
+            raise ValueError("mask_names length must match mask_paths")
+        if not isinstance(mask_color, str) and len(mask_color) != len(mask_paths):
+            raise ValueError("mask_color sequence length must match mask_paths")
+
+    spines = _read_spines(spine_gpkg_path, spine_layer_name, spine_epoch)
+    color_map, linewidth_map, spine_legend_handles = _build_spine_generation_style(
+        [int(generation) for generation in spines["generation"].tolist()],
+        cmap_name=cmap_name,
+        max_shade=max_shade,
+        base_linewidth=base_linewidth,
+        min_linewidth=min_linewidth,
+    )
+    legend_handles: list[Line2D | Patch] = list(spine_legend_handles)
+
+    figure, ax = plt.subplots(figsize=figsize)
+    if mask_paths is not None:
+        masks = _load_vector_masks(
+            mask_paths,
+            mask_layers=mask_layers,
+            mask_names=mask_names,
+            target_crs=spines.crs,
+        )
+        _plot_vector_masks(
+            ax,
+            masks,
+            mask_color=mask_color,
+            mask_alpha=1.0,
+        )
+        for index, (label, _gdf) in enumerate(masks):
+            color = mask_color if isinstance(mask_color, str) else mask_color[index]
+            legend_handles.append(
+                Patch(
+                    facecolor=color,
+                    edgecolor=color,
+                    label=label,
+                    alpha=1.0,
+                )
+            )
+
+    for generation in sorted(color_map, reverse=True):
+        subset = spines[spines["generation"] == generation]
+        subset.plot(
+            ax=ax,
+            color=color_map[generation],
+            linewidth=linewidth_map[generation],
+        )
+
+    ax.set_xlim(minx, maxx)
+    ax.set_ylim(miny, maxy)
+    ax.set_aspect("equal")
+    ax.set_autoscale_on(False)
+    for artist in (*ax.collections, *ax.patches, *ax.images, *ax.lines):
+        artist.set_clip_on(True)
+        artist.set_clip_path(ax.patch)
+
+    ax.legend(handles=legend_handles, loc="lower right")
+    if title is not None:
+        ax.set_title(title)
+    ax.set_xlabel("Easting")
+    ax.set_ylabel("Northing")
+    figure.tight_layout()
+    plt.show()

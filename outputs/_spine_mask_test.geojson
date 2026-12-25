@@ -1,0 +1,8 @@
+{
+"type": "FeatureCollection",
+"name": "_spine_mask_test",
+"crs": { "type": "name", "properties": { "name": "urn:ogc:def:crs:EPSG::3857" } },
+"features": [
+{ "type": "Feature", "properties": { "name": "Ocean" }, "geometry": { "type": "Polygon", "coordinates": [ [ [ 30.0, -10.0 ], [ 30.0, 30.0 ], [ -10.0, 30.0 ], [ -10.0, -10.0 ], [ 30.0, -10.0 ] ] ] } }
+]
+}
