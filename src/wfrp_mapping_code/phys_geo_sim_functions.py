@@ -8,10 +8,13 @@ from typing import Literal
 
 import numpy as np
 import rasterio  # type: ignore[import-untyped]
+from geopandas import GeoDataFrame  # type: ignore[import-untyped]
 from numpy.typing import NDArray
 from pyproj import CRS
 from rasterio.transform import from_origin  # type: ignore[import-untyped]
 from rasterio.warp import Resampling, reproject  # type: ignore[import-untyped]
+from shapely.geometry import LineString, Point  # type: ignore[import-untyped]
+from shapely.strtree import STRtree  # type: ignore[import-untyped]
 
 #### CONSTANTS & utilities ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -1518,3 +1521,491 @@ def make_base_geology(
         transform=transform,
     ) as dataset:
         dataset.write(base_geo_raster.astype(np.uint8))
+
+
+
+##########################################################################################################################
+#### DRAW MOUNTAIN SPINES ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+##########################################################################################################################
+
+_SPINE_REQUIRED_COLUMNS = frozenset(
+    {"geometry", "uplift_epoch", "uplift_strength", "spine_name"}
+)
+
+
+def _load_epoch_spines(
+    spine_input_gpkg_path: str | Path,
+    spine_epoch: int,
+    input_layer: str = "mountain_spines_01",
+) -> GeoDataFrame:
+    """
+    Load, validate, and normalize manual mountain spines for a single epoch.
+
+    Proposed spec-gap solutions encoded here:
+        - Explicit GeoPackage layer selection (`input_layer`, defaulting to
+          `"mountain_spines_01"` per the dev runner notebook).
+        - Validates required schema (`geometry`, `uplift_epoch`,
+          `uplift_strength`, `spine_name`), non-empty epoch filter result, and
+          that the input CRS is projected (linear meter units required for
+          lengths, spacing, and angles).
+        - Explodes any `MultiLineString` features into individual `LineString`
+          rows so downstream tangent/splitting logic handles a uniform geometry
+          type.
+        - Initializes lineage metadata columns needed across fractal iterations
+          and downstream Step 6 (`elevate_mountains`): `spine_id` (unique int),
+          `parent_id` (`-1` for master spines), `generation` (`0`), and
+          `length_m`.
+
+    ARGS:
+        spine_input_gpkg_path (str | Path): Path to the input GeoPackage
+            containing manually drawn mountain axes.
+        spine_epoch (int): Orogeny epoch to filter on (`uplift_epoch == spine_epoch`).
+        input_layer (str): Layer name inside the GeoPackage. Defaults to
+            `"mountain_spines_01"`.
+
+    RETURNS:
+        GeoDataFrame: Filtered `LineString` GeoDataFrame for `spine_epoch` with
+            lineage columns (`spine_id`, `parent_id`, `generation`, `length_m`,
+            `spine_name`, `uplift_epoch`, `uplift_strength`, `geometry`).
+
+    RAISES:
+        FileNotFoundError: If `spine_input_gpkg_path` does not exist.
+        ValueError: If required columns are missing, the CRS is missing or
+            non-projected, non-line geometries are present, or no spines match
+            `spine_epoch`.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Check spine_input_gpkg_path exists; read layer via geopandas.read_file(path, layer=input_layer)
+    ## 2. Verify CRS is present and projected (crs.is_projected == True)
+    ## 3. Verify _SPINE_REQUIRED_COLUMNS <= set(gdf.columns)
+    ## 4. Filter rows where gdf["uplift_epoch"] == spine_epoch; raise ValueError if empty
+    ## 5. Explode MultiLineString geometries to single LineStrings; verify all geometries are valid LineStrings
+    ## 6. Reset index and populate lineage columns:
+    ##      spine_id = 0..N-1
+    ##      parent_id = -1
+    ##      generation = 0
+    ##      length_m = geometry.length
+    ## 7. Return normalized GeoDataFrame
+    raise NotImplementedError
+
+
+def _sample_junction_positions(
+    parent_line: LineString,
+    sub_spine_count_range: tuple[float, float],
+    reference_length_m: float,
+    min_junction_spacing_m: float,
+    end_margin_frac: float,
+    rng: np.random.Generator,
+) -> list[tuple[float, Point, float]]:
+    """
+    Sample spaced junction points and local tangent headings along a parent spine.
+
+    Proposed spec-gap solutions encoded here:
+        - Length-scaled spur count: scales `sub_spine_count_range` by
+          `parent_line.length / reference_length_m` (clamped so very short
+          segments can draw 0 spurs and spacing cannot exceed available length).
+        - Interior margins & anti-clumping: restricts junctions to
+          `[end_margin_frac, 1 - end_margin_frac]` of parent length and
+          enforces `min_junction_spacing_m` via jittered stratified placement
+          so adjacent spurs do not spawn on top of each other.
+        - Local tangent heading: computes heading (radians) from the parent
+          segment containing each junction point, supporting curved multi-vertex
+          master spines rather than assuming straight segments.
+        - "Inside-out" priority ordering: sorts sampled junctions by distance
+          from the parent midpoint (`abs(dist - 0.5 * L)`) so central spurs are
+          placed first and outer/tip spurs adapt around them.
+
+    ARGS:
+        parent_line (LineString): Parent spine geometry in projected CRS units.
+        sub_spine_count_range (tuple[float, float]): `(min_count, max_count)`
+            expected spur count for a spine of length `reference_length_m`.
+        reference_length_m (float): Reference parent length in meters used to
+            scale spur counts proportionally across different spine lengths.
+        min_junction_spacing_m (float): Minimum arc-length separation in meters
+            between consecutive junctions on the same parent spine.
+        end_margin_frac (float): Fraction of parent length excluded at each end
+            (e.g., `0.05` keeps junctions within `[5%, 95%]` of length).
+        rng (np.random.Generator): Seeded random generator for reproducibility.
+
+    RETURNS:
+        list[tuple[float, Point, float]]: Ordered list of
+            `(arc_distance_m, junction_point, tangent_angle_rad)` tuples sorted
+            from the parent midpoint outward.
+
+    RAISES:
+        ValueError: If count range, `reference_length_m`, spacing, or
+            `end_margin_frac` are invalid.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate inputs (0 <= min_count <= max_count, reference_length_m > 0,
+    ##    min_junction_spacing_m >= 0, 0 <= end_margin_frac < 0.5)
+    ## 2. Compute usable arc interval [start_d, end_d] using end_margin_frac * parent_line.length
+    ## 3. Scale count bounds by (parent_line.length / reference_length_m), draw raw count,
+    ##    round stochastically to integer k, and cap k by floor((end_d - start_d) / min_junction_spacing_m) + 1
+    ## 4. If k == 0, return []
+    ## 5. Sample k junction distances in [start_d, end_d] using stratified jittered slots
+    ##    (or rejection with min_junction_spacing_m) to prevent clustering
+    ## 6. For each distance d:
+    ##      - junction_pt = parent_line.interpolate(d)
+    ##      - tangent_angle_rad = local bearing of parent_line over [max(0, d - eps), min(L, d + eps)]
+    ## 7. Sort tuples by abs(d - 0.5 * parent_line.length) ascending (midpoint-outward priority)
+    ## 8. Return ordered list of (d, junction_pt, tangent_angle_rad)
+    raise NotImplementedError
+
+
+def _resolve_non_overlapping_spur(
+    junction_point: Point,
+    parent_tangent_rad: float,
+    length_range_m: tuple[float, float],
+    angle_range_deg: tuple[float, float],
+    min_allowed_length_m: float,
+    min_clearance_m: float,
+    existing_geoms: list[LineString],
+    spatial_index: STRtree,
+    rng: np.random.Generator,
+    max_angle_attempts: int = 8,
+) -> LineString | None:
+    """
+    Generate one non-overlapping candidate spur from a junction using dynamic adjustment.
+
+    Proposed spec-gap solutions encoded here:
+        - Unbiased 4-quadrant flipping: draws deviation `alpha` in
+          `angle_range_deg`, side in `{-1, +1}` (left/right of parent, p=0.5),
+          and forward/backward orientation in `{alpha, 180 - alpha}` (p=0.5),
+          removing QGIS digitization-direction bias while matching the 15°/165°
+          flip behavior from the notebook.
+        - Junction-safe collision test: offsets the test probe by a small
+          epsilon `eps` away from `junction_point` along the candidate bearing
+          so intentional contact with the parent spine at the junction is not
+          flagged as an overlap.
+        - Bounded dynamic adjustment ladder (guarantees termination and natural
+          valley-stopping behavior):
+            1. Try all 4 flip quadrants in randomized order at the sampled
+               angle and target length.
+            2. Re-sample up to `max_angle_attempts` alternate angles within
+               `angle_range_deg` across available quadrants.
+            3. Exact ray-cast length trimming: for each tried bearing, compute
+               distance to the nearest intersecting spine in `spatial_index`,
+               trim length to `hit_distance - min_clearance_m`, and accept the
+               longest valid trimmed spur if `>= min_allowed_length_m`.
+            4. If no valid spur meets `min_allowed_length_m`, return `None`
+               (cleanly skip rather than stall).
+
+    ARGS:
+        junction_point (Point): Exact point on the parent spine where the new
+            spur begins.
+        parent_tangent_rad (float): Local parent spine bearing in radians at
+            `junction_point`.
+        length_range_m (tuple[float, float]): `(min_len, max_len)` target spur
+            length in meters for the current parent and iteration.
+        angle_range_deg (tuple[float, float]): `(min_deg, max_deg)` acute
+            deviation angle from the parent tangent (e.g., `(15.0, 75.0)`).
+        min_allowed_length_m (float): Absolute minimum spur length in meters
+            permitted after dynamic length trimming.
+        min_clearance_m (float): Minimum gap in meters maintained between a
+            trimmed spur's tip and any blocking spine.
+        existing_geoms (list[LineString]): All spine geometries currently in
+            the network (indexed by `spatial_index`).
+        spatial_index (STRtree): Shapely `STRtree` over `existing_geoms` for
+            fast collision queries.
+        rng (np.random.Generator): Seeded random generator for reproducibility.
+        max_angle_attempts (int): Maximum alternate angle samples tried before
+            falling back to ray-cast length trimming. Defaults to `8`.
+
+    RETURNS:
+        LineString | None: A valid non-overlapping 2-point `LineString` starting
+            at `junction_point`, or `None` if no valid placement exists.
+
+    RAISES:
+        ValueError: If length or angle ranges, clearance, or `max_angle_attempts`
+            are invalid.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate ranges (0 < min_allowed_length_m <= length_min <= length_max,
+    ##    0 < angle_min <= angle_max <= 90, min_clearance_m >= 0, max_angle_attempts >= 1)
+    ## 2. Draw target_length ~ Uniform(length_range_m[0], length_range_m[1])
+    ## 3. Define helper check_ray(bearing_rad, length_m):
+    ##      - Build candidate LineString(junction_point -> endpoint at bearing_rad, length_m)
+    ##      - Build probe LineString starting at junction_point + eps * unit_vec(bearing_rad)
+    ##      - Query spatial_index for geometries intersecting probe (or buffered by min_clearance_m)
+    ##      - If no intersections: return (True, candidate, length_m)
+    ##      - Else compute nearest intersection distance d_hit from junction_point;
+    ##        return (False, None, d_hit - min_clearance_m)
+    ## 4. Build randomized quadrant list: [(side, flip) for side in (-1, 1) for flip in (False, True)]
+    ## 5. Best-trimmed tracker = (best_len = 0.0, best_bearing = None)
+    ## 6. For attempt in range(max_angle_attempts):
+    ##      - Draw alpha_deg ~ Uniform(angle_range_deg[0], angle_range_deg[1])
+    ##      - For (side, flip) in shuffled quadrants:
+    ##          - offset_deg = (180.0 - alpha_deg) if flip else alpha_deg
+    ##          - bearing_rad = parent_tangent_rad + side * radians(offset_deg)
+    ##          - ok, geom, avail_len = check_ray(bearing_rad, target_length)
+    ##          - If ok: return geom
+    ##          - If avail_len > best_len: update best-trimmed tracker
+    ## 7. If best_len >= min_allowed_length_m:
+    ##      - Build trimmed LineString at best_bearing with length min(best_len, target_length)
+    ##      - Verify clearance one final time; return trimmed LineString if clear
+    ## 8. Return None (blocked in all directions below min_allowed_length_m)
+    raise NotImplementedError
+
+
+def _fractal_draw_spines(
+    spines: GeoDataFrame,
+    current_iteration: int,
+    new_spines_range: tuple[float, float],
+    new_spines_length_range: tuple[float, float],
+    new_spines_angle_range: tuple[float, float],
+    length_scale_per_iter: float = 0.6,
+    parent_length_ratio_cap: float = 0.85,
+    reference_length_m: float = 500_000.0,
+    min_junction_spacing_m: float = 25_000.0,
+    min_allowed_length_m: float = 15_000.0,
+    min_clearance_m: float = 5_000.0,
+    end_margin_frac: float = 0.05,
+    rng: np.random.Generator | None = None,
+) -> GeoDataFrame:
+    """
+    Execute one fractal generation step, branching new spurs off the latest generation.
+
+    Proposed spec-gap solutions encoded here:
+        - Explicit generation tracking: selects ONLY rows with
+          `generation == current_iteration` as parents (so manual master spines
+          at `generation == 0` spawn only on iteration 0), while collision-
+          checking against ALL existing generations (`0..current_iteration`)
+          plus newly accepted spurs from the current iteration.
+        - Dual length scaling: scales base `new_spines_length_range` by
+          `length_scale_per_iter ** current_iteration` AND caps/scales each
+          child relative to its parent's length (`parent_length_ratio_cap *
+          parent_length`) so short parents never spawn disproportionately long
+          children.
+        - Preserves full lineage: returns the concatenated `GeoDataFrame` of
+          all prior generations plus the newly created `generation =
+          current_iteration + 1` rows, inheriting `spine_name`, `uplift_epoch`,
+          and `uplift_strength` from each parent.
+        - Incremental spatial indexing: rebuilds or updates the `STRtree` as
+          new spurs are accepted so sibling spurs placed in the same iteration
+          cannot cross each other.
+
+    ARGS:
+        spines (GeoDataFrame): Accumulated spine network containing generations
+            `0..current_iteration`.
+        current_iteration (int): Zero-based iteration index (`0` branches off
+            manual spines, `1` branches off gen-1 spines, etc.).
+        new_spines_range (tuple[float, float]): `(min_count, max_count)` spur
+            count per `reference_length_m` of parent spine.
+        new_spines_length_range (tuple[float, float]): Base `(min_len, max_len)`
+            spur length in meters for iteration `0`.
+        new_spines_angle_range (tuple[float, float]): `(min_deg, max_deg)` acute
+            branching angle deviation from parent tangent.
+        length_scale_per_iter (float): Multiplicative length decay factor in
+            `(0, 1]` applied per iteration (`scale ** current_iteration`).
+            Defaults to `0.6`.
+        parent_length_ratio_cap (float): Maximum ratio of child spur length to
+            its parent spine's length. Defaults to `0.85`.
+        reference_length_m (float): Reference parent length in meters for
+            proportional spur-count scaling. Defaults to `500_000.0`.
+        min_junction_spacing_m (float): Minimum distance in meters between
+            junctions on the same parent spine (scaled down with iteration).
+            Defaults to `25_000.0`.
+        min_allowed_length_m (float): Shortest acceptable spur length in meters
+            after dynamic trimming. Defaults to `15_000.0`.
+        min_clearance_m (float): Minimum clearance buffer in meters between
+            non-joined spines. Defaults to `5_000.0`.
+        end_margin_frac (float): Fractional margin excluded near both parent
+            endpoints. Defaults to `0.05`.
+        rng (np.random.Generator | None): Seeded random generator passed from
+            `draw_mountain_spines` for deterministic reproducibility.
+
+    RETURNS:
+        GeoDataFrame: Updated spine network containing all existing spines plus
+            the newly generated `generation == current_iteration + 1` spines.
+
+    RAISES:
+        ValueError: If `current_iteration < 0`, scaling factors are out of
+            range, or required lineage columns are missing from `spines`.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate spines schema (spine_id, parent_id, generation, geometry, etc.) and parameter bounds
+    ## 2. Select parent_rows = spines[spines["generation"] == current_iteration]
+    ##    If parent_rows is empty, return spines.copy()
+    ## 3. Compute iteration length scale = length_scale_per_iter ** current_iteration
+    ##    iter_len_min = new_spines_length_range[0] * scale
+    ##    iter_len_max = new_spines_length_range[1] * scale
+    ##    iter_spacing = max(min_clearance_m, min_junction_spacing_m * scale)
+    ## 4. Initialize existing_geoms = list(spines.geometry), next_spine_id = max(spine_id) + 1
+    ##    and spatial_index = STRtree(existing_geoms)
+    ## 5. Initialize new_records = []
+    ## 6. For each parent row in parent_rows:
+    ##      - Sample ordered junctions via _sample_junction_positions(...)
+    ##      - Cap parent-specific length bounds by parent_length_ratio_cap * parent.length_m
+    ##      - For (arc_dist, junction_pt, tangent_rad) in junctions:
+    ##          - candidate = _resolve_non_overlapping_spur(
+    ##                junction_pt, tangent_rad, parent_len_range, new_spines_angle_range,
+    ##                min_allowed_length_m, min_clearance_m, existing_geoms, spatial_index, rng
+    ##            )
+    ##          - If candidate is not None:
+    ##              - Append record inheriting (spine_name, uplift_epoch, uplift_strength) with:
+    ##                  spine_id = next_spine_id, parent_id = parent.spine_id,
+    ##                  generation = current_iteration + 1, length_m = candidate.length,
+    ##                  geometry = candidate
+    ##              - Increment next_spine_id
+    ##              - Append candidate to existing_geoms and refresh spatial_index
+    ## 7. Concatenate spines with GeoDataFrame(new_records, crs=spines.crs) and return
+    raise NotImplementedError
+
+
+def _break_spines(
+    spines: GeoDataFrame,
+    max_break_angle_deg: float = 5.0,
+    angle_decay_scale: float = 1.5,
+    max_segment_length_m: float | None = None,
+    perturb_master_spines: bool = False,
+    junction_snap_tolerance_m: float = 1.0,
+    min_clearance_m: float = 5_000.0,
+    rng: np.random.Generator | None = None,
+) -> GeoDataFrame:
+    """
+    Split spines at child junctions and apply mild decaying angle perturbations.
+
+    Proposed spec-gap solutions encoded here:
+        - Explicit junction noding: inserts every child's start point as a
+          vertex on its parent `LineString` (within `junction_snap_tolerance_m`)
+          and records/preserves exact shared junction vertices so downstream
+          Step 6 (`elevate_mountains`) has a topologically connected ridge
+          graph.
+        - Optional inter-junction subdivision (`max_segment_length_m`): breaks
+          long straight derived spurs into sub-segments before perturbing so
+          spurs with 0–1 children still look naturally craggy instead of ruler-
+          straight.
+        - Decaying angle distribution: draws deflection magnitude from a
+          truncated exponential distribution on `[0, max_break_angle_deg]` with
+          scale `angle_decay_scale` (most deflections near 0°, rare up to 5°),
+          with random sign `{-1, +1}` (p=0.5).
+        - Connectivity- & non-overlap-preserving perturbation: traverses the
+          spine hierarchy top-down; when a segment bends by `delta_theta` at a
+          break vertex, rotates/translates its downstream sub-segments and any
+          attached child subtrees rigidly as a connected kinematic branch,
+          checking `STRtree` before committing (halving `delta_theta` up to a
+          few retries or skipping if a collision would be introduced).
+        - Canonical anchor protection: defaults `perturb_master_spines=False`
+          so manually drawn Old World master chains (`generation == 0`) are
+          split/noded at junctions without drifting off their canonical map
+          positions (can be enabled if slight jitter on master axes is desired).
+
+    ARGS:
+        spines (GeoDataFrame): Complete multi-generation spine network produced
+            by `_fractal_draw_spines`.
+        max_break_angle_deg (float): Maximum absolute angle perturbation in
+            degrees per break (notebook specifies `5.0` degrees). Defaults to
+            `5.0`.
+        angle_decay_scale (float): Exponential decay scale in degrees
+            controlling concentration near `0°` (smaller = tighter around `0°`).
+            Defaults to `1.5`.
+        max_segment_length_m (float | None): Optional maximum straight segment
+            length in meters; segments longer than this are subdivided before
+            perturbation. `None` splits only at child junctions. Defaults to
+            `None`.
+        perturb_master_spines (bool): Whether to apply angle perturbation to
+            `generation == 0` master spines in addition to derived spines.
+            Defaults to `False`.
+        junction_snap_tolerance_m (float): Distance tolerance in meters for
+            matching a child's origin point onto its parent `LineString`.
+            Defaults to `1.0`.
+        min_clearance_m (float): Minimum clearance in meters enforced when
+            validating perturbed geometries against non-adjacent spines.
+            Defaults to `5_000.0`.
+        rng (np.random.Generator | None): Seeded random generator for
+            reproducibility.
+
+    RETURNS:
+        GeoDataFrame: Topologically noded and mildly perturbed spine network
+            preserving all lineage columns, CRS, connectivity, and non-overlap.
+
+    RAISES:
+        ValueError: If `max_break_angle_deg < 0`, `angle_decay_scale <= 0`,
+            `max_segment_length_m <= 0`, or required columns are missing.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate parameters and required lineage columns (spine_id, parent_id, generation)
+    ## 2. Build parent -> children adjacency map from parent_id
+    ## 3. Step A — Junction noding & optional subdivision:
+    ##      For each spine:
+    ##        - Collect exact start points of all direct children (snapped within junction_snap_tolerance_m)
+    ##        - Insert junction vertices into parent LineString ordered by arc-length
+    ##        - If max_segment_length_m is set, subdivide any sub-segment longer than max_segment_length_m
+    ## 4. Step B — Top-down kinematic angle perturbation (if max_break_angle_deg > 0):
+    ##      Traverse spines in ascending generation order:
+    ##        - If generation == 0 and not perturb_master_spines: keep geometry unperturbed
+    ##        - For each internal break vertex along the spine:
+    ##            - Draw deflection magnitude ~ TruncatedExponential(scale=angle_decay_scale, upper=max_break_angle_deg)
+    ##            - Draw sign in {-1, +1} with p=0.5; delta_theta = sign * magnitude
+    ##            - Compute rigid rotation of downstream vertices of this spine AND all descendant
+    ##              subtrees attached downstream of this break vertex around the break vertex
+    ##            - Validate rotated branch + descendants against STRtree of all non-descendant spines
+    ##              (excluding intentional junction touches)
+    ##            - If collision detected: halve delta_theta (up to 3 retries) or skip this vertex
+    ##            - Commit updated geometries and refresh spatial index
+    ## 5. Recompute length_m for all updated geometries
+    ## 6. Return updated GeoDataFrame preserving CRS and all lineage attributes
+    raise NotImplementedError
+
+
+def draw_mountain_spines(spine_input_gpkg_path, spine_output_gpkg_path, spine_epoch):
+    """
+    This function fractally draws mountain spines from the manually input mountain range axes.
+
+    The process is as follows:
+        1. Choose spines of a specific epoch (the manual input can contain input vectors for multiple orogenses).
+        2. For each input spine, draw further spines using a fractal process. The process is as follows:
+            - For each iteration, for each spine, draw a new spine. Number of iterations is rnadom within a range (the range can be controlled by a parameter).
+            - The new spines are drawn in the same direction as the original spine, but with a random angle (the angle can be controlled by a parameter).
+            - The new spines are drawn with a random length (the length can be controlled by a parameter).
+            - The length of the new spine is scaled proportionately to the length of the original spine (the scaling can be controlled by a parameter).
+            - the new spine angles, lengths and scaling ranges are dynamically adjusted to avoid ovelapping with other spines (the adjustment can be controlled by a parameter).
+        3. The process is repeated for a number of iterations (the number of iterations can be controlled by a parameter). 
+            - Each subsequent iteration only uses the previous iteration as the input spines (so manual spines are tackled only in iteration 0)
+            - This also means that spines from subsequent iterations are getting shorter and shorter, as they are scaled down from the previous iteration.
+        4. Break the spines to make them more realistic. The break can be controlled by parameters.
+        5. The final output is a set of spines that are fractally generated from the original input spines.
+    
+    The outputs are linestring vectors added to a geopackage. The outputs are not rasterized, but can be rasterized later if needed.
+
+    ARGS:
+        spine_input_gpkg_path (str | Path): File path to the input geopackage containing the manually drawn mountain range axes.
+        spine_output_gpkg_path (str | Path): File path to the output geopackage where the generated mountain spines will be saved.
+        spine_epoch (int): The epoch of the mountain spines to be drawn. This is used to filter the input spines.
+        process_iterations (int): The number of iterations to run the fractal process. Each iteration generates new spines from the previous iteration's spines.
+        [PLACEHOLDER] BREAK PARAMETERS
+        new_spines_range (tuple[float, float]): The range of the number of new spines to be drawn from each input spine. The number of new spines is randomly chosen within this range.
+        new_spines_length_range (tuple[float, float]): The range of the length of the new spines. The length of the new spines is randomly chosen within this range.
+        new_spines_angle_range (tuple[float, float]): The range of the angle of the new spines. The angle of the new spines is randomly chosen within this range.
+        [ANY OTHER PLACEHOLDER PARAMETERS THAT CONTROL THE FRACTAL PROCESS]
+
+    RETURNS:
+        None: Saves the generated mountain spines to `spine_output_gpkg_path` as linestring vectors into the target gpkg
+
+    RAISES:
+        ValueError: If the input geopackage does not contain the required columns, or if the output path is not valid, or if the epoch is not valid.
+
+    TESTS:
+        - None (visual test by the user)
+
+    """
+
+    ## spines = ... (Load specific layer from the input geopackage, filtering by spine_epoch)
+
+    ## for i in range(process_iterations):
+    ##     spines = _fractal_draw_spines(spines, new_spines_range, new_spines_length_range, new_spines_angle_range)
+
+    ## spines  = _break_spines(spines, break_parameters)
+
+    ## Sink spines to the output geopackage as linestring vectors.

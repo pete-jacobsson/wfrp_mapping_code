@@ -1,3 +1,23 @@
+# 2026-12-25-007
+Antigrav
+
+Please review the phys_geo_sim_function draw_mountain_spines
+
+1. Assess process vaiability
+2. write the helper function definitions (no code, docstrings + pseudo code only)
+3. Within those definitions fill in your proposed solutions to any spec gaps
+
+In your chat return, list your propositions and why you chose them
+
+
+
+# 2026-12-25-006
+GROK
+
+Please go to viz_functions.py and implement the visualize_geology function, as well as its dependencies.
+When done com plete the STEP 2 cell in the notebook for visualizing base geology. Then halt.
+
+
 # 2026-12-25-005
 Antigrav
 
