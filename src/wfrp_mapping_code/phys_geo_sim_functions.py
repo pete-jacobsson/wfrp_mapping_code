@@ -1233,8 +1233,9 @@ _ROCK_SEDIMENTARY = 1
 _ROCK_METAMORPHIC = 2
 _ROCK_VOLCANIC = 3
 _ROCK_REGOLITH = 4
-_UPLIFT_SMOOTH_MAX_K_M = 250.0
-_COVER_THINNING_DEPTH_M = 5_000.0
+_UPLIFT_SMOOTH_MAX_K_M = 120.0
+_COVER_THINNING_DEPTH_M = 1_500.0
+_SPINE_TANGENT_WINDOW_M = 50_000.0
 
 
 def _make_base_geology_blank(
@@ -4388,14 +4389,15 @@ def _assign_spine_vergence(
 def _spine_unit_tangent(
     line: LineString,
     distance_m: float,
+    window_m: float = _SPINE_TANGENT_WINDOW_M,
 ) -> tuple[float, float]:
     length_m = float(line.length)
-    eps = min(_SPINE_EPS_M, max(length_m * 0.5, 1.0e-6))
-    d0 = max(0.0, min(distance_m, length_m) - eps)
-    d1 = min(length_m, d0 + 2.0 * eps)
+    half_win = min(window_m, max(length_m * 0.5, 1.0e-6))
+    d0 = max(0.0, min(distance_m, length_m) - half_win)
+    d1 = min(length_m, d0 + 2.0 * half_win)
     if d1 <= d0:
-        d1 = min(length_m, d0 + eps)
-        d0 = max(0.0, d1 - eps)
+        d1 = min(length_m, d0 + half_win)
+        d0 = max(0.0, d1 - half_win)
     start = line.interpolate(d0)
     end = line.interpolate(d1)
     dx = float(end.x - start.x)
@@ -4862,17 +4864,24 @@ def _uplift_tile_kernel(
                     continue
                 dx = px - sample_x[sample_i]
                 dy = py - sample_y[sample_i]
+                dist = float(best_dist[spine_i])
                 signed_s = dx * sample_nx[sample_i] + dy * sample_ny[sample_i]
-                if signed_s >= 0.0:
-                    half_w = foreland_half_width_m
+                if dist > 1.0e-6:
+                    cos_side = signed_s / dist
+                    if cos_side < -1.0:
+                        cos_side = -1.0
+                    elif cos_side > 1.0:
+                        cos_side = 1.0
                 else:
-                    half_w = hinterland_half_width_m
+                    cos_side = 0.0
+                half_w = hinterland_half_width_m + 0.5 * (
+                    1.0 + cos_side
+                ) * (foreland_half_width_m - hinterland_half_width_m)
                 cutoff = 2.0 * half_w
-                abs_s = abs(signed_s)
-                if abs_s >= cutoff or best_dist[spine_i] >= cutoff:
+                if dist >= cutoff:
                     continue
-                tail = _smoothstep_tail(abs_s, 1.6 * half_w, cutoff)
-                decay = math.exp(-2.0 * abs_s / half_w) * tail
+                tail = _smoothstep_tail(dist, 1.6 * half_w, cutoff)
+                decay = math.exp(-2.0 * dist / half_w) * tail
                 contrib = sample_crest[sample_i] * decay
                 if not has_uplift:
                     uplift = contrib
@@ -4974,16 +4983,25 @@ def _nappe_tile_kernel(
                             best_i = sample_i
             if best_i < 0 or best_dist_sq > cutoff_sq:
                 continue
-            signed_d = (px - sample_x[best_i]) * sample_nx[best_i] + (
+            euclid_d = math.sqrt(best_dist_sq)
+            proj = (px - sample_x[best_i]) * sample_nx[best_i] + (
                 py - sample_y[best_i]
             ) * sample_ny[best_i]
+            if proj <= 0.0 or euclid_d <= 1.0e-6:
+                continue
+            cos_foreland = proj / euclid_d
+            if cos_foreland < 0.4:
+                end_t = cos_foreland / 0.4
+                end_fade = end_t * end_t * (3.0 - 2.0 * end_t)
+            else:
+                end_fade = 1.0
             perlin = float(perlin_tile[local_row, local_col])
-            d_warped = signed_d + (2.0 * perlin - 1.0) * nappe_perlin_warp_m
+            d_warped = euclid_d + (2.0 * perlin - 1.0) * nappe_perlin_warp_m
             t = (d_warped - nappe_offset_m) / nappe_belt_width_m
             if t < 0.0 or t > 1.0:
                 continue
             envelope = math.sin(math.pi * t)
-            envelope = envelope * envelope
+            envelope = envelope * envelope * end_fade
             phase = (two_pi / nappe_wavelength_m) * (
                 d_warped - nappe_offset_m
             ) + float(sample_phase[best_i])
@@ -4994,17 +5012,16 @@ def _nappe_tile_kernel(
             nappe_uz_out[row, col] = np.float32(
                 strength * envelope * nappe_amplitude_m * fold
             )
+            vx = float(vergence_x[row, col])
+            vy = float(vergence_y[row, col])
+            if vx == 0.0 and vy == 0.0:
+                vx = float(sample_nx[best_i])
+                vy = float(sample_ny[best_i])
             nappe_ux_out[row, col] = np.float32(
-                strength
-                * envelope
-                * nappe_shortening_m
-                * float(vergence_x[row, col])
+                strength * envelope * nappe_shortening_m * vx
             )
             nappe_uy_out[row, col] = np.float32(
-                strength
-                * envelope
-                * nappe_shortening_m
-                * float(vergence_y[row, col])
+                strength * envelope * nappe_shortening_m * vy
             )
 
 
@@ -5050,12 +5067,13 @@ def _advect_tile_kernel(
                 voxel_du_x = du_x
                 voxel_du_y = du_y
                 z_m = float(z_base_m[k])
+                z_interface = decollement_elevation_m + cumulative
                 if (
                     cover_thinning_factor > 0.0
                     and cumulative > core_pierce_threshold_m
-                    and z_m > decollement_elevation_m
+                    and z_m > z_interface
                 ):
-                    alpha_t = (z_m - decollement_elevation_m) / cover_thinning_depth_m
+                    alpha_t = (z_m - z_interface) / cover_thinning_depth_m
                     alpha_t = min(max(alpha_t, 0.0), 1.0)
                     voxel_du_z = voxel_du_z * (
                         1.0 - cover_thinning_factor * alpha_t
@@ -6520,6 +6538,11 @@ def elevate_geology(
 ######################################################################################################
 
 _TOPO_RESAMPLING_METHODS = frozenset({"bilinear", "cubic", "lanczos"})
+_TOPO_RESAMPLING_ENUM = {
+    "bilinear": Resampling.bilinear,
+    "cubic": Resampling.cubic,
+    "lanczos": Resampling.lanczos,
+}
 _DEFAULT_ROCK_ROUGHNESS_WEIGHTS: dict[int, float] = {
     _ROCK_AIR: 0.0,
     _ROCK_SEDIMENTARY: 0.45,
@@ -6527,6 +6550,37 @@ _DEFAULT_ROCK_ROUGHNESS_WEIGHTS: dict[int, float] = {
     _ROCK_VOLCANIC: 0.85,
     _ROCK_REGOLITH: 0.20,
 }
+
+
+def _north_up_square_pixels(transform: object) -> bool:
+    affine = cast(rasterio.Affine, transform)
+    return (
+        float(affine.a) > 0.0
+        and float(affine.e) == -float(affine.a)
+        and float(affine.b) == 0.0
+        and float(affine.d) == 0.0
+    )
+
+
+def _coarse_local_minmax(
+    values: NDArray[np.float32],
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    padded = np.pad(values, 1, mode="edge")
+    windows = [
+        padded[0:-2, 0:-2],
+        padded[0:-2, 1:-1],
+        padded[0:-2, 2:],
+        padded[1:-1, 0:-2],
+        padded[1:-1, 1:-1],
+        padded[1:-1, 2:],
+        padded[2:, 0:-2],
+        padded[2:, 1:-1],
+        padded[2:, 2:],
+    ]
+    stacked = np.stack(windows, axis=0)
+    local_min = np.min(stacked, axis=0).astype(np.float32)
+    local_max = np.max(stacked, axis=0).astype(np.float32)
+    return local_min, local_max
 
 
 def _extract_geology_surface(
@@ -6592,7 +6646,44 @@ def _extract_geology_surface(
     ##      - Where top_k >= 0: (top_k.astype(float32) + 1.0) * geology_z_resolution - _GEOLOGY_DATUM_OFFSET_M
     ##      - Where top_k < 0: -float(_GEOLOGY_DATUM_OFFSET_M)
     ## 4. Return (surface_elevation_m, surface_rock, crs, transform, band_count)
-    raise NotImplementedError
+    raster_path = Path(geology_raster_path)
+    if not raster_path.exists():
+        raise FileNotFoundError(f"Geology raster does not exist: {raster_path}")
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+
+    with rasterio.open(raster_path) as dataset:
+        if dataset.count < 1:
+            raise ValueError("geology raster has zero bands")
+        if dataset.crs is None:
+            raise ValueError("geology raster CRS is missing")
+        height = int(dataset.height)
+        width = int(dataset.width)
+        band_count = int(dataset.count)
+        crs = CRS.from_user_input(dataset.crs)
+        transform = dataset.transform
+        top_k = np.full((height, width), -1, dtype=np.int16)
+        surface_rock = np.zeros((height, width), dtype=np.uint8)
+        for band_idx in range(band_count, 0, -1):
+            band = np.asarray(dataset.read(band_idx), dtype=np.uint8)
+            newly_hit = (top_k < 0) & (band != _ROCK_AIR)
+            top_k[newly_hit] = np.int16(band_idx - 1)
+            surface_rock[newly_hit] = band[newly_hit]
+            if bool(np.all(top_k >= 0)):
+                break
+
+    surface_elevation_m = np.full(
+        (height, width),
+        -np.float32(_GEOLOGY_DATUM_OFFSET_M),
+        dtype=np.float32,
+    )
+    occupied = top_k >= 0
+    surface_elevation_m[occupied] = (
+        (top_k[occupied].astype(np.float32) + np.float32(1.0))
+        * np.float32(geology_z_resolution)
+        - np.float32(_GEOLOGY_DATUM_OFFSET_M)
+    )
+    return surface_elevation_m, surface_rock, crs, transform, band_count
 
 
 def _upsample_geology_delta(
@@ -6613,7 +6704,10 @@ def _upsample_geology_delta(
     higher-resolution topography grid `(dst_height, dst_width)` using
     `rasterio.warp.reproject` with `resampling_method`, and reprojects
     `surface_rock_coarse` using `Resampling.nearest` so categorical rock codes
-    stay exact integers in `{0, 1, 2, 3, 4}`.
+    stay exact integers in `{0, 1, 2, 3, 4}`. Destination arrays are
+    zero-initialized, so topography pixels outside the geology footprint keep
+    reproject fill `delta = 0.0` and rock `0`; those pixels leave the base
+    topography unchanged.
 
     When `clamp_overshoot=True` (recommended for `"cubic"` and `"lanczos"`),
     prevents Gibbs ringing and fake negative moats around uplifted ranges
@@ -6666,16 +6760,86 @@ def _upsample_geology_delta(
     ## 1. Validate 2D shapes match, dst_shape dimensions > 0, and resampling_method in _TOPO_RESAMPLING_METHODS
     ## 2. Map resampling_method -> rasterio.warp.Resampling (bilinear / cubic / lanczos)
     ## 3. Allocate delta_upsampled = np.zeros(dst_shape, dtype=np.float32) and reproject delta_coarse_m
-    ##    with src_nodata=None, dst_nodata=None, resampling=resampling_enum
+    ##    with src_nodata=None, dst_nodata=None, resampling=resampling_enum.
+    ##    Pixels outside the geology footprint keep the zero fill (delta = 0.0).
     ## 4. If clamp_overshoot:
     ##      - Pad delta_coarse_m by 1 px (mode="edge") and compute 3x3 window min & max
     ##        (coarse_local_min, coarse_local_max) via vectorized 9-offset NumPy slicing
     ##      - Reproject coarse_local_min and coarse_local_max to dst_shape with Resampling.nearest
     ##      - delta_upsampled = np.clip(delta_upsampled, local_min_up, local_max_up).astype(np.float32)
     ## 5. Allocate surface_rock_upsampled = np.zeros(dst_shape, dtype=np.uint8) and reproject
-    ##    surface_rock_coarse to dst_shape with Resampling.nearest
+    ##    surface_rock_coarse to dst_shape with Resampling.nearest.
+    ##    Pixels outside the geology footprint keep the zero fill (rock = 0).
     ## 6. Return (delta_upsampled, surface_rock_upsampled)
-    raise NotImplementedError
+    if delta_coarse_m.ndim != 2 or surface_rock_coarse.ndim != 2:
+        raise ValueError("delta and surface rock arrays must be 2D")
+    if delta_coarse_m.shape != surface_rock_coarse.shape:
+        raise ValueError("delta and surface rock shapes must match")
+    if len(dst_shape) != 2 or dst_shape[0] <= 0 or dst_shape[1] <= 0:
+        raise ValueError("dst_shape dimensions must be positive")
+    if resampling_method not in _TOPO_RESAMPLING_METHODS:
+        raise ValueError(f"invalid resampling_method: {resampling_method}")
+
+    resampling_enum = _TOPO_RESAMPLING_ENUM[resampling_method]
+    delta_upsampled = np.zeros(dst_shape, dtype=np.float32)
+    reproject(
+        source=np.asarray(delta_coarse_m, dtype=np.float32),
+        destination=delta_upsampled,
+        src_transform=src_transform,
+        src_crs=src_crs,
+        dst_transform=dst_transform,
+        dst_crs=dst_crs,
+        src_nodata=None,
+        dst_nodata=None,
+        resampling=resampling_enum,
+    )
+    if clamp_overshoot:
+        coarse_local_min, coarse_local_max = _coarse_local_minmax(
+            np.asarray(delta_coarse_m, dtype=np.float32)
+        )
+        local_min_up = np.zeros(dst_shape, dtype=np.float32)
+        local_max_up = np.zeros(dst_shape, dtype=np.float32)
+        reproject(
+            source=coarse_local_min,
+            destination=local_min_up,
+            src_transform=src_transform,
+            src_crs=src_crs,
+            dst_transform=dst_transform,
+            dst_crs=dst_crs,
+            src_nodata=None,
+            dst_nodata=None,
+            resampling=Resampling.nearest,
+        )
+        reproject(
+            source=coarse_local_max,
+            destination=local_max_up,
+            src_transform=src_transform,
+            src_crs=src_crs,
+            dst_transform=dst_transform,
+            dst_crs=dst_crs,
+            src_nodata=None,
+            dst_nodata=None,
+            resampling=Resampling.nearest,
+        )
+        delta_upsampled = np.clip(
+            delta_upsampled,
+            local_min_up,
+            local_max_up,
+        ).astype(np.float32)
+
+    surface_rock_upsampled = np.zeros(dst_shape, dtype=np.uint8)
+    reproject(
+        source=np.asarray(surface_rock_coarse, dtype=np.uint8),
+        destination=surface_rock_upsampled,
+        src_transform=src_transform,
+        src_crs=src_crs,
+        dst_transform=dst_transform,
+        dst_crs=dst_crs,
+        src_nodata=None,
+        dst_nodata=None,
+        resampling=Resampling.nearest,
+    )
+    return delta_upsampled, surface_rock_upsampled
 
 
 def _synthesize_rock_micro_relief(
@@ -6731,8 +6895,9 @@ def _synthesize_rock_micro_relief(
             codes matching `delta_upsampled_m.shape`.
         topo_transform (object): North-up affine transform of the target
             topography grid (`minx = transform.c`, `maxy = transform.f`,
-            `resolution = transform.a`, requiring square north-up pixels
-            `transform.a > 0`, `transform.e == -transform.a`, zero rotation).
+            `resolution = transform.a`). North-up square pixels are checked
+            with exact equality: `transform.a > 0`, `transform.e == -transform.a`,
+            `transform.b == 0`, and `transform.d == 0`.
         seed (int): Random seed for deterministic `ridged_multifractal` noise.
         amplitude_m (float): Maximum vertical micro-relief half-amplitude in
             meters (`>= 0.0`). `0.0` disables micro-relief and returns zeros.
@@ -6768,7 +6933,8 @@ def _synthesize_rock_micro_relief(
     RAISES:
         ValueError: If array shapes mismatch or are not 2D, `amplitude_m < 0`,
             `gate_delta_m <= 0`, noise/tiling parameters are invalid,
-            `topo_transform` is not north-up square pixels, or
+            `topo_transform` is not north-up square pixels under the exact
+            test `a > 0`, `e == -a`, `b == 0`, `d == 0`, or
             `rock_roughness_weights` has unknown rock codes or negative values.
 
     TESTS:
@@ -6776,7 +6942,8 @@ def _synthesize_rock_micro_relief(
     """
     ## 1. Validate 2D shapes match, amplitude_m >= 0, gate_delta_m > 0, frequency > 0,
     ##    octaves >= 1, lacunarity > 0, gain > 0, sharpness > 0, n_workers >= 1, tile_size >= 1
-    ## 2. Validate topo_transform is north-up with square pixels (a > 0, e == -a, b == 0, d == 0)
+    ## 2. Validate topo_transform is north-up with square pixels using exact equality:
+    ##    a > 0, e == -a, b == 0, d == 0
     ## 3. Build 5-element float32 lookup table roughness_lut from _DEFAULT_ROCK_ROUGHNESS_WEIGHTS
     ##    merged with rock_roughness_weights (validate keys in _VALID_ROCK_TYPES and values >= 0.0)
     ## 4. If amplitude_m == 0.0: return np.zeros(delta_upsampled_m.shape, dtype=np.float32)
@@ -6790,7 +6957,113 @@ def _synthesize_rock_micro_relief(
     ##      - tile_relief = np.float32(amplitude_m) * gate * w_rock * (np.float32(2.0) * ridged - np.float32(1.0))
     ## 7. Execute tiles sequentially (n_workers == 1) or via ThreadPoolExecutor(max_workers=n_workers),
     ##    stitch into relief (float32), and return relief
-    raise NotImplementedError
+    if delta_upsampled_m.ndim != 2 or surface_rock_upsampled.ndim != 2:
+        raise ValueError("delta and surface rock arrays must be 2D")
+    if delta_upsampled_m.shape != surface_rock_upsampled.shape:
+        raise ValueError("delta and surface rock shapes must match")
+    if amplitude_m < 0.0:
+        raise ValueError("amplitude_m must be >= 0")
+    if gate_delta_m <= 0.0:
+        raise ValueError("gate_delta_m must be > 0")
+    if frequency <= 0.0:
+        raise ValueError("frequency must be > 0")
+    if octaves < 1:
+        raise ValueError("octaves must be >= 1")
+    if lacunarity <= 0.0:
+        raise ValueError("lacunarity must be > 0")
+    if gain <= 0.0:
+        raise ValueError("gain must be > 0")
+    if sharpness <= 0.0:
+        raise ValueError("sharpness must be > 0")
+    if n_workers < 1:
+        raise ValueError("n_workers must be >= 1")
+    if tile_size < 1:
+        raise ValueError("tile_size must be >= 1")
+    if not _north_up_square_pixels(topo_transform):
+        raise ValueError("topo_transform must be north-up square pixels")
+
+    roughness_lut = np.zeros(5, dtype=np.float32)
+    merged_weights = dict(_DEFAULT_ROCK_ROUGHNESS_WEIGHTS)
+    if rock_roughness_weights is not None:
+        for rock_code, weight in rock_roughness_weights.items():
+            if int(rock_code) not in _VALID_ROCK_TYPES:
+                raise ValueError(f"unknown rock code: {rock_code}")
+            if float(weight) < 0.0:
+                raise ValueError("rock roughness weights must be non-negative")
+            merged_weights[int(rock_code)] = float(weight)
+    for rock_code, weight in merged_weights.items():
+        roughness_lut[int(rock_code)] = np.float32(weight)
+
+    relief = np.zeros(delta_upsampled_m.shape, dtype=np.float32)
+    if amplitude_m == 0.0:
+        return relief
+
+    affine = cast(rasterio.Affine, topo_transform)
+    minx = float(affine.c)
+    maxy = float(affine.f)
+    resolution = float(affine.a)
+    height, width = delta_upsampled_m.shape
+    tiles = _iter_xy_tiles(height, width, tile_size)
+
+    def _evaluate_tile(
+        tile: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int, NDArray[np.float32]]:
+        row0, row1, col0, col1 = tile
+        delta_tile = np.asarray(
+            delta_upsampled_m[row0:row1, col0:col1],
+            dtype=np.float32,
+        )
+        if bool(np.all(np.abs(delta_tile) == np.float32(0.0))):
+            return (
+                row0,
+                row1,
+                col0,
+                col1,
+                np.zeros(delta_tile.shape, dtype=np.float32),
+            )
+        rock_tile = np.asarray(
+            surface_rock_upsampled[row0:row1, col0:col1],
+            dtype=np.uint8,
+        )
+        grid_x, grid_y = _tile_coordinate_grid(
+            minx,
+            maxy,
+            resolution,
+            row0,
+            row1,
+            col0,
+            col1,
+        )
+        ridged = ridged_multifractal(
+            grid_x,
+            grid_y,
+            seed,
+            frequency=frequency,
+            octaves=octaves,
+            lacunarity=lacunarity,
+            gain=gain,
+            sharpness=sharpness,
+        )
+        gate = _smoothstep(0.0, gate_delta_m, np.abs(delta_tile))
+        w_rock = roughness_lut[np.clip(rock_tile, 0, 4)]
+        tile_relief = (
+            np.float32(amplitude_m)
+            * gate
+            * w_rock
+            * (np.float32(2.0) * ridged - np.float32(1.0))
+        ).astype(np.float32)
+        tile_relief[delta_tile == np.float32(0.0)] = np.float32(0.0)
+        return row0, row1, col0, col1, tile_relief
+
+    if n_workers == 1:
+        tile_results = [_evaluate_tile(tile) for tile in tiles]
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            tile_results = list(executor.map(_evaluate_tile, tiles))
+
+    for row0, row1, col0, col1, tile_relief in tile_results:
+        relief[row0:row1, col0:col1] = tile_relief
+    return relief
 
 
 def update_topography(
@@ -6839,12 +7112,18 @@ def update_topography(
            surface rock type from `updated_geology_raster_path`
            (`_extract_geology_surface`), verifying identical shape, band count,
            CRS, and affine transform between the two geology rasters.
+           CRS match uses `pyproj.CRS` equality; transform match uses
+           rasterio `Affine` equality.
         2. Read `base_topography_raster_path` (`int16` band 1, CRS, transform,
-           optional `nodata` mask).
+           optional `nodata` mask). The topography transform must be north-up
+           square pixels under the exact test `a > 0`, `e == -a`, `b == 0`,
+           `d == 0`.
         3. Compute `delta_coarse_m = updated_elev_m - baseline_elev_m` and
            upsample both `delta_coarse_m` (with optional 3x3 local-bracket
            overshoot clamping) and `surface_rock` onto the topography grid
-           (`_upsample_geology_delta`).
+           (`_upsample_geology_delta`). Topography pixels outside the geology
+           footprint keep reproject fill `delta = 0.0` and rock `0`, so the
+           base topography there stays unchanged.
         4. Synthesize gated rock-weighted micro-relief
            (`_synthesize_rock_micro_relief`; skipped/zero when
            `micro_relief_amplitude_m == 0.0`).
@@ -6908,9 +7187,10 @@ def update_topography(
             exist.
         ValueError: If `baseline_geology_raster_path` and
             `updated_geology_raster_path` differ in shape, band count, CRS, or
-            transform; if `base_topography_raster_path` lacks a valid north-up
-            CRS/transform; or if any upsampling/micro-relief parameter fails
-            validation.
+            transform (`pyproj.CRS` equality and rasterio `Affine` equality);
+            if `base_topography_raster_path` lacks a CRS or a north-up
+            square-pixel transform (`a > 0`, `e == -a`, `b == 0`, `d == 0`);
+            or if any upsampling/micro-relief parameter fails validation.
 
     TESTS:
         - None (visual test by the user)
@@ -6924,9 +7204,10 @@ def update_topography(
     ##          updated_geology_raster_path, geology_z_resolution
     ##      )
     ## 3. Verify baseline and updated geology match in shape, band count, CRS, and affine transform
-    ##    (else raise ValueError)
+    ##    (CRS via pyproj.CRS equality; transform via rasterio Affine equality; else raise ValueError)
     ## 4. Read base_topography_raster_path (band 1, height, width, crs, transform, nodata):
     ##      - Validate topo CRS is present and transform is north-up square pixels
+    ##        using exact equality: a > 0, e == -a, b == 0, d == 0
     ##      - Record nodata_mask = (base_topo == nodata) if nodata is not None else None
     ## 5. Compute delta_coarse_m = (upd_elev_m - base_elev_m).astype(np.float32)
     ## 6. Upsample delta and surface rock to topography grid:
@@ -6956,3 +7237,117 @@ def update_topography(
     ##      If nodata_mask is not None: out_raster[nodata_mask] = nodata
     ## 9. Ensure output directory exists and write single-band int16 GeoTIFF to
     ##    output_topography_raster_path preserving topo CRS, transform, and nodata
+    base_topo_path = Path(base_topography_raster_path)
+    baseline_geology_path = Path(baseline_geology_raster_path)
+    updated_geology_path = Path(updated_geology_raster_path)
+    if not base_topo_path.exists():
+        raise FileNotFoundError(
+            f"Base topography raster does not exist: {base_topo_path}"
+        )
+    if not baseline_geology_path.exists():
+        raise FileNotFoundError(
+            f"Baseline geology raster does not exist: {baseline_geology_path}"
+        )
+    if not updated_geology_path.exists():
+        raise FileNotFoundError(
+            f"Updated geology raster does not exist: {updated_geology_path}"
+        )
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+
+    (
+        base_elev_m,
+        _base_rock,
+        base_crs,
+        base_transform,
+        base_bands,
+    ) = _extract_geology_surface(
+        baseline_geology_path,
+        geology_z_resolution,
+    )
+    (
+        upd_elev_m,
+        upd_rock,
+        upd_crs,
+        upd_transform,
+        upd_bands,
+    ) = _extract_geology_surface(
+        updated_geology_path,
+        geology_z_resolution,
+    )
+    if (
+        base_elev_m.shape != upd_elev_m.shape
+        or base_bands != upd_bands
+        or base_crs != upd_crs
+        or base_transform != upd_transform
+    ):
+        raise ValueError(
+            "baseline and updated geology rasters must match in shape, "
+            "band count, CRS, and transform"
+        )
+
+    with rasterio.open(base_topo_path) as dataset:
+        if dataset.crs is None:
+            raise ValueError("base topography CRS is missing")
+        if not _north_up_square_pixels(dataset.transform):
+            raise ValueError(
+                "base topography transform must be north-up square pixels"
+            )
+        base_topo = np.asarray(dataset.read(1))
+        topo_height = int(dataset.height)
+        topo_width = int(dataset.width)
+        topo_crs = CRS.from_user_input(dataset.crs)
+        topo_transform = dataset.transform
+        nodata = dataset.nodata
+    nodata_mask = None if nodata is None else base_topo == nodata
+
+    delta_coarse_m = (upd_elev_m - base_elev_m).astype(np.float32)
+    delta_up_m, rock_up = _upsample_geology_delta(
+        delta_coarse_m,
+        upd_rock,
+        upd_crs,
+        upd_transform,
+        (topo_height, topo_width),
+        topo_crs,
+        topo_transform,
+        resampling_method=resampling_method,
+        clamp_overshoot=clamp_overshoot,
+    )
+    micro_relief_m = _synthesize_rock_micro_relief(
+        delta_up_m,
+        rock_up,
+        topo_transform,
+        seed,
+        amplitude_m=micro_relief_amplitude_m,
+        gate_delta_m=micro_relief_gate_delta_m,
+        frequency=micro_relief_frequency,
+        octaves=micro_relief_octaves,
+        lacunarity=micro_relief_lacunarity,
+        gain=micro_relief_gain,
+        sharpness=micro_relief_sharpness,
+        rock_roughness_weights=rock_roughness_weights,
+        n_workers=n_workers,
+        tile_size=tile_size,
+    )
+    combined = (
+        base_topo.astype(np.float32) + delta_up_m + micro_relief_m
+    ).astype(np.float32)
+    out_raster = np.rint(np.clip(combined, -32768.0, 32767.0)).astype(np.int16)
+    if nodata_mask is not None:
+        out_raster[nodata_mask] = np.int16(nodata)
+
+    output_path = Path(output_topography_raster_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    write_kwargs: dict[str, object] = {
+        "driver": "GTiff",
+        "height": topo_height,
+        "width": topo_width,
+        "count": 1,
+        "dtype": "int16",
+        "crs": topo_crs.to_wkt(),
+        "transform": topo_transform,
+    }
+    if nodata is not None:
+        write_kwargs["nodata"] = nodata
+    with rasterio.open(output_path, "w", **write_kwargs) as dataset:
+        dataset.write(out_raster, 1)
