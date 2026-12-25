@@ -1,3 +1,10 @@
+# 2026-12-25-003
+
+Please amend the visualize_topography function so that:
+* Area under the masks always shows the indicated color value with no transparency.
+* The visualization area is restricted to the rtaster - if masks are bigger, they get clipped.
+
+
 # 2026-12-25-002
 
 Please update the runner notebook so that:
