@@ -157,6 +157,10 @@ def visualize_topography(
     mask_names: Sequence[str] | None = None,
     cmap: str = "terrain",
     mask_color: str | Sequence[str] = "#3B4B59",
+    stretch_gamma: float = 1.0,
+    hillshade: bool = False,
+    flow_acc_raster_path: str | Path | None = None,
+    flow_acc_quantile: float = 0.97,
     title: str | None = None,
     figsize: tuple[float, float] = (12.0, 10.0),
 ) -> None:
@@ -168,6 +172,25 @@ def visualize_topography(
     optionally loads and overlays one or more vector masks via
     `_load_vector_masks` and `_plot_vector_masks` in a separate solid color
     (defaulting to dark steel-gray).
+
+    Optional diagnostic relief enhancements (all disabled by default for
+    backward compatibility):
+        - `stretch_gamma < 1.0` (e.g., `0.55`): clamps display floor to
+          `vmin = 0.0` (`band_display = np.maximum(band_filled, 0.0)` so
+          fractional powers never yield `NaN`), sets
+          `vmax = max(1.0, float(np.nanmax(band_display)))`, and applies
+          `PowerNorm(gamma=stretch_gamma, vmin=0.0, vmax=vmax)` so `0–500 m`
+          foothills/nappes stay legible alongside `4,800 m` alpine peaks.
+        - `hillshade=True`: renders via
+          `matplotlib.colors.LightSource(azdeg=315, altdeg=35).shade_rgb(rgb,
+          band_display, blend_mode="soft", vert_exag=3.0, dx=res_m, dy=res_m)`
+          using the same `z <= 0` clamped `band_display` where
+          `rgb = cmap(norm(band_display))[..., :3]`, attaching the colorbar to
+          `ScalarMappable(norm=norm, cmap=cmap)`.
+        - `flow_acc_raster_path`: nearest-neighbor reprojects `flow_acc_m2`
+          onto the topography grid (`Resampling.nearest`) and overlays pixels
+          strictly above `flow_acc_quantile` in blue (`"#1F77B4"`) at
+          `alpha=0.55` for dev checks.
 
     ARGS:
         raster_path (str | Path): Path to the raster file (e.g., GeoTIFF) to
@@ -184,6 +207,17 @@ def visualize_topography(
         mask_color (str | Sequence[str]): Separate color (or per-mask colors)
             used to draw mask overlays. Defaults to dark steel-gray
             (`"#3B4B59"`).
+        stretch_gamma (float): [Planned] Positive gamma exponent for
+            hypsometric color scaling (`1.0` = linear; `< 1.0` expands
+            lowlands/foothills). Defaults to `1.0`.
+        hillshade (bool): [Planned] Whether to blend NW-lit shaded relief over
+            the topography colormap. Defaults to `False`.
+        flow_acc_raster_path (str | Path | None): [Planned] Optional path to
+            diagnostic `flow_acc_m2` GeoTIFF from `elevate_geology` overlaid as
+            semi-transparent drainage channels. Defaults to `None`.
+        flow_acc_quantile (float): [Planned] Quantile in `(0.0, 1.0)` above
+            which `flow_acc_m2` pixels are drawn as channel overlays. Defaults
+            to `0.97`.
         title (str | None): Optional plot title. Defaults to `None`.
         figsize (tuple[float, float]): Figure `(width, height)` in inches.
             Defaults to `(12.0, 10.0)`.
@@ -192,9 +226,10 @@ def visualize_topography(
         None: Displays the raster visualization in the Jupyter cell output.
 
     RAISES:
-        FileNotFoundError: If `raster_path` or any path in `mask_paths` does
-            not exist.
-        ValueError: If mask argument lengths mismatch or `cmap` is invalid.
+        FileNotFoundError: If `raster_path`, `flow_acc_raster_path` (when
+            provided), or any path in `mask_paths` does not exist.
+        ValueError: If mask argument lengths mismatch, `cmap` is invalid,
+            `stretch_gamma <= 0`, or `flow_acc_quantile` is outside `(0, 1)`.
 
     Tests:
         - None (visual test by the user)

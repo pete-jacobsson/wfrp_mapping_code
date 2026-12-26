@@ -22,7 +22,7 @@ Synthesized from 15 Epoch 1 calibration iterations on [20261223_phys_geo_dev_run
   +------------------------------+     |                           |
   | 1. draw_mountain_spines      |     |                           |
   |  - Perlin macro-warp sutures |     |                           |
-  |  - cKDTree space colonization|     |                           |
+  |  - Numba spatial-hash colon. |     |                           |
   |  - Output: suture/fault net  |     |                           |
   +--------------+---------------+     |                           |
                  |                     v                           |
@@ -37,8 +37,8 @@ Synthesized from 15 Epoch 1 calibration iterations on [20261223_phys_geo_dev_run
   |  [A] 2D Tectonic Fields (domain-warped coordinates (x,y)->(x+wx,y+wy)): |
   |      - Per-chain consistent vergence (by master spine_name)             |
   |      - Broad orogenic welt + anisotropic tangent-aligned "crumple" fold |
-  |      - Intermontane plateau province field (CA / diffusion, e.g.        |
-  |        Anatolia uplands between converging arcs)                        |
+  |      - Intermontane plateau province field (d1+d2 multi-chain bridge +  |
+  |        broad welt, domain-warped, e.g. Anatolia uplands)                |
   |      - Detached, patchy, crumpled foreland nappes (above decollement)   |
   |                                                                         |
   |  [B] Coupled Syn-Tectonic Loop (for step = 1 .. n_steps):               |
@@ -49,11 +49,11 @@ Synthesized from 15 Epoch 1 calibration iterations on [20261223_phys_geo_dev_run
   |      |      2. Thresholded depression handling:                         |
   |      |         - minor pits -> priority-flood breach/fill (passes)      |
   |      |         - large cut-off basins -> internal endorheic sinks       |
-  |      |      3. Implicit gridded drainage: D8/Dinf flow_dir + flow_acc   |
-  |      |         (transient 2D raster recomputed every step)              |
-  |      |      4. Rock-weighted stream-power incision E = K(rock)*A^m*S^n  |
-  |      |         + hillslope diffusion -> strips 3D voxels (core piercing)|
-  |      |      5. Basin/valley sediment transport -> deposits regolith (4) |
+  |      |      3. Implicit gridded drainage: D8 receivers + Fastscape      |
+  |      |         stack_order + flow_acc (transient 2D raster per step)    |
+  |      |      4. Implicit Braun-Willett stream-power E = K(rock)*A^m*S^n  |
+  |      |         + physical hillslope diffusion -> strips 3D voxels       |
+  |      |      5. Mass-conserving sediment flux Q_s -> deposits regolith(4)|
   |      +--> Secondary cliff clamp (_apply_talus_sloughing, light)         |
   +-------------------+---------------------------------+-------------------+
                       | (updated 3D geology_epoch_k)    | (continuous
@@ -88,7 +88,7 @@ Synthesized from 15 Epoch 1 calibration iterations on [20261223_phys_geo_dev_run
 ### Modify / Upgrade
 | Function | Module | Required Changes |
 | :--- | :--- | :--- |
-| `draw_mountain_spines`, `_colonize_mountain_spines`, `_kill_consumed_attractors`, `_assign_attractor_pulls`, `_displace_spines_midpoint` | `phys_geo_sim_functions.py` | 1) Replace dense `(A, N, 2)` pairwise matrices with `scipy.spatial.cKDTree` (fixes ~3 min runtime bottleneck).<br>2) Add smooth long/medium-wavelength (`100–400 km`) 2D Perlin macro-displacement on canonical master spines so ruler-straight lines gain natural geological waviness. |
+| `draw_mountain_spines`, `_colonize_mountain_spines`, `_kill_consumed_attractors`, `_assign_attractor_pulls`, `_displace_spines_midpoint` | `phys_geo_sim_functions.py` | 1) Replace dense `(A, N, 2)` pairwise matrices with a pure-Numba 2D uniform spatial hash grid (`@njit(parallel=True)`, zero new dependencies — `scipy` is not installed).<br>2) Add smooth long/medium-wavelength (`100–400 km`) 2D Perlin macro-displacement on canonical master spines (`_macro_warp_master_spines`) before colonization. |
 | `_assign_spine_vergence` | `phys_geo_sim_functions.py` | Assign deterministic vergence per **master chain** (`spine_name` / root ancestor) when `vergence_column=None`, eliminating per-segment Voronoi seams. |
 | `_build_spine_uplift_field` / `_uplift_tile_kernel` | `phys_geo_sim_functions.py` | 1) Apply 2D coordinate domain warping (`apply_domain_warp`) prior to distance evaluation.<br>2) Widen into a broad orogenic welt (`150–300 km`).<br>3) Modulate flanks with tangent-aligned anisotropic ridged/folded noise for "crumpled" thrust-sheet texture instead of smooth exponential ramps. |
 | `_build_nappe_displacement_field` / `_nappe_tile_kernel` | `phys_geo_sim_functions.py` | 1) Push nappe offset further into the foreland.<br>2) Multiply amplitude by a low-frequency Perlin/Worley patch mask (creates discrete regional belts like Jura/Siwaliks instead of a continuous collar).<br>3) Add multi-octave anisotropic fold roughness so nappes are broken hill ranges, not smooth ribbons. |
@@ -99,9 +99,10 @@ Synthesized from 15 Epoch 1 calibration iterations on [20261223_phys_geo_dev_run
 ### Add (New Components)
 | Proposed Function | Module | Purpose |
 | :--- | :--- | :--- |
-| `_build_tectonic_province_field` | `phys_geo_sim_functions.py` | Expands 2D tectonic provinces (cellular automata / distance-diffusion + Perlin domain warp) from spine sutures to create broad **intermontane plateaus/uplands** (e.g. Anatolia at `600–1,800 m`) bridging paired/converging chains. |
-| `_compute_gridded_flow_accumulation` | `phys_geo_sim_functions.py` | Transient 2D gridded drainage helper (Numba): marks fixed Ocean + border sinks, applies thresholded priority-flood depression handling (breaching minor pits while preserving large endorheic basins), and computes D8/D∞ `flow_dir` + contributing area `flow_acc` (`m^2`). |
-| `_apply_fluvial_erosion_step` (default `erosion_step_fn`) | `phys_geo_sim_functions.py` | Numba-accelerated syn-tectonic surface evolution run inside `elevate_geology`'s `n_steps` loop: invokes `_compute_gridded_flow_accumulation`, applies rock-dependent stream-power incision (`E = K(rock) * A^m * S^n`) + hillslope diffusion on `surface_m`, strips eroded slices from the 3D `uint8` volume, and deposits regolith (`4`) into valleys and endorheic basin floors. |
+| `_macro_warp_master_spines` | `phys_geo_sim_functions.py` | Applies vectorized 2D Perlin macro-waviness to densified master spines prior to colonization (with optional endpoint sine-taper and exclusion-mask backoff). |
+| `_build_tectonic_province_field` | `phys_geo_sim_functions.py` | Resolution-independent `@njit(parallel=True)` tiled kernel computing broad crustal welt + multi-chain elliptical bridge (`d_1 + d_2 <= province_bridge_distance_m`) in domain-warped coordinates with rolling internal plateau relief (Anatolia/Tibet). |
+| `_compute_gridded_flow_accumulation` | `phys_geo_sim_functions.py` | Transient 2D D8 gridded drainage helper (Numba): flat-array Barnes Priority-Flood (breaching minor pits, retaining large endorheic basins with `basin_spill_m`), parallel D8 receivers, Fastscape `stack_order`, and `flow_acc_m2`. |
+| `_apply_fluvial_erosion_step` (default `erosion_step_fn`) | `phys_geo_sim_functions.py` | Unconditionally stable Braun & Willett (2013) Fastscape implicit stream-power solver + stability-substepped physical hillslope diffusion (`m^2/step`) + mass-conserving sediment flux `Q_s` deposition + parallel per-column 3D voxel sync. |
 
 ### Drop / Retire / Demote
 | Function / Mechanism | Action | Rationale |
@@ -139,4 +140,4 @@ Syn-tectonic erosion uses **implicit gridded flow accumulation** (transient 2D `
 | **3** | Cover thinning vs. talus peak-shaving trade-off | `cover_thinning=0.65` left `14–46 px` metamorphic; hitting `951 px` via `0.96` + `6.5°` shaved ~900 m off summits (Iter 6–15). | Syn-tectonic fluvial erosion (`_apply_fluvial_erosion_step`) unroofs cores physically. |
 | **4** | Zero-centered micro-relief foothill moats | `amp=420, gate=100` dug `-237 m` sub-sea-level moat around foothills (Iter 11). | Clamp micro-relief output `>= base_topography` in `update_topography`. |
 | **5** | Linear `terrain` colormap crushes lowlands | `0–400 m` plains/nappes collapse to uniform blue next to `4,800 m` peaks. | Piecewise/gamma hypsometric stretch + hillshade in `visualize_topography`. |
-| **6** | Dense `(A, N, 2)` spine colonization runtime | Cell 11 takes ~3 min/run, blocking joint spine + uplift calibration. | Replace dense distance arrays with `scipy.spatial.cKDTree`. |
+| **6** | Dense `(A, N, 2)` spine colonization runtime | Cell 11 takes ~3 min/run, blocking joint spine + uplift calibration. | Replace dense distance arrays with pure-Numba 2D uniform spatial hash grid (`scipy` not installed). |
