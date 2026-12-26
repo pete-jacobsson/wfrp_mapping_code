@@ -17,6 +17,7 @@ from geopandas import GeoDataFrame
 from numba import njit, prange
 from numpy.typing import NDArray
 from pyproj import CRS
+from rasterio.features import rasterize  # type: ignore[import-untyped]
 from rasterio.transform import from_origin  # type: ignore[import-untyped]
 from rasterio.warp import Resampling, reproject  # type: ignore[import-untyped]
 from shapely.geometry import LineString, Point  # type: ignore[import-untyped]
@@ -64,6 +65,146 @@ def _permutation_table(seed: int) -> NDArray[np.int32]:
     doubled = np.concatenate([table, table])
     _PERM_CACHE[seed] = doubled
     return doubled
+
+
+@njit()
+def _njit_fade(t: float) -> float:
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+
+@njit()
+def _njit_grad_component(hash_id: int, axis: int) -> float:
+    hid = hash_id % 8
+    if hid == 0:
+        return 1.0 if axis == 0 else 0.0
+    if hid == 1:
+        return -1.0 if axis == 0 else 0.0
+    if hid == 2:
+        return 0.0 if axis == 0 else 1.0
+    if hid == 3:
+        return 0.0 if axis == 0 else -1.0
+    if hid == 4:
+        return 0.70710677
+    if hid == 5:
+        return -0.70710677 if axis == 0 else 0.70710677
+    if hid == 6:
+        return 0.70710677 if axis == 0 else -0.70710677
+    return -0.70710677
+
+
+@njit()
+def _njit_wrap256(value: int) -> int:
+    wrapped = value % 256
+    if wrapped < 0:
+        wrapped += 256
+    return wrapped
+
+
+@njit()
+def _njit_perlin_2d(
+    x: float,
+    y: float,
+    perm: NDArray[np.int32],
+) -> float:
+    x0 = math.floor(x)
+    y0 = math.floor(y)
+    xf = x - x0
+    yf = y - y0
+    u = _njit_fade(xf)
+    v = _njit_fade(yf)
+    ix = _njit_wrap256(int(x0))
+    iy = _njit_wrap256(int(y0))
+    ix1 = _njit_wrap256(ix + 1)
+    iy1 = _njit_wrap256(iy + 1)
+    h00 = int(perm[int(perm[ix]) + iy])
+    h10 = int(perm[int(perm[ix1]) + iy])
+    h01 = int(perm[int(perm[ix]) + iy1])
+    h11 = int(perm[int(perm[ix1]) + iy1])
+    n00 = _njit_grad_component(h00, 0) * xf + _njit_grad_component(h00, 1) * yf
+    n10 = (
+        _njit_grad_component(h10, 0) * (xf - 1.0)
+        + _njit_grad_component(h10, 1) * yf
+    )
+    n01 = (
+        _njit_grad_component(h01, 0) * xf
+        + _njit_grad_component(h01, 1) * (yf - 1.0)
+    )
+    n11 = (
+        _njit_grad_component(h11, 0) * (xf - 1.0)
+        + _njit_grad_component(h11, 1) * (yf - 1.0)
+    )
+    nx0 = n00 + u * (n10 - n00)
+    nx1 = n01 + u * (n11 - n01)
+    signed = nx0 + v * (nx1 - nx0)
+    positive = (signed + 1.0) * 0.5
+    if positive < 0.0:
+        return 0.0
+    if positive > 1.0:
+        return 1.0
+    return positive
+
+
+@njit()
+def _njit_fbm_2d(
+    x: float,
+    y: float,
+    perm: NDArray[np.int32],
+    frequency: float,
+    octaves: int,
+    lacunarity: float,
+    persistence: float,
+) -> float:
+    total = 0.0
+    amplitude = 1.0
+    amplitude_sum = 0.0
+    freq = frequency
+    for _octave in range(octaves):
+        total += amplitude * _njit_perlin_2d(x * freq, y * freq, perm)
+        amplitude_sum += amplitude
+        freq *= lacunarity
+        amplitude *= persistence
+    if amplitude_sum <= 0.0:
+        return 0.0
+    return total / amplitude_sum
+
+
+@njit()
+def _njit_ridged_2d(
+    x: float,
+    y: float,
+    perm_stack: NDArray[np.int32],
+    frequency: float,
+    octaves: int,
+    lacunarity: float,
+    gain: float,
+    sharpness: float,
+) -> float:
+    freq = frequency
+    perlin_0 = _njit_perlin_2d(x * freq, y * freq, perm_stack[0])
+    signal = (1.0 - abs(2.0 * perlin_0 - 1.0)) ** sharpness
+    result = signal
+    weight = signal
+    for octave in range(1, octaves):
+        weight = weight * gain
+        if weight < 0.0:
+            weight = 0.0
+        elif weight > 1.0:
+            weight = 1.0
+        freq *= lacunarity
+        perlin_i = _njit_perlin_2d(x * freq, y * freq, perm_stack[octave])
+        signal = ((1.0 - abs(2.0 * perlin_i - 1.0)) ** sharpness) * weight
+        result += signal
+        weight = signal
+    if octaves <= 0:
+        return 0.0
+    return float(result / float(octaves))
+
+
+def _stack_perm_tables(seed: int, octaves: int) -> NDArray[np.int32]:
+    stacked = np.empty((max(octaves, 1), 512), dtype=np.int32)
+    for octave in range(max(octaves, 1)):
+        stacked[octave] = _permutation_table(seed + octave)
+    return stacked
 
 
 def _fade(t: NDArray[np.float32]) -> NDArray[np.float32]:
@@ -1847,13 +1988,149 @@ def _sample_corridor_attractors(
     ]
 
 
-# TODO (revised pipeline): replace dense (A, N, 2) pairwise arrays in
-# _kill_consumed_attractors and _assign_attractor_pulls with a pure-Numba 2D
-# uniform spatial hash grid (CSR bin offsets like _build_sample_bins,
-# @njit(parallel=True) over attractors across n_workers threads):
-#   - cell size = kill_radius_m in _kill_consumed_attractors
-#   - cell size = influence_radius_m in _assign_attractor_pulls
-# so a 3x3 neighbor bin scan is exact in O(N + A) per tick with zero new deps.
+def _xy_hash_layout(
+    xy: NDArray[np.float64],
+    cell_size_m: float,
+) -> tuple[float, float, int, int]:
+    min_x = float(np.min(xy[:, 0]))
+    min_y = float(np.min(xy[:, 1]))
+    max_x = float(np.max(xy[:, 0]))
+    max_y = float(np.max(xy[:, 1]))
+    n_bins_x = max(1, math.floor((max_x - min_x) / cell_size_m) + 1)
+    n_bins_y = max(1, math.floor((max_y - min_y) / cell_size_m) + 1)
+    return min_x, min_y, n_bins_x, n_bins_y
+
+
+@njit()
+def _build_xy_hash_bins(
+    xy: NDArray[np.float64],
+    origin_x: float,
+    origin_y: float,
+    cell_size_m: float,
+    n_bins_x: int,
+    n_bins_y: int,
+) -> tuple[NDArray[np.int32], NDArray[np.int32]]:
+    n_points = xy.shape[0]
+    n_bins = n_bins_x * n_bins_y
+    counts = np.zeros(n_bins, dtype=np.int32)
+    bin_ids = np.empty(n_points, dtype=np.int32)
+    for index in range(n_points):
+        bin_x = int((xy[index, 0] - origin_x) / cell_size_m)
+        bin_y = int((xy[index, 1] - origin_y) / cell_size_m)
+        if bin_x < 0:
+            bin_x = 0
+        elif bin_x >= n_bins_x:
+            bin_x = n_bins_x - 1
+        if bin_y < 0:
+            bin_y = 0
+        elif bin_y >= n_bins_y:
+            bin_y = n_bins_y - 1
+        bin_id = bin_y * n_bins_x + bin_x
+        bin_ids[index] = bin_id
+        counts[bin_id] += 1
+    offsets = np.zeros(n_bins + 1, dtype=np.int32)
+    running = 0
+    for bin_id in range(n_bins):
+        offsets[bin_id] = running
+        running += counts[bin_id]
+    offsets[n_bins] = running
+    indices = np.empty(n_points, dtype=np.int32)
+    cursor = offsets[:-1].copy()
+    for index in range(n_points):
+        bin_id = int(bin_ids[index])
+        indices[int(cursor[bin_id])] = index
+        cursor[bin_id] += 1
+    return offsets, indices
+
+
+@njit(parallel=True)
+def _kill_consumed_kernel(
+    attractor_xy: NDArray[np.float64],
+    node_xy: NDArray[np.float64],
+    bin_offsets: NDArray[np.int32],
+    bin_indices: NDArray[np.int32],
+    origin_x: float,
+    origin_y: float,
+    cell_size_m: float,
+    n_bins_x: int,
+    n_bins_y: int,
+    kill_radius_m: float,
+    keep: NDArray[np.uint8],
+) -> None:
+    kill_sq = kill_radius_m * kill_radius_m
+    for attractor_i in prange(attractor_xy.shape[0]):
+        ax = attractor_xy[attractor_i, 0]
+        ay = attractor_xy[attractor_i, 1]
+        bin_x = int((ax - origin_x) / cell_size_m)
+        bin_y = int((ay - origin_y) / cell_size_m)
+        consumed = False
+        for dy in range(-1, 2):
+            for dx in range(-1, 2):
+                nx = bin_x + dx
+                ny = bin_y + dy
+                if nx < 0 or ny < 0 or nx >= n_bins_x or ny >= n_bins_y:
+                    continue
+                bin_id = ny * n_bins_x + nx
+                start = int(bin_offsets[bin_id])
+                stop = int(bin_offsets[bin_id + 1])
+                for cursor in range(start, stop):
+                    node_i = int(bin_indices[cursor])
+                    ddx = ax - node_xy[node_i, 0]
+                    ddy = ay - node_xy[node_i, 1]
+                    if ddx * ddx + ddy * ddy <= kill_sq:
+                        consumed = True
+                        break
+                if consumed:
+                    break
+            if consumed:
+                break
+        keep[attractor_i] = 0 if consumed else 1
+
+
+@njit(parallel=True)
+def _assign_pull_kernel(
+    attractor_xy: NDArray[np.float64],
+    node_xy: NDArray[np.float64],
+    bin_offsets: NDArray[np.int32],
+    bin_indices: NDArray[np.int32],
+    origin_x: float,
+    origin_y: float,
+    cell_size_m: float,
+    n_bins_x: int,
+    n_bins_y: int,
+    influence_radius_m: float,
+    nearest_idx: NDArray[np.int32],
+) -> None:
+    influence_sq = influence_radius_m * influence_radius_m
+    for attractor_i in prange(attractor_xy.shape[0]):
+        ax = attractor_xy[attractor_i, 0]
+        ay = attractor_xy[attractor_i, 1]
+        bin_x = int((ax - origin_x) / cell_size_m)
+        bin_y = int((ay - origin_y) / cell_size_m)
+        best_sq = influence_sq
+        best_i = -1
+        for dy in range(-1, 2):
+            for dx in range(-1, 2):
+                nx = bin_x + dx
+                ny = bin_y + dy
+                if nx < 0 or ny < 0 or nx >= n_bins_x or ny >= n_bins_y:
+                    continue
+                bin_id = ny * n_bins_x + nx
+                start = int(bin_offsets[bin_id])
+                stop = int(bin_offsets[bin_id + 1])
+                for cursor in range(start, stop):
+                    node_i = int(bin_indices[cursor])
+                    ddx = ax - node_xy[node_i, 0]
+                    ddy = ay - node_xy[node_i, 1]
+                    dist_sq = ddx * ddx + ddy * ddy
+                    if dist_sq < best_sq or (
+                        dist_sq == best_sq and (best_i < 0 or node_i < best_i)
+                    ):
+                        best_sq = dist_sq
+                        best_i = node_i
+        nearest_idx[attractor_i] = best_i
+
+
 def _kill_consumed_attractors(
     attractors: list[tuple[float, float]],
     node_xy: list[tuple[float, float]],
@@ -1862,15 +2139,39 @@ def _kill_consumed_attractors(
 ) -> list[tuple[float, float]]:
     if not attractors or not node_xy:
         return attractors
-    attractor_xy = np.asarray(attractors, dtype=np.float64)
-    nodes = np.asarray(node_xy, dtype=np.float64)
-    delta = attractor_xy[:, None, :] - nodes[None, :, :]
-    min_dist = np.sqrt(np.min(np.sum(delta * delta, axis=2), axis=1))
-    keep = min_dist > kill_radius_m
+    _configure_numba(n_workers)
+    attractor_xy = np.ascontiguousarray(attractors, dtype=np.float64)
+    nodes = np.ascontiguousarray(node_xy, dtype=np.float64)
+    origin_x, origin_y, n_bins_x, n_bins_y = _xy_hash_layout(
+        np.vstack((nodes, attractor_xy)),
+        kill_radius_m,
+    )
+    bin_offsets, bin_indices = _build_xy_hash_bins(
+        nodes,
+        origin_x,
+        origin_y,
+        kill_radius_m,
+        n_bins_x,
+        n_bins_y,
+    )
+    keep = np.empty(attractor_xy.shape[0], dtype=np.uint8)
+    _kill_consumed_kernel(
+        attractor_xy,
+        nodes,
+        bin_offsets,
+        bin_indices,
+        origin_x,
+        origin_y,
+        kill_radius_m,
+        n_bins_x,
+        n_bins_y,
+        kill_radius_m,
+        keep,
+    )
     return [
         (float(x_coord), float(y_coord))
         for (x_coord, y_coord), kept in zip(attractors, keep, strict=True)
-        if bool(kept)
+        if int(kept) == 1
     ]
 
 
@@ -1882,20 +2183,38 @@ def _assign_attractor_pulls(
 ) -> dict[int, list[tuple[float, float]]]:
     if not attractors or not node_xy:
         return {}
-    attractor_xy = np.asarray(attractors, dtype=np.float64)
-    nodes = np.asarray(node_xy, dtype=np.float64)
-    delta = attractor_xy[:, None, :] - nodes[None, :, :]
-    distances = np.sqrt(np.sum(delta * delta, axis=2))
-    nearest_idx = np.argmin(distances, axis=1)
-    nearest_dist = distances[np.arange(len(attractors)), nearest_idx]
-    pulls: dict[int, list[tuple[float, float]]] = {}
-    for attractor, node_idx, distance in zip(
-        attractors,
+    _configure_numba(n_workers)
+    attractor_xy = np.ascontiguousarray(attractors, dtype=np.float64)
+    nodes = np.ascontiguousarray(node_xy, dtype=np.float64)
+    origin_x, origin_y, n_bins_x, n_bins_y = _xy_hash_layout(
+        np.vstack((nodes, attractor_xy)),
+        influence_radius_m,
+    )
+    bin_offsets, bin_indices = _build_xy_hash_bins(
+        nodes,
+        origin_x,
+        origin_y,
+        influence_radius_m,
+        n_bins_x,
+        n_bins_y,
+    )
+    nearest_idx = np.empty(attractor_xy.shape[0], dtype=np.int32)
+    _assign_pull_kernel(
+        attractor_xy,
+        nodes,
+        bin_offsets,
+        bin_indices,
+        origin_x,
+        origin_y,
+        influence_radius_m,
+        n_bins_x,
+        n_bins_y,
+        influence_radius_m,
         nearest_idx,
-        nearest_dist,
-        strict=True,
-    ):
-        if float(distance) <= influence_radius_m:
+    )
+    pulls: dict[int, list[tuple[float, float]]] = {}
+    for attractor, node_idx in zip(attractors, nearest_idx, strict=True):
+        if int(node_idx) >= 0:
             pulls.setdefault(int(node_idx), []).append(attractor)
     return pulls
 
@@ -2407,6 +2726,9 @@ def _colonize_mountain_spines(
         raise ValueError("min_spur_length_m must be >= 0")
     if min_clearance_m < 0.0:
         raise ValueError("min_clearance_m must be >= 0")
+    if n_workers < 1:
+        raise ValueError("n_workers must be >= 1")
+    _configure_numba(n_workers)
 
     masters = spines[spines["generation"] == 0].copy().reset_index(drop=True)
     if masters.empty:
@@ -2489,6 +2811,7 @@ def _colonize_mountain_spines(
             attractors,
             node_xy,
             kill_radius_m,
+            n_workers=n_workers,
         )
         if not attractors:
             break
@@ -2496,6 +2819,7 @@ def _colonize_mountain_spines(
             attractors,
             node_xy,
             influence_radius_m,
+            n_workers=n_workers,
         )
         if not pulls:
             break
@@ -3006,9 +3330,132 @@ def _macro_warp_master_spines(
     ##    spine's entire displacement vector up to 5 times (re-applying exclusion check),
     ##    falling back to the original unwarped spine if still non-simple; update length_m
     ##    and return GeoDataFrame
-    raise NotImplementedError(
-        "_macro_warp_master_spines outline only — not yet implemented"
-    )
+    if macro_warp_amplitude_m < 0.0:
+        raise ValueError("macro_warp_amplitude_m must be >= 0")
+    if macro_warp_frequency <= 0.0:
+        raise ValueError("macro_warp_frequency must be > 0")
+    if macro_warp_octaves < 1:
+        raise ValueError("macro_warp_octaves must be >= 1")
+    if sample_spacing_m <= 0.0:
+        raise ValueError("sample_spacing_m must be > 0")
+    warped = spines.copy()
+    if macro_warp_amplitude_m == 0.0 or warped.empty:
+        return warped
+
+    densified: list[LineString] = []
+    vertex_x: list[float] = []
+    vertex_y: list[float] = []
+    arc_frac: list[float] = []
+    slice_offsets = [0]
+    for geom in warped.geometry:
+        line = _as_linestring(geom)
+        length_m = float(line.length)
+        n_steps = max(1, math.ceil(length_m / sample_spacing_m))
+        distances = np.linspace(0.0, length_m, n_steps + 1, dtype=np.float64)
+        coords: list[tuple[float, float]] = []
+        for distance_m in distances:
+            point = line.interpolate(float(distance_m))
+            coords.append((float(point.x), float(point.y)))
+            vertex_x.append(float(point.x))
+            vertex_y.append(float(point.y))
+            arc_frac.append(
+                0.0 if length_m <= 0.0 else float(distance_m) / length_m
+            )
+        densified.append(LineString(coords))
+        slice_offsets.append(len(vertex_x))
+
+    n_verts = len(vertex_x)
+    grid_x = np.asarray(vertex_x, dtype=np.float32).reshape(1, n_verts)
+    grid_y = np.asarray(vertex_y, dtype=np.float32).reshape(1, n_verts)
+    dx = np.zeros(n_verts, dtype=np.float32)
+    dy = np.zeros(n_verts, dtype=np.float32)
+    amplitude = np.float32(1.0)
+    amplitude_sum = np.float32(0.0)
+    freq = np.float32(macro_warp_frequency)
+    for _octave in range(macro_warp_octaves):
+        noise_x = perlin_noise_2d(grid_x * freq, grid_y * freq, seed)
+        noise_y = perlin_noise_2d(grid_x * freq, grid_y * freq, seed + 1)
+        dx = (
+            dx + amplitude * (np.float32(2.0) * noise_x.reshape(-1) - 1.0)
+        ).astype(np.float32)
+        dy = (
+            dy + amplitude * (np.float32(2.0) * noise_y.reshape(-1) - 1.0)
+        ).astype(np.float32)
+        amplitude_sum = amplitude_sum + amplitude
+        freq = freq * np.float32(2.0)
+        amplitude = amplitude * np.float32(0.5)
+    dx = (dx / amplitude_sum).astype(np.float32)
+    dy = (dy / amplitude_sum).astype(np.float32)
+    if pin_endpoints:
+        taper = np.sin(np.pi * np.asarray(arc_frac, dtype=np.float32))
+        dx = (dx * taper).astype(np.float32)
+        dy = (dy * taper).astype(np.float32)
+
+    exclusion_union: BaseGeometry | None = None
+    if exclusion_mask_geoms:
+        exclusion_union = unary_union(
+            [
+                geom
+                for geom in exclusion_mask_geoms
+                if geom is not None and not geom.is_empty
+            ]
+        )
+        if exclusion_union.is_empty:
+            exclusion_union = None
+
+    def _apply_exclusion(
+        base_x: float,
+        base_y: float,
+        disp_x: float,
+        disp_y: float,
+    ) -> tuple[float, float]:
+        if exclusion_union is None:
+            return base_x + disp_x, base_y + disp_y
+        scale = 1.0
+        for _retry in range(6):
+            cand_x = base_x + disp_x * scale
+            cand_y = base_y + disp_y * scale
+            if not exclusion_union.covers(Point(cand_x, cand_y)):
+                return cand_x, cand_y
+            scale *= 0.5
+        return base_x, base_y
+
+    new_geoms: list[LineString] = []
+    new_lengths: list[float] = []
+    for spine_i, original in enumerate(densified):
+        start = slice_offsets[spine_i]
+        stop = slice_offsets[spine_i + 1]
+        accepted: LineString | None = None
+        for attempt in range(6):
+            scale = 1.0 if attempt == 0 else 0.5**attempt
+            if attempt > 5:
+                break
+            coords = []
+            for vertex_i in range(start, stop):
+                base_x = vertex_x[vertex_i]
+                base_y = vertex_y[vertex_i]
+                disp_x = (
+                    float(macro_warp_amplitude_m) * float(dx[vertex_i]) * scale
+                )
+                disp_y = (
+                    float(macro_warp_amplitude_m) * float(dy[vertex_i]) * scale
+                )
+                coords.append(
+                    _apply_exclusion(base_x, base_y, disp_x, disp_y)
+                )
+            candidate = LineString(coords)
+            if candidate.is_simple and not candidate.is_empty:
+                accepted = candidate
+                break
+        if accepted is None:
+            accepted = _as_linestring(warped.geometry.iloc[spine_i])
+        new_geoms.append(accepted)
+        new_lengths.append(float(accepted.length))
+
+    warped = warped.copy()
+    warped["geometry"] = new_geoms
+    warped["length_m"] = new_lengths
+    return GeoDataFrame(warped, crs=spines.crs)
 
 
 def draw_mountain_spines(
@@ -3241,6 +3688,16 @@ def draw_mountain_spines(
     # spines = _break_spines(...)
 
     # --- Space Colonization + Recursive Multifractal Midpoint Displacement ---
+    if macro_warp_amplitude_m > 0.0:
+        spines = _macro_warp_master_spines(
+            spines,
+            seed,
+            macro_warp_amplitude_m=macro_warp_amplitude_m,
+            macro_warp_frequency=macro_warp_frequency,
+            macro_warp_octaves=macro_warp_octaves,
+            pin_endpoints=macro_warp_pin_endpoints,
+            exclusion_mask_geoms=exclusion_mask_geoms,
+        )
     spines = _colonize_mountain_spines(
         spines=spines,
         rng=rng,
@@ -3259,6 +3716,7 @@ def draw_mountain_spines(
         min_clearance_m=min_clearance_m,
         direction_jitter_deg=direction_jitter_deg,
         exclusion_mask_geoms=exclusion_mask_geoms,
+        n_workers=n_workers,
     )
     spines = _displace_spines_midpoint(
         spines=spines,
@@ -3411,10 +3869,13 @@ def _require_uplift_spine_schema(spines: GeoDataFrame) -> None:
             raise ValueError("spine geometries must be valid LineStrings")
 
 
-# TODO (revised pipeline): group default vergence (vergence_column=None) by
-# master chain (normalized spine_name, falling back to spine_id if blank) rather
-# than per broken segment, and validate that all segments sharing a spine_name
-# share one consistent vergence sign to eliminate Voronoi seams across chains.
+def _normalized_chain_key(spine_name: object, spine_id: int) -> str:
+    name = "" if spine_name is None else str(spine_name).strip()
+    if name == "" or name.lower() == "none":
+        return f"id:{spine_id}"
+    return name
+
+
 def _assign_spine_vergence(
     spines: GeoDataFrame,
     rng: np.random.Generator,
@@ -3440,15 +3901,17 @@ def _assign_spine_vergence(
         )
     }
     vergence_of: dict[int, int] = {}
-    master_ids = sorted(
-        spine_id
-        for spine_id, generation in generation_of.items()
-        if generation == 0
-    )
     master_rows = spines[spines["generation"] == 0].sort_values("spine_id")
     if vergence_column is None:
-        for spine_id in master_ids:
-            vergence_of[spine_id] = 1 if float(rng.random()) < 0.5 else -1
+        chain_sign: dict[str, int] = {}
+        for row in master_rows.itertuples(index=False):
+            spine_id = int(row.spine_id)
+            chain_key = _normalized_chain_key(row.spine_name, spine_id)
+            if chain_key not in chain_sign:
+                chain_sign[chain_key] = (
+                    1 if float(rng.random()) < 0.5 else -1
+                )
+            vergence_of[spine_id] = chain_sign[chain_key]
     else:
         for row in master_rows.itertuples(index=False):
             sign = int(getattr(row, vergence_column))
@@ -3607,6 +4070,7 @@ def _pack_uplift_profile_samples(
     NDArray[np.float32],
     NDArray[np.float32],
     NDArray[np.int32],
+    NDArray[np.float32],
     int,
 ]:
     ordered = spines.sort_values("spine_id").reset_index(drop=True)
@@ -3618,6 +4082,7 @@ def _pack_uplift_profile_samples(
     nxs: list[float] = []
     nys: list[float] = []
     spine_index: list[int] = []
+    arcs: list[float] = []
 
     for row in ordered.itertuples(index=False):
         line = _as_linestring(row.geometry)
@@ -3667,6 +4132,7 @@ def _pack_uplift_profile_samples(
             nxs.append(normal_x)
             nys.append(normal_y)
             spine_index.append(packed_index)
+            arcs.append(float(distance_m))
 
     return (
         np.asarray(xs, dtype=np.float32),
@@ -3675,6 +4141,7 @@ def _pack_uplift_profile_samples(
         np.asarray(nxs, dtype=np.float32),
         np.asarray(nys, dtype=np.float32),
         np.asarray(spine_index, dtype=np.int32),
+        np.asarray(arcs, dtype=np.float32),
         len(spine_ids),
     )
 
@@ -3757,6 +4224,7 @@ def _pack_master_nappe_samples(
     NDArray[np.float32],
     NDArray[np.float32],
     NDArray[np.float32],
+    NDArray[np.float32],
 ]:
     masters = spines[spines["generation"] == 0].sort_values("spine_id")
     xs: list[float] = []
@@ -3765,6 +4233,7 @@ def _pack_master_nappe_samples(
     nys: list[float] = []
     strengths: list[float] = []
     phases: list[float] = []
+    arcs: list[float] = []
     for row in masters.itertuples(index=False):
         line = _as_linestring(row.geometry)
         phase_offset = float(rng.uniform(0.0, 2.0 * math.pi))
@@ -3787,6 +4256,7 @@ def _pack_master_nappe_samples(
             nys.append(normal_y)
             strengths.append(uplift_strength)
             phases.append(phase_offset)
+            arcs.append(float(distance_m))
     return (
         np.asarray(xs, dtype=np.float32),
         np.asarray(ys, dtype=np.float32),
@@ -3794,6 +4264,7 @@ def _pack_master_nappe_samples(
         np.asarray(nys, dtype=np.float32),
         np.asarray(strengths, dtype=np.float32),
         np.asarray(phases, dtype=np.float32),
+        np.asarray(arcs, dtype=np.float32),
     )
 
 
@@ -3875,6 +4346,37 @@ def _polynomial_smooth_max(a: float, b: float, k: float) -> float:
     return max(a, b) + h * h * k * 0.25
 
 
+@njit()
+def _njit_smoothstep(edge0: float, edge1: float, value: float) -> float:
+    if edge1 <= edge0:
+        return 1.0 if value > edge0 else 0.0
+    t = (value - edge0) / (edge1 - edge0)
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    return t * t * (3.0 - 2.0 * t)
+
+
+@njit(parallel=True)
+def _smooth_max_2d(
+    field_a: NDArray[np.float32],
+    field_b: NDArray[np.float32],
+    k: float,
+    out: NDArray[np.float32],
+) -> None:
+    height, width = field_a.shape
+    for row in prange(height):
+        for col in range(width):
+            out[row, col] = np.float32(
+                _polynomial_smooth_max(
+                    float(field_a[row, col]),
+                    float(field_b[row, col]),
+                    k,
+                )
+            )
+
+
 @njit(parallel=True)
 def _uplift_tile_kernel(
     row0: int,
@@ -3890,6 +4392,7 @@ def _uplift_tile_kernel(
     sample_nx: NDArray[np.float32],
     sample_ny: NDArray[np.float32],
     sample_spine: NDArray[np.int32],
+    sample_arc: NDArray[np.float32],
     n_spines: int,
     bin_offsets: NDArray[np.int32],
     bin_indices: NDArray[np.int32],
@@ -3902,6 +4405,15 @@ def _uplift_tile_kernel(
     foreland_half_width_m: float,
     hinterland_half_width_m: float,
     smooth_k_m: float,
+    domain_warp_amplitude_m: float,
+    domain_warp_frequency: float,
+    warp_perm_x: NDArray[np.int32],
+    warp_perm_y: NDArray[np.int32],
+    crumple_amplitude_frac: float,
+    crumple_frequency: float,
+    crumple_octaves: int,
+    crumple_anisotropy: float,
+    crumple_perms: NDArray[np.int32],
     uplift_out: NDArray[np.float32],
     vergence_x_out: NDArray[np.float32],
     vergence_y_out: NDArray[np.float32],
@@ -3915,14 +4427,37 @@ def _uplift_tile_kernel(
         for local_col in range(tile_width):
             col = col0 + local_col
             px = minx + (col + 0.5) * xy_resolution
+            qx = px
+            qy = py
+            if domain_warp_amplitude_m > 0.0:
+                fbm_x = _njit_fbm_2d(
+                    px,
+                    py,
+                    warp_perm_x,
+                    domain_warp_frequency,
+                    2,
+                    2.0,
+                    0.5,
+                )
+                fbm_y = _njit_fbm_2d(
+                    px,
+                    py,
+                    warp_perm_y,
+                    domain_warp_frequency,
+                    2,
+                    2.0,
+                    0.5,
+                )
+                qx = px + (2.0 * fbm_x - 1.0) * domain_warp_amplitude_m
+                qy = py + (2.0 * fbm_y - 1.0) * domain_warp_amplitude_m
             for spine_i in range(n_spines):
                 best_dist[spine_i] = 1.0e30
                 best_idx[spine_i] = -1
             if n_samples > 0 and n_spines > 0:
-                bin_x0 = int((px - search_cutoff_m - bin_origin_x) / bin_size_m)
-                bin_x1 = int((px + search_cutoff_m - bin_origin_x) / bin_size_m)
-                bin_y0 = int((py - search_cutoff_m - bin_origin_y) / bin_size_m)
-                bin_y1 = int((py + search_cutoff_m - bin_origin_y) / bin_size_m)
+                bin_x0 = int((qx - search_cutoff_m - bin_origin_x) / bin_size_m)
+                bin_x1 = int((qx + search_cutoff_m - bin_origin_x) / bin_size_m)
+                bin_y0 = int((qy - search_cutoff_m - bin_origin_y) / bin_size_m)
+                bin_y1 = int((qy + search_cutoff_m - bin_origin_y) / bin_size_m)
                 bin_x0 = max(bin_x0, 0)
                 bin_y0 = max(bin_y0, 0)
                 if bin_x1 >= n_bins_x:
@@ -3937,8 +4472,8 @@ def _uplift_tile_kernel(
                         stop = bin_offsets[bin_id + 1]
                         for cursor in range(start, stop):
                             sample_i = bin_indices[cursor]
-                            dx = px - sample_x[sample_i]
-                            dy = py - sample_y[sample_i]
+                            dx = qx - sample_x[sample_i]
+                            dy = qy - sample_y[sample_i]
                             dist_sq = dx * dx + dy * dy
                             if dist_sq > cutoff_sq:
                                 continue
@@ -3956,8 +4491,8 @@ def _uplift_tile_kernel(
                 sample_i = best_idx[spine_i]
                 if sample_i < 0:
                     continue
-                dx = px - sample_x[sample_i]
-                dy = py - sample_y[sample_i]
+                dx = qx - sample_x[sample_i]
+                dy = qy - sample_y[sample_i]
                 dist = float(best_dist[spine_i])
                 signed_s = dx * sample_nx[sample_i] + dy * sample_ny[sample_i]
                 if dist > 1.0e-6:
@@ -3977,6 +4512,21 @@ def _uplift_tile_kernel(
                 tail = _smoothstep_tail(dist, 1.6 * half_w, cutoff)
                 decay = math.exp(-2.0 * dist / half_w) * tail
                 contrib = sample_crest[sample_i] * decay
+                if crumple_amplitude_frac > 0.0:
+                    ridge = _njit_ridged_2d(
+                        float(sample_arc[sample_i]) / crumple_anisotropy,
+                        signed_s,
+                        crumple_perms,
+                        crumple_frequency,
+                        crumple_octaves,
+                        2.0,
+                        0.5,
+                        2.0,
+                    )
+                    raw_mod = 1.0 + crumple_amplitude_frac * (2.0 * ridge - 1.0)
+                    raw_mod = max(raw_mod, 0.0)
+                    fade = dist / cutoff
+                    contrib = contrib * (1.0 + (raw_mod - 1.0) * (1.0 - fade))
                 if not has_uplift:
                     uplift = contrib
                     has_uplift = True
@@ -4014,6 +4564,7 @@ def _nappe_tile_kernel(
     sample_ny: NDArray[np.float32],
     sample_strength: NDArray[np.float32],
     sample_phase: NDArray[np.float32],
+    sample_arc: NDArray[np.float32],
     bin_offsets: NDArray[np.int32],
     bin_indices: NDArray[np.int32],
     bin_origin_x: float,
@@ -4032,6 +4583,13 @@ def _nappe_tile_kernel(
     nappe_shortening_m: float,
     nappe_asymmetry: float,
     nappe_perlin_warp_m: float,
+    nappe_patch_frequency: float,
+    nappe_patch_threshold: float,
+    patch_perm: NDArray[np.int32],
+    nappe_roughness_amplitude_m: float,
+    nappe_roughness_frequency: float,
+    nappe_roughness_anisotropy: float,
+    roughness_perms: NDArray[np.int32],
     nappe_ux_out: NDArray[np.float32],
     nappe_uy_out: NDArray[np.float32],
     nappe_uz_out: NDArray[np.float32],
@@ -4096,6 +4654,19 @@ def _nappe_tile_kernel(
                 continue
             envelope = math.sin(math.pi * t)
             envelope = envelope * envelope * end_fade
+            patch = 1.0
+            if nappe_patch_threshold != 0.0:
+                patch_val = _njit_perlin_2d(
+                    px * nappe_patch_frequency,
+                    py * nappe_patch_frequency,
+                    patch_perm,
+                )
+                patch = _njit_smoothstep(
+                    nappe_patch_threshold - 0.1,
+                    nappe_patch_threshold + 0.1,
+                    patch_val,
+                )
+            envelope = envelope * patch
             phase = (two_pi / nappe_wavelength_m) * (
                 d_warped - nappe_offset_m
             ) + float(sample_phase[best_i])
@@ -4103,9 +4674,23 @@ def _nappe_tile_kernel(
                 1.0 + math.sin(phase + nappe_asymmetry * math.sin(phase))
             )
             strength = float(sample_strength[best_i])
-            nappe_uz_out[row, col] = np.float32(
-                strength * envelope * nappe_amplitude_m * fold
-            )
+            uz = strength * envelope * nappe_amplitude_m * fold
+            if nappe_roughness_amplitude_m > 0.0 and envelope > 0.0:
+                ridge = _njit_ridged_2d(
+                    float(sample_arc[best_i]) / nappe_roughness_anisotropy,
+                    d_warped,
+                    roughness_perms,
+                    nappe_roughness_frequency,
+                    2,
+                    2.0,
+                    0.5,
+                    2.0,
+                )
+                uz = uz + envelope * nappe_roughness_amplitude_m * (
+                    2.0 * ridge - 1.0
+                )
+                uz = max(uz, 0.0)
+            nappe_uz_out[row, col] = np.float32(uz)
             vx = float(vergence_x[row, col])
             vy = float(vergence_y[row, col])
             if vx == 0.0 and vy == 0.0:
@@ -4581,6 +5166,7 @@ def _build_spine_uplift_field(
         sample_nx,
         sample_ny,
         sample_spine,
+        sample_arc,
         n_spines,
     ) = _pack_uplift_profile_samples(
         spines,
@@ -4600,15 +5186,21 @@ def _build_spine_uplift_field(
     if sample_x.size == 0 or n_spines == 0:
         return uplift_m, vergence_x, vergence_y
 
-    halo_m = _UPLIFT_HALO_FACTOR * max(
-        foreland_half_width_m,
-        hinterland_half_width_m,
+    halo_m = (
+        _UPLIFT_HALO_FACTOR
+        * max(foreland_half_width_m, hinterland_half_width_m)
+        + domain_warp_amplitude_m
     )
     origin_x, origin_y, bin_size_m, n_bins_x, n_bins_y = _sample_bin_layout(
         geology_bbox,
         halo_m,
         halo_m,
     )
+    warp_seed = int(rng.integers(0, np.iinfo(np.int32).max))
+    crumple_seed = int(rng.integers(0, np.iinfo(np.int32).max))
+    warp_perm_x = _permutation_table(warp_seed)
+    warp_perm_y = _permutation_table(warp_seed + 1)
+    crumple_perms = _stack_perm_tables(crumple_seed, max(crumple_octaves, 1))
     minx, _miny, _maxx, maxy = geology_bbox
     for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
         tile_bounds = _tile_bounds_m(
@@ -4626,6 +5218,7 @@ def _build_spine_uplift_field(
         tile_nx = sample_nx[keep]
         tile_ny = sample_ny[keep]
         tile_spine = sample_spine[keep]
+        tile_arc = sample_arc[keep]
         if tile_x.size == 0:
             bin_offsets = np.zeros(n_bins_x * n_bins_y + 1, dtype=np.int32)
             bin_indices = np.zeros(0, dtype=np.int32)
@@ -4653,6 +5246,7 @@ def _build_spine_uplift_field(
             tile_nx,
             tile_ny,
             tile_spine,
+            tile_arc,
             n_spines,
             bin_offsets,
             bin_indices,
@@ -4665,11 +5259,184 @@ def _build_spine_uplift_field(
             float(foreland_half_width_m),
             float(hinterland_half_width_m),
             _UPLIFT_SMOOTH_MAX_K_M,
+            float(domain_warp_amplitude_m),
+            float(domain_warp_frequency),
+            warp_perm_x,
+            warp_perm_y,
+            float(crumple_amplitude_frac),
+            float(crumple_frequency),
+            int(crumple_octaves),
+            float(crumple_anisotropy),
+            crumple_perms,
             uplift_m,
             vergence_x,
             vergence_y,
         )
     return uplift_m, vergence_x, vergence_y
+
+
+@njit(parallel=True)
+def _province_tile_kernel(
+    row0: int,
+    col0: int,
+    tile_height: int,
+    tile_width: int,
+    minx: float,
+    maxy: float,
+    xy_resolution: float,
+    sample_x: NDArray[np.float32],
+    sample_y: NDArray[np.float32],
+    sample_strength: NDArray[np.float32],
+    sample_chain: NDArray[np.int32],
+    bin_offsets: NDArray[np.int32],
+    bin_indices: NDArray[np.int32],
+    bin_origin_x: float,
+    bin_origin_y: float,
+    bin_size_m: float,
+    n_bins_x: int,
+    n_bins_y: int,
+    search_cutoff_m: float,
+    province_half_width_m: float,
+    province_bridge_distance_m: float,
+    province_max_uplift_m: float,
+    province_welt_fraction: float,
+    province_warp_frequency: float,
+    province_warp_amplitude_m: float,
+    province_relief_frequency: float,
+    province_relief_variation_frac: float,
+    warp_perm_x: NDArray[np.int32],
+    warp_perm_y: NDArray[np.int32],
+    relief_perm: NDArray[np.int32],
+    province_out: NDArray[np.float32],
+) -> None:
+    n_samples = sample_x.shape[0]
+    for local_row in prange(tile_height):
+        row = row0 + local_row
+        py = maxy - (row + 0.5) * xy_resolution
+        for local_col in range(tile_width):
+            col = col0 + local_col
+            px = minx + (col + 0.5) * xy_resolution
+            xw = px
+            yw = py
+            if province_warp_amplitude_m > 0.0:
+                fbm_x = _njit_fbm_2d(
+                    px,
+                    py,
+                    warp_perm_x,
+                    province_warp_frequency,
+                    2,
+                    2.0,
+                    0.5,
+                )
+                fbm_y = _njit_fbm_2d(
+                    px,
+                    py,
+                    warp_perm_y,
+                    province_warp_frequency,
+                    2,
+                    2.0,
+                    0.5,
+                )
+                xw = px + (2.0 * fbm_x - 1.0) * province_warp_amplitude_m
+                yw = py + (2.0 * fbm_y - 1.0) * province_warp_amplitude_m
+            d1 = 1.0e30
+            d2 = 1.0e30
+            c1 = -1
+            c2 = -1
+            s1 = 0.0
+            s2 = 0.0
+            if n_samples > 0:
+                bin_x0 = int((xw - search_cutoff_m - bin_origin_x) / bin_size_m)
+                bin_x1 = int((xw + search_cutoff_m - bin_origin_x) / bin_size_m)
+                bin_y0 = int((yw - search_cutoff_m - bin_origin_y) / bin_size_m)
+                bin_y1 = int((yw + search_cutoff_m - bin_origin_y) / bin_size_m)
+                bin_x0 = max(bin_x0, 0)
+                bin_y0 = max(bin_y0, 0)
+                if bin_x1 >= n_bins_x:
+                    bin_x1 = n_bins_x - 1
+                if bin_y1 >= n_bins_y:
+                    bin_y1 = n_bins_y - 1
+                cutoff_sq = search_cutoff_m * search_cutoff_m
+                for bin_y in range(bin_y0, bin_y1 + 1):
+                    for bin_x in range(bin_x0, bin_x1 + 1):
+                        bin_id = bin_y * n_bins_x + bin_x
+                        start = bin_offsets[bin_id]
+                        stop = bin_offsets[bin_id + 1]
+                        for cursor in range(start, stop):
+                            sample_i = bin_indices[cursor]
+                            dx = xw - sample_x[sample_i]
+                            dy = yw - sample_y[sample_i]
+                            dist_sq = dx * dx + dy * dy
+                            if dist_sq > cutoff_sq:
+                                continue
+                            dist = math.sqrt(dist_sq)
+                            chain_id = int(sample_chain[sample_i])
+                            strength = float(sample_strength[sample_i])
+                            if chain_id == c1:
+                                if dist < d1:
+                                    d1 = dist
+                                    s1 = strength
+                            elif chain_id == c2:
+                                if dist < d2:
+                                    d2 = dist
+                                    s2 = strength
+                            elif dist < d1:
+                                d2 = d1
+                                c2 = c1
+                                s2 = s1
+                                d1 = dist
+                                c1 = chain_id
+                                s1 = strength
+                            elif dist < d2:
+                                d2 = dist
+                                c2 = chain_id
+                                s2 = strength
+            h_welt = 0.0
+            if c1 >= 0:
+                w_welt = math.exp(
+                    -(d1 / province_half_width_m) * (d1 / province_half_width_m)
+                ) * _smoothstep_tail(
+                    d1,
+                    1.5 * province_half_width_m,
+                    2.0 * province_half_width_m,
+                )
+                strength_cap = min(1.5, s1)
+                h_welt = (
+                    province_max_uplift_m
+                    * province_welt_fraction
+                    * strength_cap
+                    * w_welt
+                )
+            h_bridge = 0.0
+            if c2 >= 0:
+                d_sum = d1 + d2
+                w_bridge = _smoothstep_tail(
+                    d_sum,
+                    0.55 * province_bridge_distance_m,
+                    province_bridge_distance_m,
+                )
+                prod = s1 * s2
+                prod = max(prod, 0.0)
+                h_bridge = (
+                    province_max_uplift_m * math.sqrt(prod) * w_bridge
+                )
+            h_base = _polynomial_smooth_max(h_welt, h_bridge, 150.0)
+            h_out = h_base
+            if h_base > 0.0:
+                relief = _njit_fbm_2d(
+                    xw,
+                    yw,
+                    relief_perm,
+                    province_relief_frequency,
+                    3,
+                    2.0,
+                    0.5,
+                )
+                h_out = h_base * (
+                    1.0 + province_relief_variation_frac * (2.0 * relief - 1.0)
+                )
+            h_out = max(h_out, 0.0)
+            province_out[row, col] = np.float32(h_out)
 
 
 def _build_tectonic_province_field(
@@ -4796,9 +5563,141 @@ def _build_tectonic_province_field(
     ##                persistence=0.5) in [0, 1] and modulate by 1.0 + variation_frac * (2.0 * fbm - 1.0)
     ##              - Write max(0.0, h_out) to province_uplift_m[r, c]
     ## 6. Return province_uplift_m (2D float32)
-    raise NotImplementedError(
-        "_build_tectonic_province_field outline only — not yet implemented"
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    height, width = _validate_geology_grid(
+        grid_shape,
+        geology_xy_resolution,
+        geology_bbox,
     )
+    _require_uplift_spine_schema(spines)
+    if province_half_width_m <= 0.0 or province_bridge_distance_m <= 0.0:
+        raise ValueError("province widths must be positive")
+    if province_max_uplift_m < 0.0:
+        raise ValueError("province_max_uplift_m must be >= 0")
+    if province_welt_fraction < 0.0 or province_welt_fraction > 1.0:
+        raise ValueError("province_welt_fraction must be in [0.0, 1.0]")
+    if province_warp_frequency <= 0.0 or province_relief_frequency <= 0.0:
+        raise ValueError("province frequencies must be > 0")
+    if province_warp_amplitude_m < 0.0:
+        raise ValueError("province_warp_amplitude_m must be >= 0")
+    if (
+        province_relief_variation_frac < 0.0
+        or province_relief_variation_frac > 0.8
+    ):
+        raise ValueError("province_relief_variation_frac must be in [0.0, 0.8]")
+
+    _configure_numba(n_workers)
+    province_uplift_m = np.zeros((height, width), dtype=np.float32)
+    masters = spines[spines["generation"] == 0].sort_values("spine_id")
+    if masters.empty:
+        return province_uplift_m
+
+    chain_ids: dict[str, int] = {}
+    xs: list[float] = []
+    ys: list[float] = []
+    strengths: list[float] = []
+    chains: list[int] = []
+    sample_spacing_m = max(float(geology_xy_resolution), 15_000.0)
+    for row in masters.itertuples(index=False):
+        spine_id = int(row.spine_id)
+        chain_key = _normalized_chain_key(row.spine_name, spine_id)
+        if chain_key not in chain_ids:
+            chain_ids[chain_key] = len(chain_ids)
+        chain_id = chain_ids[chain_key]
+        line = _as_linestring(row.geometry)
+        for distance_m in _dense_spine_distances(
+            float(line.length),
+            sample_spacing_m,
+        ):
+            point = line.interpolate(float(distance_m))
+            xs.append(float(point.x))
+            ys.append(float(point.y))
+            strengths.append(float(row.uplift_strength))
+            chains.append(chain_id)
+    sample_x = np.asarray(xs, dtype=np.float32)
+    sample_y = np.asarray(ys, dtype=np.float32)
+    sample_strength = np.asarray(strengths, dtype=np.float32)
+    sample_chain = np.asarray(chains, dtype=np.int32)
+    if sample_x.size == 0:
+        return province_uplift_m
+
+    halo_m = (
+        max(2.0 * province_half_width_m, province_bridge_distance_m)
+        + province_warp_amplitude_m
+    )
+    minx, miny, maxx, maxy = geology_bbox
+    origin_x = minx - halo_m
+    origin_y = miny - halo_m
+    bin_size_m = max(province_half_width_m, 100_000.0)
+    n_bins_x = max(1, math.ceil((maxx - minx + 2.0 * halo_m) / bin_size_m))
+    n_bins_y = max(1, math.ceil((maxy - miny + 2.0 * halo_m) / bin_size_m))
+    seed_wx = int(rng.integers(0, np.iinfo(np.int32).max))
+    seed_wy = int(rng.integers(0, np.iinfo(np.int32).max))
+    seed_relief = int(rng.integers(0, np.iinfo(np.int32).max))
+    warp_perm_x = _permutation_table(seed_wx)
+    warp_perm_y = _permutation_table(seed_wy)
+    relief_perm = _permutation_table(seed_relief)
+    for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
+        tile_bounds = _tile_bounds_m(
+            geology_bbox,
+            geology_xy_resolution,
+            row0,
+            row1,
+            col0,
+            col1,
+        )
+        keep = _filter_samples_to_halo(sample_x, sample_y, tile_bounds, halo_m)
+        tile_x = sample_x[keep]
+        tile_y = sample_y[keep]
+        tile_strength = sample_strength[keep]
+        tile_chain = sample_chain[keep]
+        if tile_x.size == 0:
+            bin_offsets = np.zeros(n_bins_x * n_bins_y + 1, dtype=np.int32)
+            bin_indices = np.zeros(0, dtype=np.int32)
+        else:
+            bin_offsets, bin_indices = _build_sample_bins(
+                tile_x,
+                tile_y,
+                origin_x,
+                origin_y,
+                bin_size_m,
+                n_bins_x,
+                n_bins_y,
+            )
+        _province_tile_kernel(
+            row0,
+            col0,
+            row1 - row0,
+            col1 - col0,
+            float(minx),
+            float(maxy),
+            float(geology_xy_resolution),
+            tile_x,
+            tile_y,
+            tile_strength,
+            tile_chain,
+            bin_offsets,
+            bin_indices,
+            origin_x,
+            origin_y,
+            bin_size_m,
+            n_bins_x,
+            n_bins_y,
+            halo_m,
+            float(province_half_width_m),
+            float(province_bridge_distance_m),
+            float(province_max_uplift_m),
+            float(province_welt_fraction),
+            float(province_warp_frequency),
+            float(province_warp_amplitude_m),
+            float(province_relief_frequency),
+            float(province_relief_variation_frac),
+            warp_perm_x,
+            warp_perm_y,
+            relief_perm,
+            province_uplift_m,
+        )
+    return province_uplift_m
 
 
 def _build_nappe_displacement_field(
@@ -4995,6 +5894,7 @@ def _build_nappe_displacement_field(
         sample_ny,
         sample_strength,
         sample_phase,
+        sample_arc,
     ) = _pack_master_nappe_samples(
         spines,
         geology_xy_resolution,
@@ -5002,6 +5902,10 @@ def _build_nappe_displacement_field(
         vergence_of,
     )
     perlin_seed = int(rng.integers(0, np.iinfo(np.int32).max))
+    patch_seed = int(rng.integers(0, np.iinfo(np.int32).max))
+    roughness_seed = int(rng.integers(0, np.iinfo(np.int32).max))
+    patch_perm = _permutation_table(patch_seed)
+    roughness_perms = _stack_perm_tables(roughness_seed, 2)
     if sample_x.size == 0:
         return nappe_ux_m, nappe_uy_m, nappe_uz_m
 
@@ -5034,6 +5938,7 @@ def _build_nappe_displacement_field(
         tile_ny = sample_ny[keep]
         tile_strength = sample_strength[keep]
         tile_phase = sample_phase[keep]
+        tile_arc = sample_arc[keep]
         if tile_x.size == 0:
             bin_offsets = np.zeros(n_bins_x * n_bins_y + 1, dtype=np.int32)
             bin_indices = np.zeros(0, dtype=np.int32)
@@ -5075,6 +5980,7 @@ def _build_nappe_displacement_field(
             tile_ny,
             tile_strength,
             tile_phase,
+            tile_arc,
             bin_offsets,
             bin_indices,
             origin_x,
@@ -5093,6 +5999,13 @@ def _build_nappe_displacement_field(
             float(nappe_shortening_m),
             float(nappe_asymmetry),
             float(nappe_perlin_warp_m),
+            float(nappe_patch_frequency),
+            float(nappe_patch_threshold),
+            patch_perm,
+            float(nappe_roughness_amplitude_m),
+            float(nappe_roughness_frequency),
+            float(nappe_roughness_anisotropy),
+            roughness_perms,
             nappe_ux_m,
             nappe_uy_m,
             nappe_uz_m,
@@ -5468,6 +6381,408 @@ def _apply_talus_sloughing(
 ##### FLUVIAL EROSION & DRAINAGE (IMPLICIT GRIDDED FLOW ACCUMULATION)
 ######################################################################################################
 
+_D8_DROW = np.array([-1, -1, -1, 0, 0, 1, 1, 1], dtype=np.int32)
+_D8_DCOL = np.array([-1, 0, 1, -1, 1, -1, 0, 1], dtype=np.int32)
+_DEFAULT_EROSION_K: dict[int, float] = {
+    0: 0.0,
+    1: 6.0e-5,
+    2: 1.5e-5,
+    3: 2.5e-5,
+    4: 1.2e-4,
+}
+
+
+@njit()
+def _heap_less(
+    elev_a: float,
+    idx_a: int,
+    elev_b: float,
+    idx_b: int,
+) -> bool:
+    if elev_a < elev_b:
+        return True
+    if elev_a > elev_b:
+        return False
+    return idx_a < idx_b
+
+
+@njit()
+def _min_heap_push(
+    heap_elev: NDArray[np.float32],
+    heap_idx: NDArray[np.int32],
+    size: int,
+    elev: float,
+    idx: int,
+) -> int:
+    heap_elev[size] = np.float32(elev)
+    heap_idx[size] = idx
+    cursor = size
+    while cursor > 0:
+        parent = (cursor - 1) // 2
+        if not _heap_less(
+            float(heap_elev[cursor]),
+            int(heap_idx[cursor]),
+            float(heap_elev[parent]),
+            int(heap_idx[parent]),
+        ):
+            break
+        tmp_elev = heap_elev[parent]
+        tmp_idx = heap_idx[parent]
+        heap_elev[parent] = heap_elev[cursor]
+        heap_idx[parent] = heap_idx[cursor]
+        heap_elev[cursor] = tmp_elev
+        heap_idx[cursor] = tmp_idx
+        cursor = parent
+    return size + 1
+
+
+@njit()
+def _min_heap_pop(
+    heap_elev: NDArray[np.float32],
+    heap_idx: NDArray[np.int32],
+    size: int,
+) -> tuple[int, float, int]:
+    out_elev = float(heap_elev[0])
+    out_idx = int(heap_idx[0])
+    size -= 1
+    if size > 0:
+        heap_elev[0] = heap_elev[size]
+        heap_idx[0] = heap_idx[size]
+        cursor = 0
+        while True:
+            left = 2 * cursor + 1
+            right = left + 1
+            smallest = cursor
+            if left < size and _heap_less(
+                float(heap_elev[left]),
+                int(heap_idx[left]),
+                float(heap_elev[smallest]),
+                int(heap_idx[smallest]),
+            ):
+                smallest = left
+            if right < size and _heap_less(
+                float(heap_elev[right]),
+                int(heap_idx[right]),
+                float(heap_elev[smallest]),
+                int(heap_idx[smallest]),
+            ):
+                smallest = right
+            if smallest == cursor:
+                break
+            tmp_elev = heap_elev[cursor]
+            tmp_idx = heap_idx[cursor]
+            heap_elev[cursor] = heap_elev[smallest]
+            heap_idx[cursor] = heap_idx[smallest]
+            heap_elev[smallest] = tmp_elev
+            heap_idx[smallest] = tmp_idx
+            cursor = smallest
+    return size, out_elev, out_idx
+
+
+@njit()
+def _priority_flood_kernel(
+    surface_flat: NDArray[np.float32],
+    sink_flat: NDArray[np.bool_],
+    height: int,
+    width: int,
+    drow: NDArray[np.int32],
+    dcol: NDArray[np.int32],
+    z_fill: NDArray[np.float32],
+    flood_dir: NDArray[np.int32],
+    flood_order: NDArray[np.int32],
+    heap_elev: NDArray[np.float32],
+    heap_idx: NDArray[np.int32],
+) -> int:
+    n_cells = height * width
+    closed = np.zeros(n_cells, dtype=np.uint8)
+    size = 0
+    order_count = 0
+    for idx in range(n_cells):
+        z_fill[idx] = surface_flat[idx]
+        flood_dir[idx] = -1
+        if sink_flat[idx]:
+            closed[idx] = 1
+            size = _min_heap_push(
+                heap_elev,
+                heap_idx,
+                size,
+                float(surface_flat[idx]),
+                idx,
+            )
+    while size > 0:
+        size, flood_elev, cell = _min_heap_pop(heap_elev, heap_idx, size)
+        flood_order[order_count] = cell
+        order_count += 1
+        row = cell // width
+        col = cell - row * width
+        for neigh in range(8):
+            n_row = row + int(drow[neigh])
+            n_col = col + int(dcol[neigh])
+            if n_row < 0 or n_row >= height or n_col < 0 or n_col >= width:
+                continue
+            n_idx = n_row * width + n_col
+            if closed[n_idx] == 1:
+                continue
+            closed[n_idx] = 1
+            neighbor_z = float(surface_flat[n_idx])
+            filled = max(flood_elev, neighbor_z)
+            z_fill[n_idx] = np.float32(filled)
+            flood_dir[n_idx] = cell
+            size = _min_heap_push(
+                heap_elev,
+                heap_idx,
+                size,
+                filled,
+                n_idx,
+            )
+    return order_count
+
+
+@njit()
+def _label_depressions_kernel(
+    surface_flat: NDArray[np.float32],
+    z_fill: NDArray[np.float32],
+    sink_flat: NDArray[np.bool_],
+    height: int,
+    width: int,
+    drow: NDArray[np.int32],
+    dcol: NDArray[np.int32],
+    labels: NDArray[np.int32],
+) -> int:
+    n_cells = height * width
+    for idx in range(n_cells):
+        labels[idx] = -1
+    next_label = 0
+    stack = np.empty(n_cells, dtype=np.int32)
+    for start in range(n_cells):
+        if sink_flat[start] or labels[start] >= 0:
+            continue
+        if float(z_fill[start]) <= float(surface_flat[start]) + 1.0e-6:
+            continue
+        stack_size = 1
+        stack[0] = start
+        labels[start] = next_label
+        while stack_size > 0:
+            stack_size -= 1
+            cell = int(stack[stack_size])
+            row = cell // width
+            col = cell - row * width
+            for neigh in range(8):
+                n_row = row + int(drow[neigh])
+                n_col = col + int(dcol[neigh])
+                if n_row < 0 or n_row >= height or n_col < 0 or n_col >= width:
+                    continue
+                n_idx = n_row * width + n_col
+                if sink_flat[n_idx] or labels[n_idx] >= 0:
+                    continue
+                if float(z_fill[n_idx]) <= float(surface_flat[n_idx]) + 1.0e-6:
+                    continue
+                labels[n_idx] = next_label
+                stack[stack_size] = n_idx
+                stack_size += 1
+        next_label += 1
+    return next_label
+
+
+@njit()
+def _basin_reflood_kernel(
+    surface_flat: NDArray[np.float32],
+    labels: NDArray[np.int32],
+    basin_label: int,
+    pit_idx: int,
+    height: int,
+    width: int,
+    drow: NDArray[np.int32],
+    dcol: NDArray[np.int32],
+    flood_dir: NDArray[np.int32],
+    heap_elev: NDArray[np.float32],
+    heap_idx: NDArray[np.int32],
+) -> None:
+    n_cells = height * width
+    closed = np.zeros(n_cells, dtype=np.uint8)
+    size = 0
+    closed[pit_idx] = 1
+    flood_dir[pit_idx] = -1
+    size = _min_heap_push(
+        heap_elev,
+        heap_idx,
+        size,
+        float(surface_flat[pit_idx]),
+        pit_idx,
+    )
+    while size > 0:
+        size, flood_elev, cell = _min_heap_pop(heap_elev, heap_idx, size)
+        row = cell // width
+        col = cell - row * width
+        for neigh in range(8):
+            n_row = row + int(drow[neigh])
+            n_col = col + int(dcol[neigh])
+            if n_row < 0 or n_row >= height or n_col < 0 or n_col >= width:
+                continue
+            n_idx = n_row * width + n_col
+            if labels[n_idx] != basin_label or closed[n_idx] == 1:
+                continue
+            closed[n_idx] = 1
+            neighbor_z = float(surface_flat[n_idx])
+            filled = max(flood_elev, neighbor_z)
+            flood_dir[n_idx] = cell
+            size = _min_heap_push(
+                heap_elev,
+                heap_idx,
+                size,
+                filled,
+                n_idx,
+            )
+
+
+@njit(parallel=True)
+def _d8_receivers_kernel(
+    surface_m: NDArray[np.float32],
+    sink_mask: NDArray[np.bool_],
+    flood_dir: NDArray[np.int32],
+    cell_size_m: float,
+    drow: NDArray[np.int32],
+    dcol: NDArray[np.int32],
+    receiver_idx: NDArray[np.int32],
+    receiver_dist_m: NDArray[np.float32],
+) -> None:
+    height, width = surface_m.shape
+    diag = cell_size_m * math.sqrt(2.0)
+    for row in prange(height):
+        for col in range(width):
+            idx = row * width + col
+            if sink_mask[row, col]:
+                receiver_idx[row, col] = -1
+                receiver_dist_m[row, col] = np.float32(0.0)
+                continue
+            z_here = float(surface_m[row, col])
+            best_slope = 0.0
+            best_idx = -1
+            best_dist = 0.0
+            for neigh in range(8):
+                n_row = row + int(drow[neigh])
+                n_col = col + int(dcol[neigh])
+                if n_row < 0 or n_row >= height or n_col < 0 or n_col >= width:
+                    continue
+                dist = (
+                    diag
+                    if drow[neigh] != 0 and dcol[neigh] != 0
+                    else cell_size_m
+                )
+                slope = (z_here - float(surface_m[n_row, n_col])) / dist
+                n_idx = n_row * width + n_col
+                if slope > best_slope or (
+                    slope == best_slope
+                    and best_idx >= 0
+                    and n_idx < best_idx
+                    and slope > 0.0
+                ):
+                    best_slope = slope
+                    best_idx = n_idx
+                    best_dist = dist
+            if best_slope <= 0.0:
+                parent = int(flood_dir[idx])
+                if parent < 0:
+                    receiver_idx[row, col] = -1
+                    receiver_dist_m[row, col] = np.float32(0.0)
+                else:
+                    p_row = parent // width
+                    p_col = parent - p_row * width
+                    dist = (
+                        diag
+                        if p_row != row and p_col != col
+                        else cell_size_m
+                    )
+                    receiver_idx[row, col] = parent
+                    receiver_dist_m[row, col] = np.float32(dist)
+            else:
+                receiver_idx[row, col] = best_idx
+                receiver_dist_m[row, col] = np.float32(best_dist)
+
+
+@njit()
+def _build_stack_order_kernel(
+    receiver_flat: NDArray[np.int32],
+    stack_order: NDArray[np.int32],
+    level_offsets: NDArray[np.int32],
+) -> int:
+    n_cells = receiver_flat.shape[0]
+    donor_counts = np.zeros(n_cells, dtype=np.int32)
+    for idx in range(n_cells):
+        receiver = int(receiver_flat[idx])
+        if receiver >= 0:
+            donor_counts[receiver] += 1
+    donor_offsets = np.zeros(n_cells + 1, dtype=np.int32)
+    running = 0
+    for idx in range(n_cells):
+        donor_offsets[idx] = running
+        running += donor_counts[idx]
+    donor_offsets[n_cells] = running
+    donor_indices = np.empty(running, dtype=np.int32)
+    cursor = donor_offsets[:-1].copy()
+    for idx in range(n_cells):
+        receiver = int(receiver_flat[idx])
+        if receiver >= 0:
+            donor_indices[int(cursor[receiver])] = idx
+            cursor[receiver] += 1
+    queue = np.empty(n_cells, dtype=np.int32)
+    q_head = 0
+    q_tail = 0
+    for idx in range(n_cells):
+        if int(receiver_flat[idx]) < 0:
+            queue[q_tail] = idx
+            q_tail += 1
+    order_count = 0
+    level_count = 0
+    level_offsets[0] = 0
+    visited = np.zeros(n_cells, dtype=np.uint8)
+    while q_head < q_tail:
+        level_end = q_tail
+        while q_head < level_end:
+            cell = int(queue[q_head])
+            q_head += 1
+            if visited[cell] == 1:
+                continue
+            visited[cell] = 1
+            stack_order[order_count] = cell
+            order_count += 1
+            start = int(donor_offsets[cell])
+            stop = int(donor_offsets[cell + 1])
+            for donor_i in range(start, stop):
+                donor = int(donor_indices[donor_i])
+                if visited[donor] == 0:
+                    queue[q_tail] = donor
+                    q_tail += 1
+        level_count += 1
+        level_offsets[level_count] = order_count
+    if order_count < n_cells:
+        for idx in range(n_cells):
+            if visited[idx] == 0:
+                stack_order[order_count] = idx
+                order_count += 1
+        level_count += 1
+        level_offsets[level_count] = order_count
+    return level_count
+
+
+@njit()
+def _accumulate_flow_kernel(
+    receiver_flat: NDArray[np.int32],
+    stack_order: NDArray[np.int32],
+    cell_area_m2: float,
+    flow_flat: NDArray[np.float32],
+) -> None:
+    n_cells = receiver_flat.shape[0]
+    for idx in range(n_cells):
+        flow_flat[idx] = np.float32(cell_area_m2)
+    for order_i in range(n_cells - 1, -1, -1):
+        cell = int(stack_order[order_i])
+        receiver = int(receiver_flat[cell])
+        if receiver >= 0:
+            flow_flat[receiver] = np.float32(
+                float(flow_flat[receiver]) + float(flow_flat[cell])
+            )
+
 
 def _compute_gridded_flow_accumulation(
     surface_m: NDArray[np.float32],
@@ -5584,9 +6899,342 @@ def _compute_gridded_flow_accumulation(
     ##    (headwater -> sink): if r = receiver_idx[u] >= 0: flow_acc_m2[r] += flow_acc_m2[u]
     ## 7. Return (receiver_idx, receiver_dist_m, stack_order, flow_acc_m2,
     ##            effective_sink_mask, basin_spill_m)
-    raise NotImplementedError(
-        "_compute_gridded_flow_accumulation outline only — not yet implemented"
+    if surface_m.ndim != 2 or surface_m.dtype != np.float32:
+        raise ValueError("surface_m must be a 2D float32 array")
+    if sink_mask.shape != surface_m.shape:
+        raise ValueError("sink_mask must match surface_m shape")
+    if cell_size_m <= 0.0:
+        raise ValueError("cell_size_m must be > 0")
+    if n_workers < 1:
+        raise ValueError("n_workers must be >= 1")
+    _configure_numba(n_workers)
+
+    height, width = surface_m.shape
+    n_cells = height * width
+    surface = np.ascontiguousarray(surface_m, dtype=np.float32)
+    fixed_sinks = np.ascontiguousarray(sink_mask, dtype=np.bool_)
+    fixed_sinks[0, :] = True
+    fixed_sinks[-1, :] = True
+    fixed_sinks[:, 0] = True
+    fixed_sinks[:, -1] = True
+
+    surface_flat = surface.reshape(-1)
+    sink_flat = fixed_sinks.reshape(-1)
+    z_fill = np.empty(n_cells, dtype=np.float32)
+    flood_dir = np.empty(n_cells, dtype=np.int32)
+    flood_order = np.empty(n_cells, dtype=np.int32)
+    heap_elev = np.empty(n_cells, dtype=np.float32)
+    heap_idx = np.empty(n_cells, dtype=np.int32)
+    _priority_flood_kernel(
+        surface_flat,
+        sink_flat,
+        height,
+        width,
+        _D8_DROW,
+        _D8_DCOL,
+        z_fill,
+        flood_dir,
+        flood_order,
+        heap_elev,
+        heap_idx,
     )
+
+    labels = np.empty(n_cells, dtype=np.int32)
+    n_labels = _label_depressions_kernel(
+        surface_flat,
+        z_fill,
+        sink_flat,
+        height,
+        width,
+        _D8_DROW,
+        _D8_DCOL,
+        labels,
+    )
+    effective_sink_mask = fixed_sinks.copy()
+    basin_spill_m = np.full((height, width), np.nan, dtype=np.float32)
+    z_work = surface.copy()
+    retained = np.zeros(max(n_labels, 1), dtype=np.uint8)
+    cell_area_km2 = (cell_size_m * cell_size_m) / 1.0e6
+    for label in range(n_labels):
+        count = 0
+        min_elev = 1.0e30
+        spill = -1.0e30
+        pit_idx = -1
+        for idx in range(n_cells):
+            if int(labels[idx]) != label:
+                continue
+            count += 1
+            elev = float(surface_flat[idx])
+            if elev < min_elev or (elev == min_elev and (pit_idx < 0 or idx < pit_idx)):
+                min_elev = elev
+                pit_idx = idx
+            spill = max(spill, float(z_fill[idx]))
+        area_km2 = float(count) * cell_area_km2
+        depth = spill - min_elev
+        if (
+            area_km2 >= endorheic_min_area_km2
+            and depth >= endorheic_min_depth_m
+            and pit_idx >= 0
+        ):
+            retained[label] = 1
+            pit_row = pit_idx // width
+            pit_col = pit_idx - pit_row * width
+            effective_sink_mask[pit_row, pit_col] = True
+            for idx in range(n_cells):
+                if int(labels[idx]) != label:
+                    continue
+                row = idx // width
+                col = idx - row * width
+                basin_spill_m[row, col] = np.float32(spill)
+            _basin_reflood_kernel(
+                surface_flat,
+                labels,
+                label,
+                pit_idx,
+                height,
+                width,
+                _D8_DROW,
+                _D8_DCOL,
+                flood_dir,
+                heap_elev,
+                heap_idx,
+            )
+
+    z_work_flat = z_work.reshape(-1)
+    for order_i in range(n_cells):
+        idx = int(flood_order[order_i])
+        label = int(labels[idx])
+        if label < 0 or retained[label] == 1:
+            continue
+        parent = int(flood_dir[idx])
+        filled = float(z_fill[idx])
+        if parent >= 0:
+            graded = float(z_work_flat[parent]) + 1.0e-4
+            filled = max(filled, graded)
+        z_work_flat[idx] = np.float32(filled)
+
+    receiver_idx = np.empty((height, width), dtype=np.int32)
+    receiver_dist_m = np.empty((height, width), dtype=np.float32)
+    _d8_receivers_kernel(
+        z_work,
+        effective_sink_mask,
+        flood_dir,
+        float(cell_size_m),
+        _D8_DROW,
+        _D8_DCOL,
+        receiver_idx,
+        receiver_dist_m,
+    )
+    stack_order = np.empty(n_cells, dtype=np.int32)
+    level_offsets = np.empty(n_cells + 1, dtype=np.int32)
+    _build_stack_order_kernel(
+        receiver_idx.reshape(-1),
+        stack_order,
+        level_offsets,
+    )
+    flow_flat = np.empty(n_cells, dtype=np.float32)
+    _accumulate_flow_kernel(
+        receiver_idx.reshape(-1),
+        stack_order,
+        float(cell_size_m * cell_size_m),
+        flow_flat,
+    )
+    flow_acc_m2 = flow_flat.reshape(height, width)
+    return (
+        receiver_idx,
+        receiver_dist_m,
+        stack_order,
+        flow_acc_m2,
+        effective_sink_mask,
+        basin_spill_m,
+    )
+
+
+@njit(parallel=True)
+def _extract_surface_rock_kernel(
+    geology_volume: NDArray[np.uint8],
+    top_k: NDArray[np.int16],
+    surface_rock: NDArray[np.uint8],
+    rock_air: int,
+) -> None:
+    height, width = top_k.shape
+    for row in prange(height):
+        for col in range(width):
+            k = int(top_k[row, col])
+            if k < 0:
+                surface_rock[row, col] = np.uint8(rock_air)
+            else:
+                surface_rock[row, col] = geology_volume[k, row, col]
+
+
+@njit()
+def _fastscape_incision_kernel(
+    z_before: NDArray[np.float32],
+    z_new: NDArray[np.float32],
+    receiver_flat: NDArray[np.int32],
+    receiver_dist_flat: NDArray[np.float32],
+    stack_order: NDArray[np.int32],
+    flow_flat: NDArray[np.float32],
+    rock_flat: NDArray[np.uint8],
+    sink_flat: NDArray[np.bool_],
+    k_lut: NDArray[np.float32],
+    dt_step: float,
+    erosion_m: float,
+    erosion_n: float,
+) -> None:
+    n_cells = z_before.shape[0]
+    for idx in range(n_cells):
+        z_new[idx] = z_before[idx]
+    for order_i in range(n_cells):
+        idx = int(stack_order[order_i])
+        receiver = int(receiver_flat[idx])
+        if receiver < 0 or sink_flat[idx]:
+            continue
+        dist = float(receiver_dist_flat[idx])
+        if dist <= 0.0:
+            continue
+        rock = int(rock_flat[idx])
+        if rock < 0:
+            rock = 0
+        elif rock > 4:
+            rock = 4
+        alpha = (
+            dt_step
+            * float(k_lut[rock])
+            * (float(flow_flat[idx]) ** erosion_m)
+            / (dist ** erosion_n)
+        )
+        z_recv = float(z_new[receiver])
+        if erosion_n == 1.0:
+            z_val = (float(z_before[idx]) + alpha * z_recv) / (1.0 + alpha)
+        else:
+            z_val = float(z_before[idx])
+            for _newton in range(4):
+                dz = max(z_val - z_recv, 0.0)
+                residual = z_val - float(z_before[idx]) + alpha * (dz ** erosion_n)
+                if dz > 0.0:
+                    deriv = 1.0 + alpha * erosion_n * (dz ** (erosion_n - 1.0))
+                else:
+                    deriv = 1.0
+                z_val = z_val - residual / deriv
+                z_val = max(z_val, z_recv)
+        z_val = max(z_val, z_recv)
+        z_new[idx] = np.float32(z_val)
+
+
+@njit(parallel=True)
+def _diffusion_sweep_kernel(
+    z_in: NDArray[np.float32],
+    z_out: NDArray[np.float32],
+    sink_mask: NDArray[np.bool_],
+    coeff: float,
+    row0: int,
+    row1: int,
+    col0: int,
+    col1: int,
+) -> None:
+    height, width = z_in.shape
+    for row in prange(row0, row1):
+        for col in range(col0, col1):
+            if sink_mask[row, col]:
+                z_out[row, col] = z_in[row, col]
+                continue
+            z_here = float(z_in[row, col])
+            north = float(z_in[row - 1, col]) if row > 0 else z_here
+            south = float(z_in[row + 1, col]) if row + 1 < height else z_here
+            west = float(z_in[row, col - 1]) if col > 0 else z_here
+            east = float(z_in[row, col + 1]) if col + 1 < width else z_here
+            z_out[row, col] = np.float32(
+                z_here + coeff * (north + south + west + east - 4.0 * z_here)
+            )
+
+
+@njit()
+def _sediment_route_kernel(
+    z_before: NDArray[np.float32],
+    z_new: NDArray[np.float32],
+    receiver_flat: NDArray[np.int32],
+    receiver_dist_flat: NDArray[np.float32],
+    stack_order: NDArray[np.int32],
+    sink_flat: NDArray[np.bool_],
+    eff_sink_flat: NDArray[np.bool_],
+    basin_spill_flat: NDArray[np.float32],
+    slope_thresh: float,
+    deposition_frac: float,
+) -> None:
+    n_cells = z_before.shape[0]
+    sed_load = np.empty(n_cells, dtype=np.float32)
+    for idx in range(n_cells):
+        eroded = float(z_before[idx]) - float(z_new[idx])
+        sed_load[idx] = np.float32(max(0.0, eroded))
+    for order_i in range(n_cells - 1, -1, -1):
+        idx = int(stack_order[order_i])
+        if eff_sink_flat[idx] and not sink_flat[idx]:
+            cap = float(basin_spill_flat[idx]) - float(z_new[idx])
+            if cap < 0.0 or math.isnan(cap):
+                cap = 0.0
+            dep = min(cap, float(sed_load[idx]))
+            z_new[idx] = np.float32(float(z_new[idx]) + dep)
+            sed_load[idx] = np.float32(float(sed_load[idx]) - dep)
+            continue
+        receiver = int(receiver_flat[idx])
+        if receiver < 0:
+            continue
+        dist = float(receiver_dist_flat[idx])
+        if dist <= 0.0:
+            sed_load[receiver] = np.float32(
+                float(sed_load[receiver]) + float(sed_load[idx])
+            )
+            continue
+        local_slope = (float(z_new[idx]) - float(z_new[receiver])) / dist
+        local_slope = max(local_slope, 0.0)
+        if local_slope < slope_thresh:
+            max_fill = (
+                float(z_new[receiver]) + dist * slope_thresh - float(z_new[idx])
+            )
+            max_fill = max(max_fill, 0.0)
+            dep = float(sed_load[idx]) * deposition_frac
+            dep = min(dep, max_fill)
+            z_new[idx] = np.float32(float(z_new[idx]) + dep)
+            sed_load[idx] = np.float32(float(sed_load[idx]) - dep)
+        sed_load[receiver] = np.float32(
+            float(sed_load[receiver]) + float(sed_load[idx])
+        )
+
+
+@njit(parallel=True)
+def _sync_geology_to_surface_kernel(
+    geology_volume: NDArray[np.uint8],
+    top_k: NDArray[np.int16],
+    z_new: NDArray[np.float32],
+    z_resolution: float,
+    datum_offset_m: float,
+    deposit_regolith: int,
+    rock_air: int,
+    rock_regolith: int,
+) -> None:
+    n_z, height, width = geology_volume.shape
+    for row in prange(height):
+        for col in range(width):
+            target = (
+                round((float(z_new[row, col]) + datum_offset_m) / z_resolution)
+                - 1
+            )
+            if target < -1:
+                target = -1
+            elif target > n_z - 1:
+                target = n_z - 1
+            current = int(top_k[row, col])
+            if target < current:
+                for k in range(target + 1, current + 1):
+                    if 0 <= k < n_z:
+                        geology_volume[k, row, col] = np.uint8(rock_air)
+                top_k[row, col] = np.int16(target)
+            elif target > current and deposit_regolith == 1:
+                for k in range(current + 1, target + 1):
+                    if 0 <= k < n_z:
+                        geology_volume[k, row, col] = np.uint8(rock_regolith)
+                top_k[row, col] = np.int16(target)
 
 
 def _apply_fluvial_erosion_step(
@@ -5745,9 +7393,302 @@ def _apply_fluvial_erosion_step(
     ##          * Elif target_k > top_k[y, x] and deposit_regolith:
     ##                set geology_volume[top_k+1 : target_k+1, y, x] = _ROCK_REGOLITH
     ## 8. Return (geology_volume, z_new, flow_acc_m2)
-    raise NotImplementedError(
-        "_apply_fluvial_erosion_step outline only — not yet implemented"
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    if geology_volume.ndim != 3:
+        raise ValueError("geology_volume must be 3D")
+    _n_z, height, width = geology_volume.shape
+    if surface_m.shape != (height, width) or sink_mask.shape != (height, width):
+        raise ValueError("surface_m and sink_mask must match geology_volume")
+    if geology_xy_resolution <= 0 or geology_z_resolution <= 0:
+        raise ValueError("geology resolutions must be positive")
+    if dt_step <= 0.0:
+        raise ValueError("dt_step must be > 0")
+    if erosion_m < 0.0 or erosion_n <= 0.0:
+        raise ValueError("erosion exponents are invalid")
+    if hillslope_diffusivity_m2 < 0.0:
+        raise ValueError("hillslope_diffusivity_m2 must be >= 0")
+    if sediment_deposition_frac < 0.0 or sediment_deposition_frac > 1.0:
+        raise ValueError("sediment_deposition_frac must be in [0.0, 1.0]")
+
+    _configure_numba(n_workers)
+    k_lut = np.zeros(5, dtype=np.float32)
+    merged_k = dict(_DEFAULT_EROSION_K)
+    if erosion_k_by_rock is not None:
+        for rock_code, coeff in erosion_k_by_rock.items():
+            if int(rock_code) not in _VALID_ROCK_TYPES:
+                raise ValueError("erosion_k_by_rock keys must be in 0..4")
+            if float(coeff) < 0.0:
+                raise ValueError("erosion_k_by_rock values must be >= 0")
+            merged_k[int(rock_code)] = float(coeff)
+    for rock_code, coeff in merged_k.items():
+        k_lut[int(rock_code)] = np.float32(coeff)
+
+    volume = np.ascontiguousarray(geology_volume, dtype=np.uint8)
+    surface = np.ascontiguousarray(surface_m, dtype=np.float32)
+    sinks = np.ascontiguousarray(sink_mask, dtype=np.bool_)
+    top_k = np.empty((height, width), dtype=np.int16)
+    surface_rock = np.empty((height, width), dtype=np.uint8)
+    _extract_top_k_kernel(volume, top_k, _ROCK_AIR)
+    _extract_surface_rock_kernel(volume, top_k, surface_rock, _ROCK_AIR)
+
+    (
+        receiver_idx,
+        receiver_dist_m,
+        stack_order,
+        flow_acc_m2,
+        effective_sink_mask,
+        basin_spill_m,
+    ) = _compute_gridded_flow_accumulation(
+        surface,
+        sinks,
+        float(geology_xy_resolution),
+        endorheic_min_area_km2=endorheic_min_area_km2,
+        endorheic_min_depth_m=endorheic_min_depth_m,
+        n_workers=n_workers,
     )
+
+    z_before = surface.copy()
+    z_new_flat = np.empty(height * width, dtype=np.float32)
+    _fastscape_incision_kernel(
+        z_before.reshape(-1),
+        z_new_flat,
+        receiver_idx.reshape(-1),
+        receiver_dist_m.reshape(-1),
+        stack_order,
+        flow_acc_m2.reshape(-1),
+        surface_rock.reshape(-1),
+        effective_sink_mask.reshape(-1),
+        k_lut,
+        float(dt_step),
+        float(erosion_m),
+        float(erosion_n),
+    )
+    z_new = z_new_flat.reshape(height, width)
+
+    if hillslope_diffusivity_m2 > 0.0:
+        dx = float(geology_xy_resolution)
+        stability_num = hillslope_diffusivity_m2 * dt_step / (dx * dx)
+        n_sub = max(1, math.ceil(stability_num / 0.2))
+        coeff = stability_num / float(n_sub)
+        diffusion_sinks = sinks.copy()
+        diffusion_sinks[0, :] = True
+        diffusion_sinks[-1, :] = True
+        diffusion_sinks[:, 0] = True
+        diffusion_sinks[:, -1] = True
+        z_buf_a = z_new.copy()
+        z_buf_b = np.empty_like(z_buf_a)
+        for _sub in range(n_sub):
+            for row0, row1, col0, col1 in _iter_xy_tiles(
+                height,
+                width,
+                tile_size,
+            ):
+                _diffusion_sweep_kernel(
+                    z_buf_a,
+                    z_buf_b,
+                    diffusion_sinks,
+                    float(coeff),
+                    row0,
+                    row1,
+                    col0,
+                    col1,
+                )
+            z_buf_a, z_buf_b = z_buf_b, z_buf_a
+        z_new = np.ascontiguousarray(z_buf_a, dtype=np.float32)
+
+    if deposit_regolith:
+        z_new = np.ascontiguousarray(z_new, dtype=np.float32)
+        _sediment_route_kernel(
+            z_before.reshape(-1),
+            z_new.reshape(-1),
+            receiver_idx.reshape(-1),
+            receiver_dist_m.reshape(-1),
+            stack_order,
+            sinks.reshape(-1),
+            effective_sink_mask.reshape(-1),
+            basin_spill_m.reshape(-1),
+            math.tan(math.radians(deposition_slope_deg)),
+            float(sediment_deposition_frac),
+        )
+
+    z_new[sinks] = np.minimum(z_new[sinks], np.float32(0.0))
+    _sync_geology_to_surface_kernel(
+        volume,
+        top_k,
+        z_new,
+        float(geology_z_resolution),
+        float(_GEOLOGY_DATUM_OFFSET_M),
+        1 if deposit_regolith else 0,
+        _ROCK_AIR,
+        _ROCK_REGOLITH,
+    )
+    return volume, z_new.astype(np.float32), flow_acc_m2
+
+
+def _surface_from_geology_volume(
+    geology_volume: NDArray[np.uint8],
+    geology_z_resolution: int,
+) -> NDArray[np.float32]:
+    _n_z, height, width = geology_volume.shape
+    top_k = np.empty((height, width), dtype=np.int16)
+    _extract_top_k_kernel(
+        np.ascontiguousarray(geology_volume, dtype=np.uint8),
+        top_k,
+        _ROCK_AIR,
+    )
+    surface = np.full(
+        (height, width),
+        -np.float32(_GEOLOGY_DATUM_OFFSET_M),
+        dtype=np.float32,
+    )
+    occupied = top_k >= 0
+    surface[occupied] = (
+        (top_k[occupied].astype(np.float32) + np.float32(1.0))
+        * np.float32(geology_z_resolution)
+        - np.float32(_GEOLOGY_DATUM_OFFSET_M)
+    )
+    return surface
+
+
+def _read_float32_raster(
+    raster_path: str | Path,
+) -> tuple[NDArray[np.float32], CRS, object]:
+    path = Path(raster_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Raster does not exist: {path}")
+    with rasterio.open(path) as dataset:
+        if dataset.count != 1:
+            raise ValueError("surface raster must be single-band")
+        if dataset.crs is None:
+            raise ValueError("surface raster CRS is missing")
+        band = np.asarray(dataset.read(1), dtype=np.float32)
+        crs = CRS.from_user_input(dataset.crs)
+        transform = dataset.transform
+        dtype_name = str(dataset.dtypes[0])
+    if dtype_name != "float32":
+        raise ValueError("surface raster must be float32")
+    return band, crs, transform
+
+
+def _write_float32_raster(
+    raster_path: str | Path,
+    band: NDArray[np.float32],
+    crs: CRS,
+    transform: object,
+) -> None:
+    output_path = Path(raster_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    height, width = band.shape
+    with rasterio.open(
+        output_path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=1,
+        dtype="float32",
+        crs=crs.to_wkt(),
+        transform=transform,
+    ) as dataset:
+        dataset.write(np.asarray(band, dtype=np.float32), 1)
+
+
+def _resample_surface_to_geology(
+    surface_path: str | Path,
+    geology_crs: CRS,
+    geology_transform: object,
+    grid_shape: tuple[int, int],
+) -> NDArray[np.float32]:
+    src, src_crs, src_transform = _read_float32_raster(surface_path)
+    height, width = grid_shape
+    dest = np.zeros((height, width), dtype=np.float32)
+    reproject(
+        source=src,
+        destination=dest,
+        src_transform=src_transform,
+        src_crs=src_crs.to_wkt(),
+        dst_transform=geology_transform,
+        dst_crs=geology_crs.to_wkt(),
+        resampling=Resampling.average,
+    )
+    return dest
+
+
+def _rasterize_ocean_sink_mask(
+    ocean_mask_path: str | Path,
+    ocean_mask_layer: str | None,
+    ocean_mask_name: str | None,
+    geology_crs: CRS,
+    geology_transform: object,
+    grid_shape: tuple[int, int],
+) -> NDArray[np.bool_]:
+    path = Path(ocean_mask_path)
+    if not path.exists():
+        raise FileNotFoundError(f"Ocean mask does not exist: {path}")
+    mask_gdf = (
+        gpd.read_file(path)
+        if ocean_mask_layer is None
+        else gpd.read_file(path, layer=ocean_mask_layer)
+    )
+    if mask_gdf.crs is not None and mask_gdf.crs != geology_crs:
+        mask_gdf = mask_gdf.to_crs(geology_crs)
+    if ocean_mask_name is not None:
+        if "name" not in mask_gdf.columns:
+            raise ValueError("ocean mask is missing column 'name'")
+        mask_gdf = mask_gdf[mask_gdf["name"] == ocean_mask_name]
+    shapes = [
+        (geom, 1)
+        for geom in mask_gdf.geometry
+        if geom is not None and not geom.is_empty
+    ]
+    height, width = grid_shape
+    if not shapes:
+        return np.zeros((height, width), dtype=np.bool_)
+    burned = rasterize(
+        shapes,
+        out_shape=(height, width),
+        transform=geology_transform,
+        fill=0,
+        dtype="uint8",
+    )
+    return np.asarray(burned, dtype=np.uint8) > 0
+
+
+@njit(parallel=True)
+def _pull_warp_surface_kernel(
+    surface_m: NDArray[np.float32],
+    du_x: NDArray[np.float32],
+    du_y: NDArray[np.float32],
+    du_z: NDArray[np.float32],
+    xy_resolution: float,
+    out: NDArray[np.float32],
+) -> None:
+    height, width = surface_m.shape
+    for row in prange(height):
+        for col in range(width):
+            x_src = float(col) - float(du_x[row, col]) / xy_resolution
+            y_src = float(row) + float(du_y[row, col]) / xy_resolution
+            if x_src < 0.0:
+                x_src = 0.0
+            elif x_src > float(width - 1):
+                x_src = float(width - 1)
+            if y_src < 0.0:
+                y_src = 0.0
+            elif y_src > float(height - 1):
+                y_src = float(height - 1)
+            x0 = math.floor(x_src)
+            y0 = math.floor(y_src)
+            x1 = x0 + 1 if x0 + 1 < width else x0
+            y1 = y0 + 1 if y0 + 1 < height else y0
+            tx = x_src - float(x0)
+            ty = y_src - float(y0)
+            z00 = float(surface_m[y0, x0])
+            z10 = float(surface_m[y0, x1])
+            z01 = float(surface_m[y1, x0])
+            z11 = float(surface_m[y1, x1])
+            z0 = z00 + tx * (z10 - z00)
+            z1 = z01 + tx * (z11 - z01)
+            out[row, col] = np.float32(z0 + ty * (z1 - z0) + float(du_z[row, col]))
 
 
 def elevate_geology(
@@ -6158,9 +8099,36 @@ def elevate_geology(
         foreland_half_width_m=foreland_half_width_m,
         hinterland_half_width_m=hinterland_half_width_m,
         vergence_column=vergence_column,
+        domain_warp_amplitude_m=domain_warp_amplitude_m,
+        domain_warp_frequency=domain_warp_frequency,
+        crumple_amplitude_frac=crumple_amplitude_frac,
+        crumple_frequency=crumple_frequency,
+        crumple_octaves=crumple_octaves,
+        crumple_anisotropy=crumple_anisotropy,
         n_workers=n_workers,
         tile_size=tile_size,
     )
+    if enable_province_field:
+        province_m = _build_tectonic_province_field(
+            spines,
+            grid_shape,
+            geology_xy_resolution,
+            geology_bbox,
+            rng,
+            province_half_width_m=province_half_width_m,
+            province_bridge_distance_m=province_bridge_distance_m,
+            province_max_uplift_m=province_max_uplift_m,
+            province_welt_fraction=province_welt_fraction,
+            province_warp_frequency=province_warp_frequency,
+            province_warp_amplitude_m=province_warp_amplitude_m,
+            province_relief_frequency=province_relief_frequency,
+            province_relief_variation_frac=province_relief_variation_frac,
+            n_workers=n_workers,
+            tile_size=tile_size,
+        )
+        blended = np.empty_like(uplift_m)
+        _smooth_max_2d(uplift_m, province_m, 150.0, blended)
+        uplift_m = blended
     nappe_ux_m, nappe_uy_m, nappe_uz_m = _build_nappe_displacement_field(
         spines,
         vergence_x,
@@ -6177,12 +8145,54 @@ def elevate_geology(
         nappe_asymmetry=nappe_asymmetry,
         nappe_perlin_frequency=nappe_perlin_frequency,
         nappe_perlin_warp_m=nappe_perlin_warp_m,
+        nappe_patch_frequency=nappe_patch_frequency,
+        nappe_patch_threshold=nappe_patch_threshold,
+        nappe_roughness_amplitude_m=nappe_roughness_amplitude_m,
+        nappe_roughness_frequency=nappe_roughness_frequency,
+        nappe_roughness_anisotropy=nappe_roughness_anisotropy,
         n_workers=n_workers,
         tile_size=tile_size,
     )
 
     height, width = grid_shape
+    if input_surface_raster_path is not None:
+        surface_m = _resample_surface_to_geology(
+            input_surface_raster_path,
+            geology_crs,
+            geology_transform,
+            grid_shape,
+        )
+    else:
+        surface_m = _surface_from_geology_volume(
+            geology_volume,
+            geology_z_resolution,
+        )
+    if ocean_mask_path is not None:
+        sink_mask = _rasterize_ocean_sink_mask(
+            ocean_mask_path,
+            ocean_mask_layer,
+            ocean_mask_name,
+            geology_crs,
+            geology_transform,
+            grid_shape,
+        )
+    else:
+        sink_mask = surface_m <= np.float32(0.0)
+    surface_m = np.ascontiguousarray(surface_m, dtype=np.float32)
+    surface_m[sink_mask] = np.minimum(surface_m[sink_mask], np.float32(0.0))
+
     inc_uz = (uplift_m / np.float32(n_steps)).astype(np.float32)
+    cot_dip = (
+        0.0
+        if thrust_dip_deg == 90.0
+        else 1.0 / math.tan(math.radians(thrust_dip_deg))
+    )
+    inc_thrust_ux = (
+        inc_uz * np.float32(cot_dip) * vergence_x
+    ).astype(np.float32)
+    inc_thrust_uy = (
+        inc_uz * np.float32(cot_dip) * vergence_y
+    ).astype(np.float32)
     inc_nappe_ux = (nappe_ux_m / np.float32(n_steps)).astype(np.float32)
     inc_nappe_uy = (nappe_uy_m / np.float32(n_steps)).astype(np.float32)
     inc_nappe_uz = (nappe_uz_m / np.float32(n_steps)).astype(np.float32)
@@ -6193,12 +8203,24 @@ def elevate_geology(
     cumulative_uplift_m = np.zeros((height, width), dtype=np.float32)
     z_res = np.float32(geology_z_resolution)
     xy_res = np.float32(geology_xy_resolution)
+    flow_acc_m2: NDArray[np.float32] | None = None
 
     for step_index in range(n_steps):
         rem_uz = (rem_uz + inc_uz).astype(np.float32)
         rem_nappe_ux = (rem_nappe_ux + inc_nappe_ux).astype(np.float32)
         rem_nappe_uy = (rem_nappe_uy + inc_nappe_uy).astype(np.float32)
         rem_nappe_uz = (rem_nappe_uz + inc_nappe_uz).astype(np.float32)
+        warped_surface = np.empty_like(surface_m)
+        _pull_warp_surface_kernel(
+            surface_m,
+            (inc_thrust_ux + inc_nappe_ux).astype(np.float32),
+            (inc_thrust_uy + inc_nappe_uy).astype(np.float32),
+            (inc_uz + inc_nappe_uz).astype(np.float32),
+            float(geology_xy_resolution),
+            warped_surface,
+        )
+        surface_m = warped_surface
+        surface_m[sink_mask] = np.minimum(surface_m[sink_mask], np.float32(0.0))
         step_uplift = (
             np.rint(rem_uz / z_res).astype(np.float32) * z_res
         )
@@ -6236,6 +8258,36 @@ def elevate_geology(
             n_workers=n_workers,
             tile_size=tile_size,
         )
+        if enable_fluvial_erosion:
+            geology_volume, surface_m, flow_acc_m2 = _apply_fluvial_erosion_step(
+                geology_volume,
+                surface_m,
+                sink_mask,
+                geology_xy_resolution,
+                geology_z_resolution,
+                dt_step=1.0 / float(n_steps),
+                erosion_k_by_rock=erosion_k_by_rock,
+                erosion_m=erosion_m,
+                erosion_n=erosion_n,
+                hillslope_diffusivity_m2=hillslope_diffusivity_m2,
+                deposition_slope_deg=deposition_slope_deg,
+                sediment_deposition_frac=sediment_deposition_frac,
+                endorheic_min_area_km2=endorheic_min_area_km2,
+                endorheic_min_depth_m=endorheic_min_depth_m,
+                deposit_regolith=deposit_regolith,
+                n_workers=n_workers,
+                tile_size=tile_size,
+            )
+            surface_m[sink_mask] = np.minimum(
+                surface_m[sink_mask],
+                np.float32(0.0),
+            )
+        top_k_before = np.empty((height, width), dtype=np.int16)
+        _extract_top_k_kernel(
+            np.ascontiguousarray(geology_volume, dtype=np.uint8),
+            top_k_before,
+            _ROCK_AIR,
+        )
         geology_volume = _apply_talus_sloughing(
             geology_volume,
             geology_xy_resolution,
@@ -6246,12 +8298,42 @@ def elevate_geology(
             n_workers=n_workers,
             tile_size=tile_size,
         )
+        top_k_after = np.empty((height, width), dtype=np.int16)
+        _extract_top_k_kernel(
+            np.ascontiguousarray(geology_volume, dtype=np.uint8),
+            top_k_after,
+            _ROCK_AIR,
+        )
+        surface_m = (
+            surface_m
+            + (top_k_after.astype(np.float32) - top_k_before.astype(np.float32))
+            * z_res
+        ).astype(np.float32)
         if erosion_step_fn is not None:
+            _extract_top_k_kernel(
+                np.ascontiguousarray(geology_volume, dtype=np.uint8),
+                top_k_before,
+                _ROCK_AIR,
+            )
             geology_volume = erosion_step_fn(
                 geology_volume,
                 step_index,
                 n_steps,
             )
+            _extract_top_k_kernel(
+                np.ascontiguousarray(geology_volume, dtype=np.uint8),
+                top_k_after,
+                _ROCK_AIR,
+            )
+            surface_m = (
+                surface_m
+                + (
+                    top_k_after.astype(np.float32)
+                    - top_k_before.astype(np.float32)
+                )
+                * z_res
+            ).astype(np.float32)
+        surface_m[sink_mask] = np.minimum(surface_m[sink_mask], np.float32(0.0))
 
     _write_geology_volume(
         geology_output_raster_path,
@@ -6259,6 +8341,20 @@ def elevate_geology(
         geology_crs,
         geology_transform,
     )
+    if output_surface_raster_path is not None:
+        _write_float32_raster(
+            output_surface_raster_path,
+            surface_m,
+            geology_crs,
+            geology_transform,
+        )
+    if output_flow_acc_raster_path is not None and flow_acc_m2 is not None:
+        _write_float32_raster(
+            output_flow_acc_raster_path,
+            flow_acc_m2,
+            geology_crs,
+            geology_transform,
+        )
 
 
 ######################################################################################################
@@ -7010,36 +9106,94 @@ def update_topography(
     if geology_z_resolution <= 0:
         raise ValueError("geology_z_resolution must be > 0")
 
-    (
-        base_elev_m,
-        _base_rock,
-        base_crs,
-        base_transform,
-        base_bands,
-    ) = _extract_geology_surface(
-        baseline_geology_path,
-        geology_z_resolution,
-    )
-    (
-        upd_elev_m,
-        upd_rock,
-        upd_crs,
-        upd_transform,
-        upd_bands,
-    ) = _extract_geology_surface(
-        updated_geology_path,
-        geology_z_resolution,
-    )
-    if (
-        base_elev_m.shape != upd_elev_m.shape
-        or base_bands != upd_bands
-        or base_crs != upd_crs
-        or base_transform != upd_transform
+    if (baseline_surface_raster_path is None) != (
+        updated_surface_raster_path is None
     ):
         raise ValueError(
-            "baseline and updated geology rasters must match in shape, "
-            "band count, CRS, and transform"
+            "baseline_surface_raster_path and updated_surface_raster_path "
+            "must both be set or both be None"
         )
+
+    if (
+        baseline_surface_raster_path is not None
+        and updated_surface_raster_path is not None
+    ):
+        base_elev_m, base_surf_crs, base_surf_transform = _read_float32_raster(
+            baseline_surface_raster_path
+        )
+        upd_elev_m, upd_surf_crs, upd_surf_transform = _read_float32_raster(
+            updated_surface_raster_path
+        )
+        (
+            _upd_voxel_elev,
+            upd_rock,
+            upd_crs,
+            upd_transform,
+            upd_bands,
+        ) = _extract_geology_surface(
+            updated_geology_path,
+            geology_z_resolution,
+        )
+        with rasterio.open(baseline_geology_path) as baseline_ds:
+            if baseline_ds.crs is None:
+                raise ValueError("geology raster CRS is missing")
+            base_crs = CRS.from_user_input(baseline_ds.crs)
+            base_transform = baseline_ds.transform
+            base_bands = int(baseline_ds.count)
+            base_shape = (int(baseline_ds.height), int(baseline_ds.width))
+        if (
+            base_elev_m.shape != upd_elev_m.shape
+            or base_elev_m.shape != upd_rock.shape
+            or base_surf_crs != upd_crs
+            or upd_surf_crs != upd_crs
+            or base_surf_transform != upd_transform
+            or upd_surf_transform != upd_transform
+        ):
+            raise ValueError(
+                "surface rasters must match updated geology shape, CRS, "
+                "and transform"
+            )
+        if (
+            base_shape != upd_rock.shape
+            or base_bands != upd_bands
+            or base_crs != upd_crs
+            or base_transform != upd_transform
+        ):
+            raise ValueError(
+                "baseline and updated geology rasters must match in shape, "
+                "band count, CRS, and transform"
+            )
+    else:
+        (
+            base_elev_m,
+            _base_rock,
+            base_crs,
+            base_transform,
+            base_bands,
+        ) = _extract_geology_surface(
+            baseline_geology_path,
+            geology_z_resolution,
+        )
+        (
+            upd_elev_m,
+            upd_rock,
+            upd_crs,
+            upd_transform,
+            upd_bands,
+        ) = _extract_geology_surface(
+            updated_geology_path,
+            geology_z_resolution,
+        )
+        if (
+            base_elev_m.shape != upd_elev_m.shape
+            or base_bands != upd_bands
+            or base_crs != upd_crs
+            or base_transform != upd_transform
+        ):
+            raise ValueError(
+                "baseline and updated geology rasters must match in shape, "
+                "band count, CRS, and transform"
+            )
 
     with rasterio.open(base_topo_path) as dataset:
         if dataset.crs is None:
@@ -7084,6 +9238,13 @@ def update_topography(
         n_workers=n_workers,
         tile_size=tile_size,
     )
+    if clamp_micro_relief_to_base:
+        uplifted = delta_up_m > np.float32(0.0)
+        micro_relief_m = micro_relief_m.copy()
+        micro_relief_m[uplifted] = np.maximum(
+            micro_relief_m[uplifted],
+            np.float32(-0.5) * delta_up_m[uplifted],
+        )
     combined = (
         base_topo.astype(np.float32) + delta_up_m + micro_relief_m
     ).astype(np.float32)

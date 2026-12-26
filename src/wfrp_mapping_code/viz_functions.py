@@ -11,11 +11,19 @@ import matplotlib.pyplot as plt
 import numpy as np
 import rasterio  # type: ignore[import-untyped]
 from geopandas import GeoDataFrame
-from matplotlib.colors import BoundaryNorm, ListedColormap
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import (
+    BoundaryNorm,
+    LightSource,
+    ListedColormap,
+    Normalize,
+    PowerNorm,
+)
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 from numpy.typing import NDArray
 from pyproj import CRS
+from rasterio.warp import Resampling, reproject  # type: ignore[import-untyped]
 
 _GEOLOGY_DATUM_OFFSET_M = 5_000
 _DEFAULT_GEOLOGY_PALETTE: dict[int, tuple[str, str]] = {
@@ -239,9 +247,13 @@ def visualize_topography(
         raise FileNotFoundError(f"Raster file does not exist: {raster_file}")
 
     try:
-        plt.get_cmap(cmap)
+        cmap_obj = plt.get_cmap(cmap)
     except (KeyError, ValueError) as exc:
         raise ValueError(f"Invalid cmap: {cmap}") from exc
+    if stretch_gamma <= 0.0:
+        raise ValueError("stretch_gamma must be > 0")
+    if flow_acc_quantile <= 0.0 or flow_acc_quantile >= 1.0:
+        raise ValueError("flow_acc_quantile must be in (0, 1)")
 
     if mask_paths is None:
         if mask_layers is not None or mask_names is not None:
@@ -261,16 +273,99 @@ def visualize_topography(
             dataset.bounds.top,
         )
         raster_crs = dataset.crs
+        raster_transform = dataset.transform
+        raster_height = int(dataset.height)
+        raster_width = int(dataset.width)
+        res_m = abs(float(dataset.transform.a))
+
+    band_filled = np.asarray(band.filled(np.nan), dtype=np.float32)
+    if stretch_gamma != 1.0 or hillshade:
+        band_display = np.maximum(band_filled, 0.0)
+    else:
+        band_display = band_filled
+    if stretch_gamma != 1.0:
+        finite = band_display[np.isfinite(band_display)]
+        vmax = 1.0 if finite.size == 0 else max(1.0, float(np.nanmax(finite)))
+        norm: PowerNorm | None = PowerNorm(
+            gamma=stretch_gamma,
+            vmin=0.0,
+            vmax=vmax,
+        )
+    else:
+        norm = None
 
     figure, ax = plt.subplots(figsize=figsize)
-    image = ax.imshow(
-        band,
-        cmap=cmap,
-        extent=extent,
-        origin="upper",
-        interpolation="nearest",
-    )
-    figure.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+    if hillshade:
+        display_norm = (
+            norm
+            if norm is not None
+            else Normalize(
+                vmin=float(np.nanmin(band_display)),
+                vmax=float(np.nanmax(band_display)),
+            )
+        )
+        rgb = cmap_obj(display_norm(band_display))[..., :3]
+        shaded = LightSource(azdeg=315, altdeg=35).shade_rgb(
+            rgb,
+            band_display,
+            blend_mode="soft",
+            vert_exag=3.0,
+            dx=res_m,
+            dy=res_m,
+        )
+        ax.imshow(
+            shaded,
+            extent=extent,
+            origin="upper",
+            interpolation="nearest",
+        )
+        figure.colorbar(
+            ScalarMappable(norm=display_norm, cmap=cmap_obj),
+            ax=ax,
+            fraction=0.046,
+            pad=0.04,
+        )
+    else:
+        image = ax.imshow(
+            band_display if stretch_gamma != 1.0 else band,
+            cmap=cmap,
+            extent=extent,
+            origin="upper",
+            interpolation="nearest",
+            norm=norm,
+        )
+        figure.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+
+    if flow_acc_raster_path is not None:
+        flow_path = Path(flow_acc_raster_path)
+        if not flow_path.exists():
+            raise FileNotFoundError(
+                f"Flow accumulation raster does not exist: {flow_path}"
+            )
+        with rasterio.open(flow_path) as flow_ds:
+            flow_src = np.asarray(flow_ds.read(1), dtype=np.float32)
+            flow_dst = np.zeros((raster_height, raster_width), dtype=np.float32)
+            reproject(
+                source=flow_src,
+                destination=flow_dst,
+                src_transform=flow_ds.transform,
+                src_crs=flow_ds.crs,
+                dst_transform=raster_transform,
+                dst_crs=raster_crs,
+                resampling=Resampling.nearest,
+            )
+        finite_flow = flow_dst[np.isfinite(flow_dst)]
+        if finite_flow.size > 0:
+            threshold = float(np.quantile(finite_flow, flow_acc_quantile))
+            overlay = np.ma.masked_where(flow_dst <= threshold, flow_dst)
+            ax.imshow(
+                overlay,
+                cmap=ListedColormap(["#1F77B4"]),
+                extent=extent,
+                origin="upper",
+                interpolation="nearest",
+                alpha=0.55,
+            )
 
     if mask_paths is not None:
         masks = _load_vector_masks(
