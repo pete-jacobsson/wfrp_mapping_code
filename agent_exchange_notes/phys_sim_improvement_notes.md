@@ -141,3 +141,40 @@ Syn-tectonic erosion uses **implicit gridded flow accumulation** (transient 2D `
 | **4** | Zero-centered micro-relief foothill moats | `amp=420, gate=100` dug `-237 m` sub-sea-level moat around foothills (Iter 11). | Clamp micro-relief output `>= base_topography` in `update_topography`. |
 | **5** | Linear `terrain` colormap crushes lowlands | `0–400 m` plains/nappes collapse to uniform blue next to `4,800 m` peaks. | Piecewise/gamma hypsometric stretch + hillshade in `visualize_topography`. |
 | **6** | Dense `(A, N, 2)` spine colonization runtime | Cell 11 takes ~3 min/run, blocking joint spine + uplift calibration. | Replace dense distance arrays with pure-Numba 2D uniform spatial hash grid (`scipy` not installed). |
+
+
+---
+
+## 6. Handover — Performance Fix, Physics Overhaul & Monitoring Suite (2026-12-26)
+
+### Implemented Changes
+1. **38-Minute Bottleneck Fixed (`_compute_gridded_flow_accumulation`):**
+   - Replaced the pure-Python `O(n_labels * n_cells)` depression loop and `O(n_cells)` grading loop with single-pass `O(N)` Numba kernels `_aggregate_depressions_kernel` and `_grade_filled_pits_kernel`.
+   - Verified runtime dropped from **~38 min** to **44.2 s** total for `elevate_geology` (warm fluvial step: **`0.33–0.43 s / step`**; `draw_mountain_spines`: **`15.4 s`**; `update_topography`: **`18.0 s`**).
+2. **Province Bridge Overhaul (`_build_tectonic_province_field` / `_province_tile_kernel`):**
+   - Merged touching canonical arc segments (`distance < 25 km`, `_PROVINCE_ARC_MERGE_DIST_M`) via union-find into unified tectonic chains (`irrana_mtns + black_mtns_w + black_mtns_e`), eliminating self-bridged 3,000 m brown junction domes.
+   - Added `between_w` opposite-direction cosine factor (`cos_between = -(dx1*dx2 + dy1*dy2)/(d1*d2)` smoothstepped over `[0.0, 0.65]`) so intermontane plateaus form strictly *between* converging arcs.
+   - Strictly capped `h_welt`, `h_bridge`, and `h_out <= province_max_uplift_m` (`650 m` in notebook).
+3. **Regolith Blanketing Fix & Active Fluvial Carving (`_apply_fluvial_erosion_step` / `_sync_geology_to_surface_kernel`):**
+   - Passed `z_pre_dep` (pre-deposition elevation) into `_sync_geology_to_surface_kernel` so `_ROCK_REGOLITH` (`4`) is written *only* when net sediment deposition exceeds `1.0 m` (pure sub-slice tectonic uplift rounding extends existing bedrock instead of coating peaks in regolith).
+   - Calibrated Cell 13 `geology_erosion_k_by_rock` to dimensionless epoch-integrated scale (`{0: 0.0, 1: 2.5, 2: 0.4, 3: 0.8, 4: 5.0}`, `deposition_slope_deg = 0.25`, `sediment_deposition_frac = 0.15`), producing active `~130–327 m/step` fluvial valley incision, natural dendritic drainage through the intermontane upland, and valley-floor regolith ribbons.
+4. **Continental Macro-Curvature & Continuous Surface Wiring (Notebook Cells 10, 13, 16, 18):**
+   - Cell 10: `spine_macro_warp_amplitude_m = 140_000.0`, `spine_macro_warp_frequency = 1.6e-6`.
+   - Cell 13: `geology_domain_warp_amplitude_m = 110_000.0`, `geology_crumple_amplitude_frac = 0.40`, `geology_foreland/hinterland_half_width_m = 85k / 115k`, `geology_nappe_offset_m = 210_000.0`, `geology_nappe_patch_threshold = 0.48`, `geology_nappe_roughness_amplitude_m = 140.0`, `geology_province_max_uplift_m = 650.0`.
+   - Cell 16: Wired `topo_baseline_surface_raster_path = ocean_floor_raster_path` and `topo_updated_surface_raster_path = geology_output_surface_raster_path` (`mode=continuous`, eliminating 100 m voxel terrace rings).
+5. **Full Live Monitoring Suite (`_log_sim` + Notebook Cell 18 Summary):**
+   - `draw_mountain_spines`, `elevate_geology`, and `update_topography` now stream timestamped stage timings, per-step `adv/fluv/tal` breakdown, `erode_max`/`dep_max`, elevation percentiles, and surface rock counts (`sed/meta/reg`) with `flush=True`.
+   - Cell 18 prints `[summary:topo]` percentiles (`min/p50/p75/p90/p95/p99/max`) and `[summary:surface_rock]` counts right below the plot.
+
+### Verified Baseline Metrics (Post-Fix Run)
+- **Plots:** `verify_spines.png`, `verify3_geo.png`, `verify3_topo.png` in conversation scratch dir.
+- **Topography (`mode=continuous`):** `min=-72 m`, `p50=154 m`, `p90=791 m`, `p99=2,640 m`, `max=7,492 m` (ready for next calibration pass to tune peak ceiling down from `~7,500 m` to `~4,800–5,200 m` via `geology_peak_height_range_m` or slightly higher `K`).
+- **Surface rock:** `sed=963,209`, `meta=541`, `regolith=34,650` (confined cleanly to carved valleys/basins).
+
+### Flagged Docstring / Signature Updates (Awaiting User Approval per `AGENTS.md`)
+No function signatures or docstrings were modified in `src/` during this pass. Recommend approving updates for:
+1. `_build_tectonic_province_field`: document touching-arc union-find merge (`_PROVINCE_ARC_MERGE_DIST_M = 25 km`), `between_w` opposite-direction cosine mask, and strict `<= province_max_uplift_m` cap.
+2. `_apply_fluvial_erosion_step`: update `erosion_k_by_rock` docstring & `_DEFAULT_EROSION_K` to epoch-integrated scale (`~1–5` sed / `~0.3–0.6` meta when `dt` sums to `1.0/epoch`), and document the `z_pre_dep` > `1.0 m` regolith-only deposition rule.
+3. `update_topography`: align docstring with actual `_resample_surface_to_geology` behavior (accepts `1 km` `int16` `ocean_floor.tif` and resamples by area-average to `5 km` `float32`, rather than rejecting shape/dtype mismatches).
+4. Remove stale `RAISES: NotImplementedError` placeholder entries from `_macro_warp_master_spines`, `_build_tectonic_province_field`, `_compute_gridded_flow_accumulation`, and `_apply_fluvial_erosion_step`.
+5. Optional `verbose: bool = True` parameter on `draw_mountain_spines`, `elevate_geology`, and `update_topography` if quiet mode is desired for automated tests.

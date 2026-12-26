@@ -3,6 +3,7 @@
 ### IMPORTS ###
 import itertools
 import math
+import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -45,6 +46,11 @@ _SQRT2 = np.float32(math.sqrt(2.0))
 _WORLEY_MODES = frozenset({"f1", "f2", "f2_minus_f1"})
 _TRENCH_METHODS = frozenset({"inverted_ridged", "worley"})
 _SEAMOUNT_METHODS = frozenset({"billow", "worley"})
+_PROVINCE_ARC_MERGE_DIST_M = 25_000.0
+
+
+def _log_sim(stage: str, message: str) -> None:
+    print(f"[{stage}] {message}", flush=True)
 
 
 def _check_xy_shape(
@@ -3689,8 +3695,11 @@ def draw_mountain_spines(
     #     spines = _fractal_draw_spines(...)
     # spines = _break_spines(...)
 
+    t_spines_start = time.perf_counter()
     # --- Space Colonization + Recursive Multifractal Midpoint Displacement ---
+    t_warp = 0.0
     if macro_warp_amplitude_m > 0.0:
+        t0 = time.perf_counter()
         spines = _macro_warp_master_spines(
             spines,
             seed,
@@ -3700,6 +3709,8 @@ def draw_mountain_spines(
             pin_endpoints=macro_warp_pin_endpoints,
             exclusion_mask_geoms=exclusion_mask_geoms,
         )
+        t_warp = time.perf_counter() - t0
+    t0 = time.perf_counter()
     spines = _colonize_mountain_spines(
         spines=spines,
         rng=rng,
@@ -3720,6 +3731,8 @@ def draw_mountain_spines(
         exclusion_mask_geoms=exclusion_mask_geoms,
         n_workers=n_workers,
     )
+    t_colonize = time.perf_counter() - t0
+    t0 = time.perf_counter()
     spines = _displace_spines_midpoint(
         spines=spines,
         rng=rng,
@@ -3733,10 +3746,21 @@ def draw_mountain_spines(
         junction_snap_tolerance_m=junction_snap_tolerance_m,
         min_clearance_m=min_clearance_m,
     )
+    t_midpoint = time.perf_counter() - t0
 
     output_path = Path(spine_output_gpkg_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     spines.to_file(output_path, layer=output_layer, driver="GPKG")
+    gen_counts = {
+        int(gen): int(cnt)
+        for gen, cnt in spines["generation"].value_counts().sort_index().items()
+    }
+    _log_sim(
+        "spines",
+        f"epoch={spine_epoch} total={time.perf_counter() - t_spines_start:.2f}s "
+        f"(macro_warp={t_warp:.2f}s colonize={t_colonize:.2f}s "
+        f"midpoint={t_midpoint:.2f}s) | n_spines={len(spines)} gens={gen_counts}",
+    )
 
 
 
@@ -5347,6 +5371,10 @@ def _province_tile_kernel(
             c2 = -1
             s1 = 0.0
             s2 = 0.0
+            dx1 = 0.0
+            dy1 = 0.0
+            dx2 = 0.0
+            dy2 = 0.0
             if n_samples > 0:
                 bin_x0 = int((xw - search_cutoff_m - bin_origin_x) / bin_size_m)
                 bin_x1 = int((xw + search_cutoff_m - bin_origin_x) / bin_size_m)
@@ -5378,21 +5406,31 @@ def _province_tile_kernel(
                                 if dist < d1:
                                     d1 = dist
                                     s1 = strength
+                                    dx1 = dx
+                                    dy1 = dy
                             elif chain_id == c2:
                                 if dist < d2:
                                     d2 = dist
                                     s2 = strength
+                                    dx2 = dx
+                                    dy2 = dy
                             elif dist < d1:
                                 d2 = d1
                                 c2 = c1
                                 s2 = s1
+                                dx2 = dx1
+                                dy2 = dy1
                                 d1 = dist
                                 c1 = chain_id
                                 s1 = strength
+                                dx1 = dx
+                                dy1 = dy
                             elif dist < d2:
                                 d2 = dist
                                 c2 = chain_id
                                 s2 = strength
+                                dx2 = dx
+                                dy2 = dy
             h_welt = 0.0
             if c1 >= 0:
                 w_welt = math.exp(
@@ -5402,27 +5440,38 @@ def _province_tile_kernel(
                     1.5 * province_half_width_m,
                     2.0 * province_half_width_m,
                 )
-                strength_cap = min(1.5, s1)
+                welt_scale = min(1.0, 0.65 + 0.15 * max(s1, 0.0))
                 h_welt = (
                     province_max_uplift_m
                     * province_welt_fraction
-                    * strength_cap
+                    * welt_scale
                     * w_welt
                 )
             h_bridge = 0.0
-            if c2 >= 0:
+            if c2 >= 0 and d1 > 1.0 and d2 > 1.0:
                 d_sum = d1 + d2
                 w_bridge = _smoothstep_tail(
                     d_sum,
                     0.55 * province_bridge_distance_m,
                     province_bridge_distance_m,
                 )
-                prod = s1 * s2
-                prod = max(prod, 0.0)
+                cos_between = -((dx1 * dx2 + dy1 * dy2) / (d1 * d2))
+                t_between = cos_between / 0.65
+                if t_between < 0.0:
+                    t_between = 0.0
+                elif t_between > 1.0:
+                    t_between = 1.0
+                between_w = t_between * t_between * (3.0 - 2.0 * t_between)
+                prod = max(s1 * s2, 0.0)
+                strength_scale = min(1.0, 0.6 + 0.2 * math.sqrt(prod))
                 h_bridge = (
-                    province_max_uplift_m * math.sqrt(prod) * w_bridge
+                    province_max_uplift_m
+                    * strength_scale
+                    * w_bridge
+                    * between_w
                 )
-            h_base = _polynomial_smooth_max(h_welt, h_bridge, 150.0)
+            h_base = _polynomial_smooth_max(h_welt, h_bridge, 100.0)
+            h_base = min(h_base, province_max_uplift_m)
             h_out = h_base
             if h_base > 0.0:
                 relief = _njit_fbm_2d(
@@ -5437,7 +5486,7 @@ def _province_tile_kernel(
                 h_out = h_base * (
                     1.0 + province_relief_variation_frac * (2.0 * relief - 1.0)
                 )
-            h_out = max(h_out, 0.0)
+            h_out = max(0.0, min(h_out, province_max_uplift_m))
             province_out[row, col] = np.float32(h_out)
 
 
@@ -5594,19 +5643,46 @@ def _build_tectonic_province_field(
     if masters.empty:
         return province_uplift_m
 
+    master_entries: list[tuple[str, LineString, float]] = []
     chain_ids: dict[str, int] = {}
-    xs: list[float] = []
-    ys: list[float] = []
-    strengths: list[float] = []
-    chains: list[int] = []
-    sample_spacing_m = max(float(geology_xy_resolution), 15_000.0)
     for row in masters.itertuples(index=False):
         spine_id = int(row.spine_id)
         chain_key = _normalized_chain_key(row.spine_name, spine_id)
         if chain_key not in chain_ids:
             chain_ids[chain_key] = len(chain_ids)
-        chain_id = chain_ids[chain_key]
-        line = _as_linestring(row.geometry)
+        master_entries.append(
+            (chain_key, _as_linestring(row.geometry), float(row.uplift_strength))
+        )
+
+    # Merge touching/end-to-end segments of the same tectonic arc (< 25 km) into
+    # one chain_id so colinear arc segments never self-bridge into junction domes.
+    n_chains = len(chain_ids)
+    chain_parent = list(range(n_chains))
+
+    def _find_chain(cid: int) -> int:
+        while chain_parent[cid] != cid:
+            chain_parent[cid] = chain_parent[chain_parent[cid]]
+            cid = chain_parent[cid]
+        return cid
+
+    for i in range(len(master_entries)):
+        key_i, geom_i, _ = master_entries[i]
+        ci = chain_ids[key_i]
+        for j in range(i + 1, len(master_entries)):
+            key_j, geom_j, _ = master_entries[j]
+            cj = chain_ids[key_j]
+            if _find_chain(ci) == _find_chain(cj):
+                continue
+            if float(geom_i.distance(geom_j)) < _PROVINCE_ARC_MERGE_DIST_M:
+                chain_parent[_find_chain(cj)] = _find_chain(ci)
+
+    xs: list[float] = []
+    ys: list[float] = []
+    strengths: list[float] = []
+    chains: list[int] = []
+    sample_spacing_m = max(float(geology_xy_resolution), 15_000.0)
+    for chain_key, line, strength in master_entries:
+        chain_id = _find_chain(chain_ids[chain_key])
         for distance_m in _dense_spine_distances(
             float(line.length),
             sample_spacing_m,
@@ -5614,7 +5690,7 @@ def _build_tectonic_province_field(
             point = line.interpolate(float(distance_m))
             xs.append(float(point.x))
             ys.append(float(point.y))
-            strengths.append(float(row.uplift_strength))
+            strengths.append(strength)
             chains.append(chain_id)
     sample_x = np.asarray(xs, dtype=np.float32)
     sample_y = np.asarray(ys, dtype=np.float32)
@@ -6786,6 +6862,96 @@ def _accumulate_flow_kernel(
             )
 
 
+@njit()
+def _aggregate_depressions_kernel(
+    surface_flat: NDArray[np.float32],
+    z_fill: NDArray[np.float32],
+    labels: NDArray[np.int32],
+    n_labels: int,
+    width: int,
+    cell_area_km2: float,
+    endorheic_min_area_km2: float,
+    endorheic_min_depth_m: float,
+    retained: NDArray[np.uint8],
+    effective_sink_mask: NDArray[np.bool_],
+    basin_spill_m: NDArray[np.float32],
+    retained_labels_out: NDArray[np.int32],
+    retained_pits_out: NDArray[np.int32],
+) -> int:
+    n_cells = surface_flat.shape[0]
+    counts = np.zeros(n_labels, dtype=np.int32)
+    min_elev = np.full(n_labels, np.float32(1.0e30), dtype=np.float32)
+    spill = np.full(n_labels, np.float32(-1.0e30), dtype=np.float32)
+    pit_idx = np.full(n_labels, -1, dtype=np.int32)
+
+    for idx in range(n_cells):
+        lbl = int(labels[idx])
+        if lbl < 0:
+            continue
+        counts[lbl] += 1
+        elev = float(surface_flat[idx])
+        cur_min = float(min_elev[lbl])
+        cur_pit = int(pit_idx[lbl])
+        if elev < cur_min or (
+            elev == cur_min and (cur_pit < 0 or idx < cur_pit)
+        ):
+            min_elev[lbl] = np.float32(elev)
+            pit_idx[lbl] = idx
+        zf = float(z_fill[idx])
+        if zf > float(spill[lbl]):
+            spill[lbl] = np.float32(zf)
+
+    n_retained = 0
+    for lbl in range(n_labels):
+        area_km2 = float(counts[lbl]) * cell_area_km2
+        depth = float(spill[lbl]) - float(min_elev[lbl])
+        p_idx = int(pit_idx[lbl])
+        if (
+            area_km2 >= endorheic_min_area_km2
+            and depth >= endorheic_min_depth_m
+            and p_idx >= 0
+        ):
+            retained[lbl] = 1
+            pit_row = p_idx // width
+            pit_col = p_idx - pit_row * width
+            effective_sink_mask[pit_row, pit_col] = True
+            retained_labels_out[n_retained] = lbl
+            retained_pits_out[n_retained] = p_idx
+            n_retained += 1
+
+    if n_retained > 0:
+        for idx in range(n_cells):
+            lbl = int(labels[idx])
+            if lbl >= 0 and retained[lbl] == 1:
+                row = idx // width
+                col = idx - row * width
+                basin_spill_m[row, col] = spill[lbl]
+    return n_retained
+
+
+@njit()
+def _grade_filled_pits_kernel(
+    flood_order: NDArray[np.int32],
+    labels: NDArray[np.int32],
+    retained: NDArray[np.uint8],
+    flood_dir: NDArray[np.int32],
+    z_fill: NDArray[np.float32],
+    z_work_flat: NDArray[np.float32],
+) -> None:
+    n_cells = flood_order.shape[0]
+    for order_i in range(n_cells):
+        idx = int(flood_order[order_i])
+        label = int(labels[idx])
+        if label < 0 or retained[label] == 1:
+            continue
+        parent = int(flood_dir[idx])
+        filled = float(z_fill[idx])
+        if parent >= 0:
+            graded = float(z_work_flat[parent]) + 1.0e-4
+            filled = max(filled, graded)
+        z_work_flat[idx] = np.float32(filled)
+
+
 def _compute_gridded_flow_accumulation(
     surface_m: NDArray[np.float32],
     sink_mask: NDArray[np.bool_],
@@ -6957,42 +7123,30 @@ def _compute_gridded_flow_accumulation(
     z_work = surface.copy()
     retained = np.zeros(max(n_labels, 1), dtype=np.uint8)
     cell_area_km2 = (cell_size_m * cell_size_m) / 1.0e6
-    for label in range(n_labels):
-        count = 0
-        min_elev = 1.0e30
-        spill = -1.0e30
-        pit_idx = -1
-        for idx in range(n_cells):
-            if int(labels[idx]) != label:
-                continue
-            count += 1
-            elev = float(surface_flat[idx])
-            if elev < min_elev or (elev == min_elev and (pit_idx < 0 or idx < pit_idx)):
-                min_elev = elev
-                pit_idx = idx
-            spill = max(spill, float(z_fill[idx]))
-        area_km2 = float(count) * cell_area_km2
-        depth = spill - min_elev
-        if (
-            area_km2 >= endorheic_min_area_km2
-            and depth >= endorheic_min_depth_m
-            and pit_idx >= 0
-        ):
-            retained[label] = 1
-            pit_row = pit_idx // width
-            pit_col = pit_idx - pit_row * width
-            effective_sink_mask[pit_row, pit_col] = True
-            for idx in range(n_cells):
-                if int(labels[idx]) != label:
-                    continue
-                row = idx // width
-                col = idx - row * width
-                basin_spill_m[row, col] = np.float32(spill)
+    if n_labels > 0:
+        retained_labels = np.empty(n_labels, dtype=np.int32)
+        retained_pits = np.empty(n_labels, dtype=np.int32)
+        n_retained = _aggregate_depressions_kernel(
+            surface_flat,
+            z_fill,
+            labels,
+            n_labels,
+            width,
+            float(cell_area_km2),
+            float(endorheic_min_area_km2),
+            float(endorheic_min_depth_m),
+            retained,
+            effective_sink_mask,
+            basin_spill_m,
+            retained_labels,
+            retained_pits,
+        )
+        for ret_i in range(n_retained):
             _basin_reflood_kernel(
                 surface_flat,
                 labels,
-                label,
-                pit_idx,
+                int(retained_labels[ret_i]),
+                int(retained_pits[ret_i]),
                 height,
                 width,
                 _D8_DROW,
@@ -7003,17 +7157,14 @@ def _compute_gridded_flow_accumulation(
             )
 
     z_work_flat = z_work.reshape(-1)
-    for order_i in range(n_cells):
-        idx = int(flood_order[order_i])
-        label = int(labels[idx])
-        if label < 0 or retained[label] == 1:
-            continue
-        parent = int(flood_dir[idx])
-        filled = float(z_fill[idx])
-        if parent >= 0:
-            graded = float(z_work_flat[parent]) + 1.0e-4
-            filled = max(filled, graded)
-        z_work_flat[idx] = np.float32(filled)
+    _grade_filled_pits_kernel(
+        flood_order,
+        labels,
+        retained,
+        flood_dir,
+        z_fill,
+        z_work_flat,
+    )
 
     receiver_idx = np.empty((height, width), dtype=np.int32)
     receiver_dist_m = np.empty((height, width), dtype=np.float32)
@@ -7208,11 +7359,13 @@ def _sediment_route_kernel(
 def _sync_geology_to_surface_kernel(
     geology_volume: NDArray[np.uint8],
     top_k: NDArray[np.int16],
+    z_pre_dep: NDArray[np.float32],
     z_new: NDArray[np.float32],
     z_resolution: float,
     datum_offset_m: float,
     deposit_regolith: int,
     rock_air: int,
+    rock_sedimentary: int,
     rock_regolith: int,
 ) -> None:
     n_z, height, width = geology_volume.shape
@@ -7232,10 +7385,17 @@ def _sync_geology_to_surface_kernel(
                     if 0 <= k < n_z:
                         geology_volume[k, row, col] = np.uint8(rock_air)
                 top_k[row, col] = np.int16(target)
-            elif target > current and deposit_regolith == 1:
+            elif target > current:
+                net_dep = float(z_new[row, col]) - float(z_pre_dep[row, col])
+                if deposit_regolith == 1 and net_dep > 1.0:
+                    fill_rock = np.uint8(rock_regolith)
+                elif current >= 0:
+                    fill_rock = geology_volume[current, row, col]
+                else:
+                    fill_rock = np.uint8(rock_sedimentary)
                 for k in range(current + 1, target + 1):
                     if 0 <= k < n_z:
-                        geology_volume[k, row, col] = np.uint8(rock_regolith)
+                        geology_volume[k, row, col] = fill_rock
                 top_k[row, col] = np.int16(target)
 
 
@@ -7498,6 +7658,7 @@ def _apply_fluvial_erosion_step(
             z_buf_a, z_buf_b = z_buf_b, z_buf_a
         z_new = np.ascontiguousarray(z_buf_a, dtype=np.float32)
 
+    z_pre_dep = z_new.copy()
     if deposit_regolith:
         z_new = np.ascontiguousarray(z_new, dtype=np.float32)
         _sediment_route_kernel(
@@ -7517,11 +7678,13 @@ def _apply_fluvial_erosion_step(
     _sync_geology_to_surface_kernel(
         volume,
         top_k,
+        z_pre_dep,
         z_new,
         float(geology_z_resolution),
         float(_GEOLOGY_DATUM_OFFSET_M),
         1 if deposit_regolith else 0,
         _ROCK_AIR,
+        _ROCK_SEDIMENTARY,
         _ROCK_REGOLITH,
     )
     return volume, z_new.astype(np.float32), flow_acc_m2
@@ -8070,6 +8233,7 @@ def elevate_geology(
     if geology_xy_resolution <= 0 or geology_z_resolution <= 0:
         raise ValueError("geology resolutions must be positive")
 
+    t_elev_start = time.perf_counter()
     _configure_numba(n_workers)
     rng = np.random.default_rng(seed)
     geology_volume, geology_crs, geology_transform = _read_geology_volume(
@@ -8085,6 +8249,14 @@ def elevate_geology(
         geology_crs,
     )
     grid_shape = (int(geology_volume.shape[1]), int(geology_volume.shape[2]))
+    _log_sim(
+        "elevate",
+        f"epoch={spine_epoch} grid={grid_shape} n_steps={n_steps} "
+        f"n_workers={n_workers} province={enable_province_field} "
+        f"fluvial={enable_fluvial_erosion} warp={domain_warp_amplitude_m:.0f}m "
+        f"crumple={crumple_amplitude_frac:.2f}",
+    )
+    t0 = time.perf_counter()
     uplift_m, vergence_x, vergence_y = _build_spine_uplift_field(
         spines,
         grid_shape,
@@ -8108,7 +8280,14 @@ def elevate_geology(
         n_workers=n_workers,
         tile_size=tile_size,
     )
+    _log_sim(
+        "elevate:uplift",
+        f"t={time.perf_counter() - t0:.2f}s | p99={float(np.percentile(uplift_m, 99)):.0f}m "
+        f"max={float(np.max(uplift_m)):.0f}m "
+        f"nonzero={100.0 * float(np.mean(uplift_m > 0.0)):.1f}%",
+    )
     if enable_province_field:
+        t0 = time.perf_counter()
         province_m = _build_tectonic_province_field(
             spines,
             grid_shape,
@@ -8129,6 +8308,13 @@ def elevate_geology(
         blended = np.empty_like(uplift_m)
         _smooth_max_2d(uplift_m, province_m, 150.0, blended)
         uplift_m = blended
+        _log_sim(
+            "elevate:province",
+            f"t={time.perf_counter() - t0:.2f}s | p99={float(np.percentile(province_m, 99)):.0f}m "
+            f"max={float(np.max(province_m)):.0f}m "
+            f"nonzero={100.0 * float(np.mean(province_m > 0.0)):.1f}%",
+        )
+    t0 = time.perf_counter()
     nappe_ux_m, nappe_uy_m, nappe_uz_m = _build_nappe_displacement_field(
         spines,
         vergence_x,
@@ -8153,7 +8339,13 @@ def elevate_geology(
         n_workers=n_workers,
         tile_size=tile_size,
     )
+    _log_sim(
+        "elevate:nappe",
+        f"t={time.perf_counter() - t0:.2f}s | max_uz={float(np.max(nappe_uz_m)):.0f}m "
+        f"nonzero={100.0 * float(np.mean(nappe_uz_m > 0.0)):.1f}%",
+    )
 
+    t0 = time.perf_counter()
     height, width = grid_shape
     if input_surface_raster_path is not None:
         surface_m = _resample_surface_to_geology(
@@ -8180,6 +8372,12 @@ def elevate_geology(
         sink_mask = surface_m <= np.float32(0.0)
     surface_m = np.ascontiguousarray(surface_m, dtype=np.float32)
     surface_m[sink_mask] = np.minimum(surface_m[sink_mask], np.float32(0.0))
+    _log_sim(
+        "elevate:init",
+        f"t={time.perf_counter() - t0:.2f}s | surface=[{float(np.min(surface_m)):.0f}, "
+        f"{float(np.median(surface_m)):.0f}, {float(np.max(surface_m)):.0f}]m "
+        f"sink_px={int(np.count_nonzero(sink_mask))}",
+    )
 
     inc_uz = (uplift_m / np.float32(n_steps)).astype(np.float32)
     cot_dip = (
@@ -8206,6 +8404,7 @@ def elevate_geology(
     flow_acc_m2: NDArray[np.float32] | None = None
 
     for step_index in range(n_steps):
+        t_step = time.perf_counter()
         rem_uz = (rem_uz + inc_uz).astype(np.float32)
         rem_nappe_ux = (rem_nappe_ux + inc_nappe_ux).astype(np.float32)
         rem_nappe_uy = (rem_nappe_uy + inc_nappe_uy).astype(np.float32)
@@ -8240,6 +8439,7 @@ def elevate_geology(
         cumulative_uplift_m = (cumulative_uplift_m + step_uplift).astype(
             np.float32
         )
+        t_adv0 = time.perf_counter()
         geology_volume = _advect_geology_step(
             geology_volume,
             step_uplift,
@@ -8258,7 +8458,13 @@ def elevate_geology(
             n_workers=n_workers,
             tile_size=tile_size,
         )
+        t_adv = time.perf_counter() - t_adv0
+        t_fluv = 0.0
+        erode_max = 0.0
+        dep_max = 0.0
         if enable_fluvial_erosion:
+            t_f0 = time.perf_counter()
+            z_pre_fluv = surface_m.copy()
             geology_volume, surface_m, flow_acc_m2 = _apply_fluvial_erosion_step(
                 geology_volume,
                 surface_m,
@@ -8282,6 +8488,11 @@ def elevate_geology(
                 surface_m[sink_mask],
                 np.float32(0.0),
             )
+            dz_fluv = surface_m - z_pre_fluv
+            erode_max = float(max(0.0, -float(np.min(dz_fluv))))
+            dep_max = float(max(0.0, float(np.max(dz_fluv))))
+            t_fluv = time.perf_counter() - t_f0
+        t_tal0 = time.perf_counter()
         top_k_before = np.empty((height, width), dtype=np.int16)
         _extract_top_k_kernel(
             np.ascontiguousarray(geology_volume, dtype=np.uint8),
@@ -8309,6 +8520,7 @@ def elevate_geology(
             + (top_k_after.astype(np.float32) - top_k_before.astype(np.float32))
             * z_res
         ).astype(np.float32)
+        t_tal = time.perf_counter() - t_tal0
         if erosion_step_fn is not None:
             _extract_top_k_kernel(
                 np.ascontiguousarray(geology_volume, dtype=np.uint8),
@@ -8334,7 +8546,27 @@ def elevate_geology(
                 * z_res
             ).astype(np.float32)
         surface_m[sink_mask] = np.minimum(surface_m[sink_mask], np.float32(0.0))
+        surf_rock = np.empty((height, width), dtype=np.uint8)
+        _extract_surface_rock_kernel(
+            np.ascontiguousarray(geology_volume, dtype=np.uint8),
+            top_k_after,
+            surf_rock,
+            _ROCK_AIR,
+        )
+        n_sed = int(np.count_nonzero(surf_rock == _ROCK_SEDIMENTARY))
+        n_meta = int(np.count_nonzero(surf_rock == _ROCK_METAMORPHIC))
+        n_reg = int(np.count_nonzero(surf_rock == _ROCK_REGOLITH))
+        p50, p99, zmax = np.percentile(surface_m, [50, 99, 100])
+        _log_sim(
+            f"elevate:step {step_index + 1:02d}/{n_steps:02d}",
+            f"t={time.perf_counter() - t_step:.2f}s "
+            f"(adv={t_adv:.2f}s fluv={t_fluv:.2f}s tal={t_tal:.2f}s) | "
+            f"erode_max={erode_max:.0f}m dep_max={dep_max:.0f}m | "
+            f"z p50={p50:.0f} p99={p99:.0f} max={zmax:.0f}m | "
+            f"rock(sed/meta/reg)={n_sed}/{n_meta}/{n_reg}",
+        )
 
+    t_w0 = time.perf_counter()
     _write_geology_volume(
         geology_output_raster_path,
         geology_volume,
@@ -8355,6 +8587,11 @@ def elevate_geology(
             geology_crs,
             geology_transform,
         )
+    _log_sim(
+        "elevate:done",
+        f"write={time.perf_counter() - t_w0:.2f}s "
+        f"total={time.perf_counter() - t_elev_start:.2f}s",
+    )
 
 
 ######################################################################################################
@@ -9215,7 +9452,14 @@ def update_topography(
         nodata = dataset.nodata
     nodata_mask = None if nodata is None else base_topo == nodata
 
+    t_topo_start = time.perf_counter()
+    delta_mode = (
+        "continuous"
+        if baseline_surface_raster_path is not None
+        else "voxel"
+    )
     delta_coarse_m = (upd_elev_m - base_elev_m).astype(np.float32)
+    t_up0 = time.perf_counter()
     delta_up_m, rock_up = _upsample_geology_delta(
         delta_coarse_m,
         upd_rock,
@@ -9227,6 +9471,8 @@ def update_topography(
         resampling_method=resampling_method,
         clamp_overshoot=clamp_overshoot,
     )
+    t_up = time.perf_counter() - t_up0
+    t_mr0 = time.perf_counter()
     micro_relief_m = _synthesize_rock_micro_relief(
         delta_up_m,
         rock_up,
@@ -9243,6 +9489,7 @@ def update_topography(
         n_workers=n_workers,
         tile_size=tile_size,
     )
+    t_mr = time.perf_counter() - t_mr0
     if clamp_micro_relief_to_base:
         uplifted = delta_up_m > np.float32(0.0)
         micro_relief_m = micro_relief_m.copy()
@@ -9257,6 +9504,7 @@ def update_topography(
     if nodata_mask is not None:
         out_raster[nodata_mask] = np.int16(nodata)
 
+    t_wr0 = time.perf_counter()
     output_path = Path(output_topography_raster_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     write_kwargs: dict[str, object] = {
@@ -9272,3 +9520,16 @@ def update_topography(
         write_kwargs["nodata"] = nodata
     with rasterio.open(output_path, "w", **write_kwargs) as dataset:
         dataset.write(out_raster, 1)
+    t_wr = time.perf_counter() - t_wr0
+    valid = (
+        out_raster[~nodata_mask]
+        if nodata_mask is not None
+        else out_raster.reshape(-1)
+    )
+    q = np.percentile(valid, [0, 50, 90, 99, 100])
+    _log_sim(
+        "topo:done",
+        f"mode={delta_mode} total={time.perf_counter() - t_topo_start:.2f}s "
+        f"(upsample={t_up:.2f}s micro_relief={t_mr:.2f}s write={t_wr:.2f}s) | "
+        f"min={q[0]:.0f} p50={q[1]:.0f} p90={q[2]:.0f} p99={q[3]:.0f} max={q[4]:.0f}m",
+    )

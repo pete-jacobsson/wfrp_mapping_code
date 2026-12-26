@@ -1,3 +1,27 @@
+# 2026-12-26-004
+Antigrav
+
+Please implement the changes yourself:
+1. The four changes 
+    Fix _build_tectonic_province_field: Cap plateau height strictly below the bounding chains (e.g. 450–700 m max, clamped — never scaled to 3,000 m by sqrt(s1 * s2)), and prevent colinear/touching segments of the same arc from self-bridging into brown domes.
+    Make fluvial erosion actually carve mountains: Increase erosion_k_by_rock by ~10–30× so rivers incise 800–2,000 m valleys back into the broad ridges (creating the high-frequency crumpled alpine look + real metamorphic core exposure), and reduce sediment_deposition_frac / deposition_slope_deg so regolith stays in valley floors and basins instead of plastering the peaks.
+    Increase macro-curvature to continental scale: Push spine_macro_warp_amplitude_m (~120–180 km) and geology_domain_warp_amplitude_m (~100–150 km) so the chains bend into true geological arcs.
+    Hook up the continuous 5 km float32 baseline surface to update_topography so we inspect the true eroded continuous surface instead of 100 m voxel deltas.
+
+2. Fix the bug in: _compute_gridded_flow_accumulation
+
+3. Implement the full monitoring suite, so when we get to doing the parameter iterations we have maximum insight.
+
+
+# 2026-12-26-003
+Antigrav
+
+
+Please review the newest output of the topography simulation. We cannot see any evidence of substantial changes, as envisioned in the code changes. Before we go any further in the investigation please ensure that the correct pipeline is hooked up to the output cells of the notebook.
+
+
+
+
 # 2026-12-26-002
 Antigrav
 
