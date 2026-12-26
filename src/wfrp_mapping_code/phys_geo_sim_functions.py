@@ -108,6 +108,19 @@ def _njit_wrap256(value: int) -> int:
 
 
 @njit()
+def _njit_hash01(ix: int, iy: int, seed: int) -> float:
+    n = (
+        np.int64(ix) * np.int64(374761393)
+        + np.int64(iy) * np.int64(668265263)
+        + np.int64(seed) * np.int64(1442695041)
+    ) & np.int64(0xFFFFFFFF)
+    n = n ^ (n >> np.int64(13))
+    n = (n * np.int64(1274126177)) & np.int64(0xFFFFFFFF)
+    n = n ^ (n >> np.int64(16))
+    return float(n) / 4294967296.0
+
+
+@njit()
 def _njit_perlin_2d(
     x: float,
     y: float,
@@ -982,6 +995,33 @@ def seamount_noise(
     return np.asarray(gated, dtype=np.float32)
 
 
+_SWELL_WAVELENGTH_M = 10_000.0
+_SWELL_AMPLITUDE_M = 20.0
+_SWELL_OCTAVES = 3
+_SWELL_SEED_OFFSET = 500
+
+
+def _continental_swell_m(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+    seed: int,
+) -> NDArray[np.float32]:
+    frequency = np.float32(1.0 / _SWELL_WAVELENGTH_M)
+    total = np.zeros(x.shape, dtype=np.float32)
+    amplitude = np.float32(1.0)
+    amplitude_sum = np.float32(0.0)
+    freq = frequency
+    for octave in range(_SWELL_OCTAVES):
+        perlin = perlin_noise_2d(x * freq, y * freq, seed + octave)
+        total = (total + amplitude * perlin).astype(np.float32)
+        amplitude_sum = amplitude_sum + amplitude
+        freq = freq * np.float32(2.0)
+        amplitude = amplitude * np.float32(0.5)
+    field = (total / amplitude_sum).astype(np.float32)
+    signed = (np.float32(2.0) * field - np.float32(1.0)).astype(np.float32)
+    return (np.float32(_SWELL_AMPLITUDE_M) * signed).astype(np.float32)
+
+
 def make_ocean_floor(
     ocean_floor_raster_path: str | Path,
     ocean_floor_raster_crs: str | CRS,
@@ -1344,6 +1384,53 @@ def make_ocean_floor(
             / np.float32(blend_max - blend_min)
             * np.float32(max_amplitude)
         ).astype(np.float32)
+
+    swell_m = np.zeros((height, width), dtype=np.float32)
+
+    def _evaluate_swell_tile(
+        tile: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int, NDArray[np.float32]]:
+        row0, row1, col0, col1 = tile
+        grid_x, grid_y = _tile_coordinate_grid(
+            minx,
+            maxy,
+            ocean_floor_raster_resolution,
+            row0,
+            row1,
+            col0,
+            col1,
+        )
+        warped_x, warped_y = apply_domain_warp(
+            grid_x,
+            grid_y,
+            seed,
+            frequency=warp_frequency,
+            warp_strength=warp_strength,
+            octaves=warp_octaves,
+            lacunarity=warp_lacunarity,
+            gain=warp_gain,
+        )
+        tile_swell = _continental_swell_m(
+            warped_x,
+            warped_y,
+            seed + _SWELL_SEED_OFFSET,
+        )
+        return row0, row1, col0, col1, tile_swell
+
+    if n_workers == 1:
+        swell_results = [_evaluate_swell_tile(tile) for tile in tiles]
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            swell_results = list(executor.map(_evaluate_swell_tile, tiles))
+
+    for row0, row1, col0, col1, tile_swell in swell_results:
+        swell_m[row0:row1, col0:col1] = tile_swell
+
+    scaled = np.clip(
+        scaled + swell_m,
+        np.float32(0.0),
+        np.float32(max_amplitude),
+    ).astype(np.float32)
     raster = np.rint(scaled).astype(np.int16)
 
     output_path = Path(ocean_floor_raster_path)
@@ -6480,6 +6567,10 @@ def _apply_talus_sloughing(
 
 _D8_DROW = np.array([-1, -1, -1, 0, 0, 1, 1, 1], dtype=np.int32)
 _D8_DCOL = np.array([-1, 0, 1, -1, 1, -1, 0, 1], dtype=np.int32)
+_FLOOD_PERTURB_M = 1.0
+_FLOOD_PERTURB_SEED = 1701
+_D8_SLOPE_JITTER = 0.08
+_D8_JITTER_SEED = 2903
 _DEFAULT_EROSION_K: dict[int, float] = {
     0: 0.0,
     1: 2.5,
@@ -6767,6 +6858,16 @@ def _d8_receivers_kernel(
                     else cell_size_m
                 )
                 slope = (z_here - float(surface_m[n_row, n_col])) / dist
+                if slope > 0.0:
+                    slope = slope * (
+                        1.0
+                        + _D8_SLOPE_JITTER
+                        * (
+                            2.0
+                            * _njit_hash01(row, col, _D8_JITTER_SEED + neigh)
+                            - 1.0
+                        )
+                    )
                 n_idx = n_row * width + n_col
                 if slope > best_slope or (
                     slope == best_slope
@@ -6971,6 +7072,119 @@ def _grade_filled_pits_kernel(
         z_work_flat[idx] = np.float32(filled)
 
 
+@njit()
+def _reroute_filled_pits_kernel(
+    labels: NDArray[np.int32],
+    retained: NDArray[np.uint8],
+    n_labels: int,
+    height: int,
+    width: int,
+    drow: NDArray[np.int32],
+    dcol: NDArray[np.int32],
+    flood_dir: NDArray[np.int32],
+    flood_order: NDArray[np.int32],
+    heap_elev: NDArray[np.float32],
+    heap_idx: NDArray[np.int32],
+) -> None:
+    n_cells = height * width
+    order_count = 0
+    counts = np.zeros(max(n_labels, 1), dtype=np.int32)
+    for idx in range(n_cells):
+        label = int(labels[idx])
+        keep_open = label < 0
+        if label >= 0 and retained[label] == 1:
+            keep_open = True
+        if keep_open:
+            flood_order[order_count] = idx
+            order_count += 1
+        elif label >= 0:
+            counts[label] += 1
+    if n_labels <= 0:
+        return
+    offsets = np.zeros(n_labels + 1, dtype=np.int32)
+    running = 0
+    for lbl in range(n_labels):
+        offsets[lbl] = running
+        running += int(counts[lbl])
+    offsets[n_labels] = running
+    pit_cells = np.empty(max(running, 1), dtype=np.int32)
+    cursor = offsets[:-1].copy()
+    for idx in range(n_cells):
+        label = int(labels[idx])
+        if label < 0 or retained[label] == 1:
+            continue
+        pit_cells[int(cursor[label])] = idx
+        cursor[label] += 1
+    closed = np.zeros(n_cells, dtype=np.uint8)
+    for basin_label in range(n_labels):
+        if retained[basin_label] == 1:
+            continue
+        size = 0
+        start = int(offsets[basin_label])
+        stop = int(offsets[basin_label + 1])
+        for pit_i in range(start, stop):
+            idx = int(pit_cells[pit_i])
+            row = idx // width
+            col = idx - row * width
+            best_out = -1
+            for neigh in range(8):
+                n_row = row + int(drow[neigh])
+                n_col = col + int(dcol[neigh])
+                if n_row < 0 or n_row >= height or n_col < 0 or n_col >= width:
+                    continue
+                n_idx = n_row * width + n_col
+                if int(labels[n_idx]) == basin_label:
+                    continue
+                if best_out < 0 or n_idx < best_out:
+                    best_out = n_idx
+            if best_out < 0:
+                continue
+            closed[idx] = 1
+            flood_dir[idx] = best_out
+            priority = _FLOOD_PERTURB_M * _njit_hash01(
+                row,
+                col,
+                _FLOOD_PERTURB_SEED,
+            )
+            size = _min_heap_push(
+                heap_elev,
+                heap_idx,
+                size,
+                priority,
+                idx,
+            )
+            flood_order[order_count] = idx
+            order_count += 1
+        while size > 0:
+            size, _priority, cell = _min_heap_pop(heap_elev, heap_idx, size)
+            row = cell // width
+            col = cell - row * width
+            for neigh in range(8):
+                n_row = row + int(drow[neigh])
+                n_col = col + int(dcol[neigh])
+                if n_row < 0 or n_row >= height or n_col < 0 or n_col >= width:
+                    continue
+                n_idx = n_row * width + n_col
+                if int(labels[n_idx]) != basin_label or closed[n_idx] == 1:
+                    continue
+                closed[n_idx] = 1
+                flood_dir[n_idx] = cell
+                priority = _FLOOD_PERTURB_M * _njit_hash01(
+                    n_row,
+                    n_col,
+                    _FLOOD_PERTURB_SEED,
+                )
+                size = _min_heap_push(
+                    heap_elev,
+                    heap_idx,
+                    size,
+                    priority,
+                    n_idx,
+                )
+                flood_order[order_count] = n_idx
+                order_count += 1
+
+
 def _compute_gridded_flow_accumulation(
     surface_m: NDArray[np.float32],
     sink_mask: NDArray[np.bool_],
@@ -7173,6 +7387,20 @@ def _compute_gridded_flow_accumulation(
             )
 
     z_work_flat = z_work.reshape(-1)
+    if n_labels > 0:
+        _reroute_filled_pits_kernel(
+            labels,
+            retained,
+            n_labels,
+            height,
+            width,
+            _D8_DROW,
+            _D8_DCOL,
+            flood_dir,
+            flood_order,
+            heap_elev,
+            heap_idx,
+        )
     _grade_filled_pits_kernel(
         flood_order,
         labels,

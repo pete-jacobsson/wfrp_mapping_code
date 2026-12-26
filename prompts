@@ -1,4 +1,52 @@
+# 2026-12-26-007
+Antigrav
+
+We are happy with how an individual elevation step looks like. 
+
+We can now pivot to erosion epochs. 
+
+Under erosion epochs the elevation is stopped and the terrain is eroding.
+We will need two high-level parameters for any erosion epoch:
+* Number of steps
+* Step intensity
+
+In addition, those erosion events should take into account the following two factors:
+* The substrate
+* Local variation
+
+In general eroded deposits (Regolith) should keep eroding until buried, sedimentary deposits should also erode quite easily. On the other hand, metamorphic and magmatic deposits should be quite resistant.
+
+Local variation should simulate the fact hat the side of the mountain tha is exposed to the elments will erode differently to the side that is not covered. Here we have two options:
+1. A perlin-based temporary set of erosion provinces (higher values  = more eorision)
+2. Some kind of long-term climate simulation with random elements (and an option to set it to a particular model at some point)
+
+Lastly, buried Regolith should convert back into sedimentary rock.
+
+
+Please verify whether you agree with the positions above. If so propose relative resistance of different rock types, modelling of regolith re-working into sedimentary layers and the complexity of the climate approach to erosion modelling.
+
+
+
+
+
+# 2026-12-26-006
+GROK
+
+Re. fix 1: add the dedicated swell layer. Small hills, high frequency.
+
+Re. Fix 2: Explictly perturb as a means of directly controlling the parameters
+
+Keep fixes inside private bodies for now. 
+
+Ignore fix 4 for now. 
+
+Can you implement?
+
+
+
+
 # 2026-12-26-005
+Antigrav
 
 The newest iteration is the best so far. However, we are still facing two issues:
 1. Some river channels are still "straight" over extended stretches
