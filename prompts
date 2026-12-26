@@ -1,3 +1,46 @@
+# 2026-12-26-002
+Antigrav
+
+Please write your recommendations into the phys_sim_improvement_notes. Integrate the recommendations that are there already and propose the revised architecture pipeline (say what functions we keep, which ones do we drop).
+
+Also, if I understand correctly, doing erosion requires a sink: would our ocean polygon do? 
+Will we also need eosion channel and rivers? Provide pros/cons at this stage.
+We do have the base topography provided by the initial modelling of the ocean floor to give us the relief, we can habve big lakes in there if any basinb is cut off.
+
+Inlcuding a small ASCII graphic of the pipeline would be nice as well.
+
+
+
+
+# 2026-12-26-001
+Antigrav
+
+
+While the iterative tuning brough some improvements, I feel we are still quite somke distance off our mountain ranges resembling the ones we know from topographic maps.
+The canonical spines are still too dominant, the secondary nappes do feel a little too close to the main mountain ranges, which in turn are on the narrow side right now.
+
+The nappes themselves are too smooth. I also feel that we lack uplift provinces between the chains (such as Anatolia etc.).
+Also, the straight line aspect of the canonical spines preserved too well, so we still fail to get the "waviness" of the actual mountains.
+
+On a finer level the mountain structure has a too low frequency. At comparative levels young nmountains (Alps, Himalayas) have an almost crumpled structure with occasinal dominant passes.
+
+First step back and assess whether we can get the basic structure right with out approach at all.
+Second, assess whether we need to add erosion first, so we can better see the topological end picture, before tuning the mountains underneath.
+Third, if we keep to our structure, how much of the fixes lie with evolving the spine network (e.g. using the current skeleton as a basis for a cellular automata structure followed by Perlin noise warping) and how much of it lies in how we do the uplift.
+
+
+
+
+# 2026-12-25-015
+Antigrav
+
+OK, please run 15 iterations of calibration improvement focused on imrpoving the elevation profile (we want it to look more and more like actual mountain chains).
+
+Make parameter adjustments straight into the notebooks. Unless you think it necessary focus on re-running the uplift and the topography update, not re-drawing spines.
+Use Neon on medium inference to identify changes that need to be made and helium for making changes to the notebooks, writes and triggering actions.
+
+If you come across blockers that emerge from the code itself, record them in agent_exchange_notes/phys_sim_improvement_notes.md
+
 
 # 2026-12-25-014
 Antigrav

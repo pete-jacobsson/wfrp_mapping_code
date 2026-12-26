@@ -1,0 +1,7353 @@
+"""Physical geography simulation functions for the WFRP mapping pipeline."""
+
+### IMPORTS ###
+import itertools
+import math
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Literal, cast
+
+import geopandas as gpd  # type: ignore[import-untyped]
+import numba
+import numpy as np
+import pandas as pd  # type: ignore[import-untyped]
+import rasterio  # type: ignore[import-untyped]
+from geopandas import GeoDataFrame
+from numba import njit, prange
+from numpy.typing import NDArray
+from pyproj import CRS
+from rasterio.transform import from_origin  # type: ignore[import-untyped]
+from rasterio.warp import Resampling, reproject  # type: ignore[import-untyped]
+from shapely.geometry import LineString, Point  # type: ignore[import-untyped]
+from shapely.geometry.base import BaseGeometry  # type: ignore[import-untyped]
+from shapely.ops import unary_union  # type: ignore[import-untyped]
+from shapely.strtree import STRtree  # type: ignore[import-untyped]
+
+#### CONSTANTS & utilities ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+_PERM_CACHE: dict[int, NDArray[np.int32]] = {}
+_GRAD2: NDArray[np.float32] = np.array(
+    [
+        [1.0, 0.0],
+        [-1.0, 0.0],
+        [0.0, 1.0],
+        [0.0, -1.0],
+        [0.70710677, 0.70710677],
+        [-0.70710677, 0.70710677],
+        [0.70710677, -0.70710677],
+        [-0.70710677, -0.70710677],
+    ],
+    dtype=np.float32,
+)
+_SQRT2 = np.float32(math.sqrt(2.0))
+_WORLEY_MODES = frozenset({"f1", "f2", "f2_minus_f1"})
+_TRENCH_METHODS = frozenset({"inverted_ridged", "worley"})
+_SEAMOUNT_METHODS = frozenset({"billow", "worley"})
+
+
+def _check_xy_shape(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+) -> None:
+    if x.ndim != 2 or y.ndim != 2 or x.shape != y.shape:
+        raise ValueError("x and y must have the same 2D shape")
+
+
+def _permutation_table(seed: int) -> NDArray[np.int32]:
+    cached = _PERM_CACHE.get(seed)
+    if cached is not None:
+        return cached
+    rng = np.random.default_rng(seed)
+    table = np.arange(256, dtype=np.int32)
+    rng.shuffle(table)
+    doubled = np.concatenate([table, table])
+    _PERM_CACHE[seed] = doubled
+    return doubled
+
+
+def _fade(t: NDArray[np.float32]) -> NDArray[np.float32]:
+    faded = t * t * t * (
+        t * (t * np.float32(6.0) - np.float32(15.0)) + np.float32(10.0)
+    )
+    return np.asarray(faded, dtype=np.float32)
+
+
+def _lerp(
+    a: NDArray[np.float32],
+    b: NDArray[np.float32],
+    t: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    return (a + t * (b - a)).astype(np.float32)
+
+
+def _hash_u32(
+    ix: NDArray[np.int32],
+    iy: NDArray[np.int32],
+    seed: int,
+) -> NDArray[np.uint32]:
+    n = (
+        ix.astype(np.int64) * 374761393
+        + iy.astype(np.int64) * 668265263
+        + np.int64(seed) * 1442695041
+    ) & np.int64(0xFFFFFFFF)
+    n = np.asarray(n, dtype=np.uint32)
+    n = n ^ (n >> np.uint32(13))
+    n = n * np.uint32(1274126177)
+    n = n ^ (n >> np.uint32(16))
+    return np.asarray(n, dtype=np.uint32)
+
+
+def _cell_feature_points(
+    ix: NDArray[np.int32],
+    iy: NDArray[np.int32],
+    seed: int,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    hx = _hash_u32(ix, iy, seed)
+    hy = _hash_u32(ix, iy, seed + 1013904223)
+    scale = np.float32(1.0 / 4294967296.0)
+    px = ix.astype(np.float32) + hx.astype(np.float32) * scale
+    py = iy.astype(np.float32) + hy.astype(np.float32) * scale
+    return px, py
+
+
+def _fbm_perlin(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+    seed: int,
+    frequency: float,
+    octaves: int,
+    lacunarity: float,
+    gain: float,
+) -> NDArray[np.float32]:
+    total = np.zeros(x.shape, dtype=np.float32)
+    amplitude = np.float32(1.0)
+    amplitude_sum = np.float32(0.0)
+    freq = np.float32(frequency)
+    for _octave in range(octaves):
+        total = total + amplitude * perlin_noise_2d(
+            x * freq,
+            y * freq,
+            seed,
+        )
+        amplitude_sum = amplitude_sum + amplitude
+        freq = freq * np.float32(lacunarity)
+        amplitude = amplitude * np.float32(gain)
+    return (total / amplitude_sum).astype(np.float32)
+
+
+def _hybrid_bounds(offset: float, gain: float, octaves: int) -> tuple[float, float]:
+    def _run(perlin_value: float) -> float:
+        signal = perlin_value + offset
+        result = signal
+        weight = signal
+        for octave in range(1, octaves):
+            weight = min(weight, 1.0)
+            signal = (perlin_value + offset) * (gain**octave)
+            result = result + weight * signal
+            weight = weight * signal
+        return result
+
+    return _run(0.0), _run(1.0)
+
+
+def _smoothstep(
+    edge0: float,
+    edge1: float,
+    values: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    if edge1 <= edge0:
+        return (values > np.float32(edge0)).astype(np.float32)
+    t = np.clip(
+        (values - np.float32(edge0)) / np.float32(edge1 - edge0),
+        np.float32(0.0),
+        np.float32(1.0),
+    )
+    faded = t * t * (np.float32(3.0) - np.float32(2.0) * t)
+    return np.asarray(faded, dtype=np.float32)
+
+
+def _tile_coordinate_grid(
+    minx: float,
+    maxy: float,
+    resolution: float,
+    row0: int,
+    row1: int,
+    col0: int,
+    col1: int,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    cols = np.arange(col0, col1, dtype=np.float32)
+    rows = np.arange(row0, row1, dtype=np.float32)
+    xs = np.float32(minx) + (cols + np.float32(0.5)) * np.float32(resolution)
+    ys = np.float32(maxy) - (rows + np.float32(0.5)) * np.float32(resolution)
+    grid_x, grid_y = np.meshgrid(xs, ys)
+    return grid_x.astype(np.float32), grid_y.astype(np.float32)
+
+
+
+#### Base topography (ancient seafloor) ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+def perlin_noise_2d(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+    seed: int,
+) -> NDArray[np.float32]:
+    """
+    Evaluate single-octave 2D Perlin gradient noise on a 2D coordinate grid.
+
+    Uses a deterministic permutation table derived from `seed` to assign
+    pseudo-random unit gradients to integer lattice points and smoothly
+    interpolates dot products across each cell with a quintic fade curve.
+    The signed gradient field is remapped onto a positive scale with
+    `(n + 1) / 2` and clipped to `[0.0, 1.0]` so callers receive values in
+    that closed interval.
+
+    REFERENCES:
+        - Perlin noise: https://en.wikipedia.org/wiki/Perlin_noise
+        - Improved Perlin Noise (Ken Perlin, 2002):
+          https://mrl.cs.nyu.edu/~perlin/paper445.pdf
+
+    ARGS:
+        x (NDArray[np.float32]): 2D array of x-coordinates in noise space.
+        y (NDArray[np.float32]): 2D array of y-coordinates in noise space,
+            matching the shape of `x`.
+        seed (int): Random seed for reproducible gradient permutation.
+
+    RETURNS:
+        NDArray[np.float32]: 2D array of noise values in `[0.0, 1.0]` with the
+            same shape as `x` and `y`. Output is coordinate-pure and
+            tile-invariant (safe for parallel tiled calls).
+
+    RAISES:
+        ValueError: If `x` and `y` do not have the same 2D shape.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    _check_xy_shape(x, y)
+    perm = _permutation_table(seed)
+
+    x0 = np.floor(x).astype(np.int32)
+    y0 = np.floor(y).astype(np.int32)
+    xf = (x - x0.astype(np.float32)).astype(np.float32)
+    yf = (y - y0.astype(np.float32)).astype(np.float32)
+    u = _fade(xf)
+    v = _fade(yf)
+
+    ix = np.mod(x0, 256)
+    iy = np.mod(y0, 256)
+    ix1 = np.mod(x0 + 1, 256)
+    iy1 = np.mod(y0 + 1, 256)
+
+    def _corner_dot(
+        lattice_x: NDArray[np.int32],
+        lattice_y: NDArray[np.int32],
+        dx: NDArray[np.float32],
+        dy: NDArray[np.float32],
+    ) -> NDArray[np.float32]:
+        hashed = perm[perm[lattice_x] + lattice_y]
+        gradients = _GRAD2[hashed % 8]
+        dotted = gradients[..., 0] * dx + gradients[..., 1] * dy
+        return np.asarray(dotted, dtype=np.float32)
+
+    n00 = _corner_dot(ix, iy, xf, yf)
+    n10 = _corner_dot(ix1, iy, xf - np.float32(1.0), yf)
+    n01 = _corner_dot(ix, iy1, xf, yf - np.float32(1.0))
+    n11 = _corner_dot(ix1, iy1, xf - np.float32(1.0), yf - np.float32(1.0))
+    signed = _lerp(_lerp(n00, n10, u), _lerp(n01, n11, u), v)
+    positive = (signed + np.float32(1.0)) / np.float32(2.0)
+    return np.clip(positive, np.float32(0.0), np.float32(1.0)).astype(np.float32)
+
+
+def worley_noise_2d(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+    seed: int,
+    distance_mode: Literal["f1", "f2", "f2_minus_f1"] = "f2_minus_f1",
+) -> NDArray[np.float32]:
+    """
+    Evaluate 2D Worley (cellular / Voronoi) noise on a 2D coordinate grid.
+
+    Places one deterministic feature point in each unit grid cell using a
+    hash of `seed` and the integer cell coordinates. Distances are Euclidean.
+    Each sample inspects the 3×3 neighbourhood of cells around its containing
+    cell, which is sufficient for `f1` and `f2` with one point per cell.
+    Returned values are raw, un-normalized distances. The `f2_minus_f1`
+    metric highlights cell boundaries, making it useful for tectonic trench
+    networks.
+
+    REFERENCES:
+        - Worley noise: https://en.wikipedia.org/wiki/Worley_noise
+        - Voronoi diagram: https://en.wikipedia.org/wiki/Voronoi_diagram
+
+    ARGS:
+        x (NDArray[np.float32]): 2D array of x-coordinates in noise space.
+        y (NDArray[np.float32]): 2D array of y-coordinates in noise space,
+            matching the shape of `x`.
+        seed (int): Random seed for reproducible feature point placement.
+        distance_mode (Literal["f1", "f2", "f2_minus_f1"]): Distance metric to
+            return: nearest point (`"f1"`), second-nearest (`"f2"`), or cell
+            edge distance (`"f2_minus_f1"`). Defaults to `"f2_minus_f1"`.
+
+    RETURNS:
+        NDArray[np.float32]: 2D array of non-negative distance values with the
+            same shape as `x` and `y`. Output is coordinate-pure and
+            tile-invariant (safe for parallel tiled calls).
+
+    RAISES:
+        ValueError: If `x` and `y` do not have the same 2D shape, or if
+            `distance_mode` is not one of the supported modes.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    _check_xy_shape(x, y)
+    if distance_mode not in _WORLEY_MODES:
+        raise ValueError("distance_mode is not one of the supported modes")
+
+    cell_x = np.floor(x).astype(np.int32)
+    cell_y = np.floor(y).astype(np.int32)
+    f1 = np.full(x.shape, np.float32(np.inf), dtype=np.float32)
+    f2 = np.full(x.shape, np.float32(np.inf), dtype=np.float32)
+
+    for offset_y in (-1, 0, 1):
+        for offset_x in (-1, 0, 1):
+            px, py = _cell_feature_points(
+                cell_x + offset_x,
+                cell_y + offset_y,
+                seed,
+            )
+            dist = np.hypot(x - px, y - py).astype(np.float32)
+            closer = dist < f1
+            f2 = np.where(closer, f1, np.minimum(f2, dist)).astype(np.float32)
+            f1 = np.where(closer, dist, f1).astype(np.float32)
+
+    if distance_mode == "f1":
+        return f1
+    if distance_mode == "f2":
+        return f2
+    return (f2 - f1).astype(np.float32)
+
+
+def apply_domain_warp(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+    seed: int,
+    frequency: float = 0.0001,
+    warp_strength: float = 5000.0,
+    octaves: int = 2,
+    lacunarity: float = 2.0,
+    gain: float = 0.5,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """
+    Apply low-frequency Perlin domain warping to a 2D coordinate grid.
+
+    Builds two decorrelated fBm fields from positive `[0.0, 1.0]` Perlin
+    octaves: the x-offset field uses `seed`, and the y-offset field uses
+    `seed + 1`. Each fBm sums `octaves` Perlin samples with frequency
+    multiplied by `lacunarity` and amplitude multiplied by `gain` after each
+    octave, then divides by the sum of octave amplitudes so the field stays
+    in `[0.0, 1.0]`. Each field is remapped to a signed displacement with
+    `2 * fbm - 1` and scaled by `warp_strength`. `warp_strength` is a
+    per-axis maximum: `|dx|` and `|dy|` are each at most `warp_strength`.
+    The signed offsets are added to `(x, y)` so downstream ridges, trenches,
+    and basins curve into organic, sinuous tectonic arcs.
+
+    REFERENCES:
+        - Domain warping (Inigo Quilez): https://iquilezles.org/articles/warp/
+        - Perlin noise: https://en.wikipedia.org/wiki/Perlin_noise
+
+    ARGS:
+        x (NDArray[np.float32]): 2D array of world x-coordinates.
+        y (NDArray[np.float32]): 2D array of world y-coordinates, matching the
+            shape of `x`.
+        seed (int): Random seed for reproducible warp fields.
+        frequency (float): Base spatial frequency of the warp noise (cycles per
+            coordinate unit). Defaults to `0.0001`.
+        warp_strength (float): Per-axis maximum coordinate displacement in
+            coordinate units (e.g., meters). Defaults to `5000.0`.
+        octaves (int): Number of Perlin octaves summed for the warp field.
+            Defaults to `2`.
+        lacunarity (float): Frequency multiplier between successive octaves.
+            Defaults to `2.0`.
+        gain (float): Amplitude multiplier (persistence) between successive
+            octaves. Defaults to `0.5`.
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.float32]]: A `(warped_x, warped_y)`
+            pair of 2D coordinate arrays with the same shape as `x` and `y`.
+            Output is coordinate-pure and tile-invariant (safe for parallel
+            tiled calls).
+
+    RAISES:
+        ValueError: If `x` and `y` shapes mismatch, `frequency <= 0`,
+            `warp_strength < 0`, or `octaves < 1`.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    if x.shape != y.shape:
+        raise ValueError("x and y shapes mismatch")
+    _check_xy_shape(x, y)
+    if frequency <= 0:
+        raise ValueError("frequency must be > 0")
+    if warp_strength < 0:
+        raise ValueError("warp_strength must be >= 0")
+    if octaves < 1:
+        raise ValueError("octaves must be >= 1")
+
+    fbm_x = _fbm_perlin(x, y, seed, frequency, octaves, lacunarity, gain)
+    fbm_y = _fbm_perlin(x, y, seed + 1, frequency, octaves, lacunarity, gain)
+    dx = (np.float32(2.0) * fbm_x - np.float32(1.0)) * np.float32(warp_strength)
+    dy = (np.float32(2.0) * fbm_y - np.float32(1.0)) * np.float32(warp_strength)
+    return (x + dx).astype(np.float32), (y + dy).astype(np.float32)
+
+
+def perlin_hybrid_multifractal(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+    seed: int,
+    frequency: float = 0.0002,
+    octaves: int = 6,
+    lacunarity: float = 2.0,
+    gain: float = 0.5,
+    offset: float = 0.7,
+) -> NDArray[np.float32]:
+    """
+    Generate base ocean floor topography using a Perlin hybrid multifractal.
+
+    Combines additive and multiplicative octave weighting (Musgrave's hybrid
+    multifractal) so low-lying abyssal plains stay relatively smooth while
+    higher-relief regions accumulate sharper, rougher detail across octaves.
+    Each octave is taken from positive `[0.0, 1.0]` Perlin noise. Octave `i`
+    uses seed `seed + i`, frequency `frequency * lacunarity**i`, and
+    amplitude `gain**i`.
+
+    Recurrence:
+        signal_0 = perlin_0 + offset
+        result = signal_0
+        weight = signal_0
+        for i >= 1:
+            weight = min(weight, 1.0)
+            signal_i = (perlin_i + offset) * gain**i
+            result = result + weight * signal_i
+            weight = weight * signal_i
+
+    The result is scaled into `[0.0, 1.0]` with fixed analytical bounds
+    derived from `offset`, `gain`, and `octaves`, never from array
+    `min`/`max`.
+
+    REFERENCES:
+        - Multifractal system: https://en.wikipedia.org/wiki/Multifractal_system
+        - Fractional Brownian motion:
+          https://en.wikipedia.org/wiki/Fractional_Brownian_motion
+        - Fractal landscape: https://en.wikipedia.org/wiki/Fractal_landscape
+
+    ARGS:
+        x (NDArray[np.float32]): 2D array of (typically warped) x-coordinates.
+        y (NDArray[np.float32]): 2D array of (typically warped) y-coordinates,
+            matching the shape of `x`.
+        seed (int): Random seed for reproducible octave generation.
+        frequency (float): Base spatial frequency of the first octave. Defaults
+            to `0.0002`.
+        octaves (int): Number of fractal octaves to combine. Defaults to `6`.
+        lacunarity (float): Frequency multiplier per octave. Defaults to `2.0`.
+        gain (float): Amplitude decay factor per octave. Defaults to `0.5`.
+        offset (float): Vertical shift added to each octave before weighting,
+            controlling the smoothness contrast between plains and rough areas.
+            Defaults to `0.7`.
+
+    RETURNS:
+        NDArray[np.float32]: 2D array of analytically bounded base topography
+            values in `[0.0, 1.0]` with the same shape as `x` and
+            `y`. Must use analytical scaling (never array `min`/`max`) so
+            parallel tiled evaluation stays seamless and tile-invariant.
+
+    RAISES:
+        ValueError: If `x` and `y` shapes mismatch, `frequency <= 0`, or
+            `octaves < 1`.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    if x.shape != y.shape:
+        raise ValueError("x and y shapes mismatch")
+    _check_xy_shape(x, y)
+    if frequency <= 0:
+        raise ValueError("frequency must be > 0")
+    if octaves < 1:
+        raise ValueError("octaves must be >= 1")
+
+    freq = np.float32(frequency)
+    perlin_0 = perlin_noise_2d(x * freq, y * freq, seed)
+    signal = perlin_0 + np.float32(offset)
+    result = signal.astype(np.float32)
+    weight = signal.astype(np.float32)
+    for octave in range(1, octaves):
+        weight = np.minimum(weight, np.float32(1.0)).astype(np.float32)
+        freq = freq * np.float32(lacunarity)
+        perlin_i = perlin_noise_2d(x * freq, y * freq, seed + octave)
+        signal = (perlin_i + np.float32(offset)) * np.float32(gain**octave)
+        result = (result + weight * signal).astype(np.float32)
+        weight = (weight * signal).astype(np.float32)
+
+    low, high = _hybrid_bounds(offset, gain, octaves)
+    if high == low:
+        return np.zeros(x.shape, dtype=np.float32)
+    scaled = (result - np.float32(low)) / np.float32(high - low)
+    return np.clip(scaled, np.float32(0.0), np.float32(1.0)).astype(np.float32)
+
+
+def ridged_multifractal(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+    seed: int,
+    frequency: float = 0.0003,
+    octaves: int = 5,
+    lacunarity: float = 2.0,
+    gain: float = 0.5,
+    sharpness: float = 2.0,
+) -> NDArray[np.float32]:
+    """
+    Generate sharp, branching mid-ocean ridges via ridged multifractal noise.
+
+    Transforms each positive `[0.0, 1.0]` Perlin octave using
+    `(1 - |2*noise - 1|)^sharpness` to fold mid-scale crossings into narrow
+    crests, weighting finer octaves by the previous octave's signal so detail
+    concentrates along ridge spines. Octave `i` uses seed `seed + i` and
+    frequency `frequency * lacunarity**i`.
+
+    Recurrence:
+        signal_i = (1 - |2*perlin_i - 1|)^sharpness
+        weight_0 = 1.0
+        result = signal_0
+        weight = signal_0
+        for i >= 1:
+            weight = clip(weight * gain, 0.0, 1.0)
+            signal_i = signal_i * weight
+            result = result + signal_i
+
+    The result is divided by `octaves` so the analytically bounded output
+    lies in `[0.0, 1.0]`. Array `min`/`max` is never used.
+
+    REFERENCES:
+        - Fractal landscape: https://en.wikipedia.org/wiki/Fractal_landscape
+        - Perlin noise: https://en.wikipedia.org/wiki/Perlin_noise
+        - Mid-ocean ridge: https://en.wikipedia.org/wiki/Mid-ocean_ridge
+
+    ARGS:
+        x (NDArray[np.float32]): 2D array of (typically warped) x-coordinates.
+        y (NDArray[np.float32]): 2D array of (typically warped) y-coordinates,
+            matching the shape of `x`.
+        seed (int): Random seed for reproducible ridge generation.
+        frequency (float): Base spatial frequency of the ridge network.
+            Defaults to `0.0003`.
+        octaves (int): Number of ridged octaves to combine. Defaults to `5`.
+        lacunarity (float): Frequency multiplier per octave. Defaults to `2.0`.
+        gain (float): Feedback weight controlling how strongly ridge crests
+            amplify subsequent octaves. Defaults to `0.5`.
+        sharpness (float): Exponent applied to `(1 - |2*noise - 1|)` to
+            sharpen ridge crests. Defaults to `2.0`.
+
+    RETURNS:
+        NDArray[np.float32]: 2D array of analytically bounded ridge elevation
+            values in `[0.0, 1.0]` with the same shape as `x` and `y`. Must use
+            analytical scaling (never array `min`/`max`) so parallel tiled
+            evaluation stays seamless and tile-invariant.
+
+    RAISES:
+        ValueError: If `x` and `y` shapes mismatch, `frequency <= 0`,
+            `octaves < 1`, or `sharpness <= 0`.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    if x.shape != y.shape:
+        raise ValueError("x and y shapes mismatch")
+    _check_xy_shape(x, y)
+    if frequency <= 0:
+        raise ValueError("frequency must be > 0")
+    if octaves < 1:
+        raise ValueError("octaves must be >= 1")
+    if sharpness <= 0:
+        raise ValueError("sharpness must be > 0")
+
+    freq = np.float32(frequency)
+    perlin_0 = perlin_noise_2d(x * freq, y * freq, seed)
+    signal = np.power(
+        np.float32(1.0) - np.abs(np.float32(2.0) * perlin_0 - np.float32(1.0)),
+        np.float32(sharpness),
+    ).astype(np.float32)
+    result = signal
+    weight = signal
+    for octave in range(1, octaves):
+        weight = np.clip(
+            weight * np.float32(gain),
+            np.float32(0.0),
+            np.float32(1.0),
+        ).astype(np.float32)
+        freq = freq * np.float32(lacunarity)
+        perlin_i = perlin_noise_2d(x * freq, y * freq, seed + octave)
+        signal = np.power(
+            np.float32(1.0) - np.abs(np.float32(2.0) * perlin_i - np.float32(1.0)),
+            np.float32(sharpness),
+        ).astype(np.float32)
+        signal = (signal * weight).astype(np.float32)
+        result = (result + signal).astype(np.float32)
+        weight = signal
+    return (result / np.float32(octaves)).astype(np.float32)
+
+
+def trench_noise(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+    seed: int,
+    frequency: float = 0.00015,
+    octaves: int = 3,
+    lacunarity: float = 2.0,
+    gain: float = 0.5,
+    sharpness: float = 3.0,
+    method: Literal["inverted_ridged", "worley"] = "inverted_ridged",
+) -> NDArray[np.float32]:
+    """
+    Generate narrow, deep oceanic trench depressions along plate-like bands.
+
+    Produces positive trench-depth values representing subduction trenches.
+    Larger values mark deeper trench axes. Both methods scale coordinates by
+    `frequency` and apply `sharpness` so the trench profile stays narrow.
+
+    `"inverted_ridged"`: sums `octaves` inverted ridged Perlin octaves.
+    Octave `i` uses seed `seed + i`, frequency
+    `frequency * lacunarity**i`, and amplitude `gain**i`. Each octave is
+    `(1 - |2*perlin - 1|)^sharpness`. The weighted sum is divided by the sum
+    of octave amplitudes so the result lies in `[0.0, 1.0]`.
+
+    `"worley"`: evaluates `worley_noise_2d` in `"f2_minus_f1"` mode on
+    coordinates scaled by `frequency`. `octaves`, `lacunarity`, and `gain`
+    are unused. Raw `F2 - F1` is scaled by the analytical bound `sqrt(2)`
+    for one point per unit cell, clipped to `[0.0, 1.0]`, inverted, and
+    raised to `sharpness`:
+        depth = (1 - clip((F2 - F1) / sqrt(2), 0, 1))^sharpness
+    Cell boundaries therefore become the deep trench axes.
+
+    REFERENCES:
+        - Oceanic trench: https://en.wikipedia.org/wiki/Oceanic_trench
+        - Worley noise: https://en.wikipedia.org/wiki/Worley_noise
+        - Fractal landscape: https://en.wikipedia.org/wiki/Fractal_landscape
+
+    ARGS:
+        x (NDArray[np.float32]): 2D array of (typically warped) x-coordinates.
+        y (NDArray[np.float32]): 2D array of (typically warped) y-coordinates,
+            matching the shape of `x`.
+        seed (int): Random seed for reproducible trench placement.
+        frequency (float): Base spatial frequency of the trench bands. Defaults
+            to `0.00015`.
+        octaves (int): Number of octaves used when `method="inverted_ridged"`.
+            Defaults to `3`.
+        lacunarity (float): Frequency multiplier per octave. Defaults to `2.0`.
+        gain (float): Amplitude multiplier per octave. Defaults to `0.5`.
+        sharpness (float): Exponent controlling how narrow and steep the trench
+            profiles are. Defaults to `3.0`.
+        method (Literal["inverted_ridged", "worley"]): Algorithm used to carve
+            trenches (`"inverted_ridged"` or `"worley"`). Defaults to
+            `"inverted_ridged"`.
+
+    RETURNS:
+        NDArray[np.float32]: 2D array of analytically bounded trench depth
+            values in `[0.0, 1.0]` with the same shape as `x` and `y`. Must
+            use analytical scaling (never array `min`/`max`) so parallel tiled
+            evaluation stays seamless and tile-invariant.
+
+    RAISES:
+        ValueError: If `x` and `y` shapes mismatch, `frequency <= 0`,
+            `octaves < 1`, `sharpness <= 0`, or `method` is invalid.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    if x.shape != y.shape:
+        raise ValueError("x and y shapes mismatch")
+    _check_xy_shape(x, y)
+    if frequency <= 0:
+        raise ValueError("frequency must be > 0")
+    if octaves < 1:
+        raise ValueError("octaves must be >= 1")
+    if sharpness <= 0:
+        raise ValueError("sharpness must be > 0")
+    if method not in _TRENCH_METHODS:
+        raise ValueError("method is invalid")
+
+    if method == "worley":
+        f2_minus_f1 = worley_noise_2d(
+            x * np.float32(frequency),
+            y * np.float32(frequency),
+            seed,
+            "f2_minus_f1",
+        )
+        scaled = np.clip(
+            f2_minus_f1 / _SQRT2,
+            np.float32(0.0),
+            np.float32(1.0),
+        )
+        depth = np.power(np.float32(1.0) - scaled, np.float32(sharpness))
+        return np.asarray(depth, dtype=np.float32)
+
+    total = np.zeros(x.shape, dtype=np.float32)
+    amplitude = np.float32(1.0)
+    amplitude_sum = np.float32(0.0)
+    freq = np.float32(frequency)
+    for octave in range(octaves):
+        perlin = perlin_noise_2d(x * freq, y * freq, seed + octave)
+        ridge = np.power(
+            np.float32(1.0) - np.abs(np.float32(2.0) * perlin - np.float32(1.0)),
+            np.float32(sharpness),
+        ).astype(np.float32)
+        total = (total + amplitude * ridge).astype(np.float32)
+        amplitude_sum = amplitude_sum + amplitude
+        freq = freq * np.float32(lacunarity)
+        amplitude = amplitude * np.float32(gain)
+    return (total / amplitude_sum).astype(np.float32)
+
+
+def seamount_noise(
+    x: NDArray[np.float32],
+    y: NDArray[np.float32],
+    seed: int,
+    frequency: float = 0.001,
+    mask_frequency: float = 0.0002,
+    mask_threshold: float = 0.4,
+    octaves: int = 3,
+    lacunarity: float = 2.0,
+    gain: float = 0.5,
+    method: Literal["billow", "worley"] = "billow",
+) -> NDArray[np.float32]:
+    """
+    Generate localized volcanic seamounts and abyssal hills with a cluster mask.
+
+    Generates high-frequency mounds, then gates them with a low-frequency
+    Perlin mask so seamounts appear in natural chains and volcanic provinces
+    rather than uniformly across the seafloor. Callers typically pass warped
+    coordinates so the provinces follow the same curved fabric as ridges and
+    trenches.
+
+    `"billow"`: sums `octaves` billow Perlin octaves of `|2*perlin - 1|`.
+    Octave `i` uses seed `seed + i`, frequency
+    `frequency * lacunarity**i`, and amplitude `gain**i`. The weighted sum
+    is divided by the sum of octave amplitudes so the mound field lies in
+    `[0.0, 1.0]`.
+
+    `"worley"`: evaluates `worley_noise_2d` in `"f1"` mode on coordinates
+    scaled by `frequency`, using `seed`. `octaves`, `lacunarity`, and `gain`
+    are unused. Peaks sit on feature points:
+        mounds = 1 - clip(f1 / sqrt(2), 0, 1)
+
+    Mask: one Perlin octave at `mask_frequency` with seed `seed + 1000`,
+    already on `[0.0, 1.0]`. Seamount amplitude is multiplied by a
+    smoothstep fade from `0` at `mask_threshold` to `1` at
+    `mask_threshold + 0.1` (clamped so the fade end never exceeds `1.0`).
+    Values at or below `mask_threshold` are fully suppressed.
+
+    REFERENCES:
+        - Seamount: https://en.wikipedia.org/wiki/Seamount
+        - Abyssal hill: https://en.wikipedia.org/wiki/Abyssal_hill
+        - Perlin noise: https://en.wikipedia.org/wiki/Perlin_noise
+        - Worley noise: https://en.wikipedia.org/wiki/Worley_noise
+
+    ARGS:
+        x (NDArray[np.float32]): 2D array of (typically warped) x-coordinates.
+        y (NDArray[np.float32]): 2D array of (typically warped) y-coordinates,
+            matching the shape of `x`.
+        seed (int): Random seed for reproducible seamount and mask fields.
+        frequency (float): Spatial frequency of individual seamounts/hills.
+            Defaults to `0.001`.
+        mask_frequency (float): Low spatial frequency of the clustering mask.
+            Defaults to `0.0002`.
+        mask_threshold (float): Threshold in `[0.0, 1.0]` below which the mask
+            suppresses seamount amplitudes. Defaults to `0.4`.
+        octaves (int): Number of octaves for billow noise when
+            `method="billow"`. Defaults to `3`.
+        lacunarity (float): Frequency multiplier per octave. Defaults to `2.0`.
+        gain (float): Amplitude multiplier per octave. Defaults to `0.5`.
+        method (Literal["billow", "worley"]): Seamount profile generator
+            (`"billow"` or `"worley"`). Defaults to `"billow"`.
+
+    RETURNS:
+        NDArray[np.float32]: 2D array of analytically bounded seamount
+            elevation values in `[0.0, 1.0]` with the same shape as `x` and
+            `y`. Must use analytical scaling (never array `min`/`max`) so
+            parallel tiled evaluation stays seamless and tile-invariant.
+
+    RAISES:
+        ValueError: If `x` and `y` shapes mismatch, frequencies `<= 0`,
+            `mask_threshold` is outside `[0.0, 1.0]`, `octaves < 1`, or
+            `method` is invalid.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    if x.shape != y.shape:
+        raise ValueError("x and y shapes mismatch")
+    _check_xy_shape(x, y)
+    if frequency <= 0 or mask_frequency <= 0:
+        raise ValueError("frequencies must be > 0")
+    if mask_threshold < 0.0 or mask_threshold > 1.0:
+        raise ValueError("mask_threshold must be in [0.0, 1.0]")
+    if octaves < 1:
+        raise ValueError("octaves must be >= 1")
+    if method not in _SEAMOUNT_METHODS:
+        raise ValueError("method is invalid")
+
+    if method == "worley":
+        f1 = worley_noise_2d(
+            x * np.float32(frequency),
+            y * np.float32(frequency),
+            seed,
+            "f1",
+        )
+        mounds = np.float32(1.0) - np.clip(
+            f1 / _SQRT2,
+            np.float32(0.0),
+            np.float32(1.0),
+        )
+        mounds = mounds.astype(np.float32)
+    else:
+        total = np.zeros(x.shape, dtype=np.float32)
+        amplitude = np.float32(1.0)
+        amplitude_sum = np.float32(0.0)
+        freq = np.float32(frequency)
+        for octave in range(octaves):
+            perlin = perlin_noise_2d(x * freq, y * freq, seed + octave)
+            billow = np.abs(np.float32(2.0) * perlin - np.float32(1.0))
+            total = (total + amplitude * billow).astype(np.float32)
+            amplitude_sum = amplitude_sum + amplitude
+            freq = freq * np.float32(lacunarity)
+            amplitude = amplitude * np.float32(gain)
+        mounds = (total / amplitude_sum).astype(np.float32)
+
+    mask = perlin_noise_2d(
+        x * np.float32(mask_frequency),
+        y * np.float32(mask_frequency),
+        seed + 1000,
+    )
+    fade_end = min(mask_threshold + 0.1, 1.0)
+    gate = _smoothstep(mask_threshold, fade_end, mask)
+    gated = np.clip(mounds * gate, np.float32(0.0), np.float32(1.0))
+    return np.asarray(gated, dtype=np.float32)
+
+
+def make_ocean_floor(
+    ocean_floor_raster_path: str | Path,
+    ocean_floor_raster_crs: str | CRS,
+    ocean_floor_raster_resolution: float,
+    ocean_floor_raster_bbox: tuple[float, float, float, float],
+    seed: int,
+    max_amplitude: float,
+    warp_frequency: float = 0.0001,
+    warp_strength: float = 5000.0,
+    warp_octaves: int = 2,
+    warp_lacunarity: float = 2.0,
+    warp_gain: float = 0.5,
+    base_frequency: float = 0.0002,
+    base_octaves: int = 6,
+    base_lacunarity: float = 2.0,
+    base_gain: float = 0.5,
+    base_offset: float = 0.7,
+    base_weight: float = 1.0,
+    ridge_frequency: float = 0.0003,
+    ridge_octaves: int = 5,
+    ridge_lacunarity: float = 2.0,
+    ridge_gain: float = 0.5,
+    ridge_sharpness: float = 2.0,
+    ridge_weight: float = 0.45,
+    trench_frequency: float = 0.00015,
+    trench_octaves: int = 3,
+    trench_lacunarity: float = 2.0,
+    trench_gain: float = 0.5,
+    trench_sharpness: float = 3.0,
+    trench_method: Literal["inverted_ridged", "worley"] = "inverted_ridged",
+    trench_weight: float = 0.35,
+    seamount_frequency: float = 0.001,
+    seamount_mask_frequency: float = 0.0002,
+    seamount_mask_threshold: float = 0.4,
+    seamount_octaves: int = 3,
+    seamount_lacunarity: float = 2.0,
+    seamount_gain: float = 0.5,
+    seamount_method: Literal["billow", "worley"] = "billow",
+    seamount_weight: float = 0.15,
+    n_workers: int = 1,
+    tile_size: int = 512,
+) -> None:
+    """
+    Generate a synthetic ocean floor bathymetry raster from layered noise.
+
+    Acts as the high-level wrapper orchestrating the pure-NumPy noise functions
+    in this module to build a 2D elevation grid (abyssal plains, mid-ocean
+    ridges, oceanic trenches, and seamounts) and export it as a GeoTIFF raster.
+
+    Layer seeds derived from the global `seed`:
+        warp: `seed`
+        base: `seed + 100`
+        ridges: `seed + 200`
+        trenches: `seed + 300`
+        seamounts: `seed + 400`
+
+    NOISE LAYERS & IMPLEMENTATION ORDER:
+        1. Domain Warping (`apply_domain_warp`): Offsets the 2D coordinate grid
+           with low-frequency Perlin noise so subsequent tectonic features curve
+           into sinuous arcs rather than grid-aligned bands.
+        2. Base Topography (`perlin_hybrid_multifractal`): Generates broad ocean
+           basins with smooth abyssal plains and progressively rougher detail at
+           higher relief, evaluated on the warped coordinates.
+        3. Mid-Ocean Ridges (`ridged_multifractal`): Adds sharp, branching ridge
+           systems derived from `(1 - |2*perlin - 1|)^p` on the warped
+           coordinates.
+        4. Oceanic Trenches (`trench_noise`): Subtracts narrow, deep trench
+           bands along tectonic-like boundaries. `trench_noise` returns
+           positive depth in `[0.0, 1.0]`; blending subtracts
+           `trench_weight * trench`. Evaluated on the warped coordinates.
+        5. Seamounts & Abyssal Hills (`seamount_noise`): Adds localized volcanic
+           seamounts and hills modulated by a low-frequency cluster mask.
+           Evaluated on the same warped coordinates as the other layers.
+        6. Blending & Scaling: Combines weighted layers on a positive scale:
+               blend = base_weight * base
+                     + ridge_weight * ridge
+                     - trench_weight * trench
+                     + seamount_weight * seamount
+           After all tiles are stitched, one global min-max stretch maps the
+           blend onto `[0.0, max_amplitude]`. Values are rounded to nearest
+           integer and written as an `int16` GeoTIFF. The project amplitude
+           is `1000` m, which fits in `int16`.
+
+    RASTER LAYOUT:
+        - Grid size is `ceil((maxx - minx) / resolution)` by
+          `ceil((maxy - miny) / resolution)`.
+        - Pixel coordinates are cell centres, north-up, pixel-is-area.
+        - The affine transform is built from `(minx, miny, maxx, maxy)` and
+          `resolution`.
+        - Working arrays, including coordinate grids, are `float32`.
+        - The GeoTIFF stores `int16` pixels and the supplied CRS.
+
+    PARALLELIZATION & SEAMLESSNESS:
+        - Splits the raster grid into independent tiles of size `tile_size ×
+          tile_size` (clipped at raster edges) and evaluates steps 1–5 per tile
+          concurrently across `n_workers` threads using
+          `concurrent.futures.ThreadPoolExecutor` (NumPy releases the GIL for
+          vectorized array operations; `n_workers=1` runs sequentially).
+        - Uses `float32` for all working arrays, including coordinate grids
+          and noise layers, to keep memory footprint and L3 cache pressure
+          low on large rasters. The stitched elevation field is quantized to
+          `int16` only at GeoTIFF write time.
+        - Seamlessness guarantees:
+            1. Deterministic global seeding: permutation/hash tables are
+               derived solely from the global `seed` (and octave index), never
+               per-tile RNG state, so adjacent tiles sample identical lattice
+               corners and feature points.
+            2. No per-tile `min`/`max` normalization: per-tile layer functions
+               use fixed analytical bounds only; global normalization and
+               scaling to `max_amplitude` happen once on the full stitched
+               elevation array, guaranteeing bit-for-bit identical output
+               regardless of `n_workers` or `tile_size`.
+
+    REFERENCES:
+        - Perlin noise: https://en.wikipedia.org/wiki/Perlin_noise
+        - Multifractal system: https://en.wikipedia.org/wiki/Multifractal_system
+        - Worley noise: https://en.wikipedia.org/wiki/Worley_noise
+        - Domain warping (Inigo Quilez): https://iquilezles.org/articles/warp/
+        - Bathymetry: https://en.wikipedia.org/wiki/Bathymetry
+
+    ARGS:
+        ocean_floor_raster_path (str | Path): File path where the generated
+            ocean floor GeoTIFF raster will be saved as `int16`.
+        ocean_floor_raster_crs (str | CRS): Coordinate reference system for the
+            output raster (e.g., WKT, EPSG string, or `pyproj.CRS`).
+        ocean_floor_raster_resolution (float): Spatial resolution of the
+            raster in CRS units (typically meters) per pixel.
+        ocean_floor_raster_bbox (tuple[float, float, float, float]): Bounding
+            box coordinates `(minx, miny, maxx, maxy)` for the raster extent.
+        seed (int): Random seed for reproducible results across all layers.
+        max_amplitude (float): Maximum vertical amplitude controlling the total
+            depth variation of the ocean floor. The written raster uses a
+            positive scale from `0` to `max_amplitude`. The project value is
+            `1000` m.
+        warp_frequency (float): Base spatial frequency of the domain warp noise
+            (cycles per CRS unit). Defaults to `0.0001`.
+        warp_strength (float): Per-axis maximum coordinate displacement of the
+            domain warp in CRS units. Defaults to `5000.0`.
+        warp_octaves (int): Number of Perlin octaves summed for the domain warp
+            field. Defaults to `2`.
+        warp_lacunarity (float): Frequency multiplier between successive warp
+            octaves. Defaults to `2.0`.
+        warp_gain (float): Amplitude multiplier between successive warp octaves.
+            Defaults to `0.5`.
+        base_frequency (float): Base spatial frequency of the hybrid
+            multifractal ocean basin layer. Defaults to `0.0002`.
+        base_octaves (int): Number of octaves in the base topography layer.
+            Defaults to `6`.
+        base_lacunarity (float): Frequency multiplier per octave in the base
+            topography layer. Defaults to `2.0`.
+        base_gain (float): Amplitude decay factor per octave in the base
+            topography layer. Defaults to `0.5`.
+        base_offset (float): Vertical shift applied per octave before weighting
+            in the hybrid multifractal; controls smoothness contrast between
+            abyssal plains and rougher areas. Defaults to `0.7`.
+        base_weight (float): Blend weight applied to the base topography layer.
+            Defaults to `1.0`.
+        ridge_frequency (float): Base spatial frequency of the mid-ocean ridge
+            network. Defaults to `0.0003`.
+        ridge_octaves (int): Number of octaves in the ridged multifractal layer.
+            Defaults to `5`.
+        ridge_lacunarity (float): Frequency multiplier per octave in the ridge
+            layer. Defaults to `2.0`.
+        ridge_gain (float): Feedback weight controlling how strongly ridge
+            crests amplify subsequent octaves. Defaults to `0.5`.
+        ridge_sharpness (float): Exponent applied to `(1 - |2*noise - 1|)` to
+            sharpen ridge crests. Defaults to `2.0`.
+        ridge_weight (float): Blend weight applied to the mid-ocean ridge layer.
+            Defaults to `0.45`.
+        trench_frequency (float): Base spatial frequency of oceanic trench
+            bands. Defaults to `0.00015`.
+        trench_octaves (int): Number of octaves used for trenches when
+            `trench_method="inverted_ridged"`. Defaults to `3`.
+        trench_lacunarity (float): Frequency multiplier per octave in the trench
+            layer. Defaults to `2.0`.
+        trench_gain (float): Amplitude multiplier per octave in the trench
+            layer. Defaults to `0.5`.
+        trench_sharpness (float): Exponent controlling how narrow and steep the
+            trench profiles are. Defaults to `3.0`.
+        trench_method (Literal["inverted_ridged", "worley"]): Algorithm used to
+            carve trenches (`"inverted_ridged"` or `"worley"`). Defaults to
+            `"inverted_ridged"`.
+        trench_weight (float): Blend weight controlling trench depth relative to
+            other layers. Defaults to `0.35`.
+        seamount_frequency (float): Spatial frequency of individual volcanic
+            seamounts and abyssal hills. Defaults to `0.001`.
+        seamount_mask_frequency (float): Low spatial frequency of the mask that
+            clusters seamounts into chains/provinces. Defaults to `0.0002`.
+        seamount_mask_threshold (float): Threshold in `[0.0, 1.0]` below which
+            the cluster mask suppresses seamounts. Defaults to `0.4`.
+        seamount_octaves (int): Number of octaves for billow noise when
+            `seamount_method="billow"`. Defaults to `3`.
+        seamount_lacunarity (float): Frequency multiplier per octave in the
+            seamount layer. Defaults to `2.0`.
+        seamount_gain (float): Amplitude multiplier per octave in the seamount
+            layer. Defaults to `0.5`.
+        seamount_method (Literal["billow", "worley"]): Profile generator for
+            seamounts (`"billow"` or `"worley"`). Defaults to `"billow"`.
+        seamount_weight (float): Blend weight applied to the seamount layer.
+            Defaults to `0.15`.
+        n_workers (int): Number of worker threads (CPU cores) used to process
+            tiles concurrently via `ThreadPoolExecutor`. Use `1` for sequential
+            execution. Defaults to `1`.
+        tile_size (int): Edge length in pixels of each processing tile used for
+            parallel chunked execution (balances cache locality and peak RAM).
+            Defaults to `512`.
+
+    RETURNS:
+        None: Saves the generated `int16` raster to `ocean_floor_raster_path`.
+            Pixel values lie on a positive scale in `[0, max_amplitude]`.
+
+    RAISES:
+        ValueError: If resolution `<= 0`, `max_amplitude <= 0`,
+            `max_amplitude > 32767`, `n_workers < 1`, `tile_size < 1`, the
+            bounding box has non-positive width or height (`maxx <= minx` or
+            `maxy <= miny`), or any layer parameter fails validation.
+
+    Tests:
+        - None (visual test by the user)
+    """
+    if ocean_floor_raster_resolution <= 0:
+        raise ValueError("resolution must be > 0")
+    if max_amplitude <= 0:
+        raise ValueError("max_amplitude must be > 0")
+    if max_amplitude > 32767:
+        raise ValueError("max_amplitude must be <= 32767")
+    if n_workers < 1:
+        raise ValueError("n_workers must be >= 1")
+    if tile_size < 1:
+        raise ValueError("tile_size must be >= 1")
+
+    minx, miny, maxx, maxy = ocean_floor_raster_bbox
+    if maxx <= minx or maxy <= miny:
+        raise ValueError("bounding box must have positive width and height")
+
+    if warp_frequency <= 0 or warp_octaves < 1 or warp_strength < 0:
+        raise ValueError("warp parameters failed validation")
+    if base_frequency <= 0 or base_octaves < 1:
+        raise ValueError("base topography parameters failed validation")
+    if ridge_frequency <= 0 or ridge_octaves < 1 or ridge_sharpness <= 0:
+        raise ValueError("ridge parameters failed validation")
+    if (
+        trench_frequency <= 0
+        or trench_octaves < 1
+        or trench_sharpness <= 0
+        or trench_method not in _TRENCH_METHODS
+    ):
+        raise ValueError("trench parameters failed validation")
+    if (
+        seamount_frequency <= 0
+        or seamount_mask_frequency <= 0
+        or seamount_mask_threshold < 0.0
+        or seamount_mask_threshold > 1.0
+        or seamount_octaves < 1
+        or seamount_method not in _SEAMOUNT_METHODS
+    ):
+        raise ValueError("seamount parameters failed validation")
+
+    width = math.ceil((maxx - minx) / ocean_floor_raster_resolution)
+    height = math.ceil((maxy - miny) / ocean_floor_raster_resolution)
+    blend = np.zeros((height, width), dtype=np.float32)
+
+    tiles: list[tuple[int, int, int, int]] = []
+    for row0 in range(0, height, tile_size):
+        row1 = min(row0 + tile_size, height)
+        for col0 in range(0, width, tile_size):
+            col1 = min(col0 + tile_size, width)
+            tiles.append((row0, row1, col0, col1))
+
+    def _evaluate_tile(
+        tile: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int, NDArray[np.float32]]:
+        row0, row1, col0, col1 = tile
+        grid_x, grid_y = _tile_coordinate_grid(
+            minx,
+            maxy,
+            ocean_floor_raster_resolution,
+            row0,
+            row1,
+            col0,
+            col1,
+        )
+        warped_x, warped_y = apply_domain_warp(
+            grid_x,
+            grid_y,
+            seed,
+            frequency=warp_frequency,
+            warp_strength=warp_strength,
+            octaves=warp_octaves,
+            lacunarity=warp_lacunarity,
+            gain=warp_gain,
+        )
+        base = perlin_hybrid_multifractal(
+            warped_x,
+            warped_y,
+            seed + 100,
+            frequency=base_frequency,
+            octaves=base_octaves,
+            lacunarity=base_lacunarity,
+            gain=base_gain,
+            offset=base_offset,
+        )
+        ridge = ridged_multifractal(
+            warped_x,
+            warped_y,
+            seed + 200,
+            frequency=ridge_frequency,
+            octaves=ridge_octaves,
+            lacunarity=ridge_lacunarity,
+            gain=ridge_gain,
+            sharpness=ridge_sharpness,
+        )
+        trench = trench_noise(
+            warped_x,
+            warped_y,
+            seed + 300,
+            frequency=trench_frequency,
+            octaves=trench_octaves,
+            lacunarity=trench_lacunarity,
+            gain=trench_gain,
+            sharpness=trench_sharpness,
+            method=trench_method,
+        )
+        seamount = seamount_noise(
+            warped_x,
+            warped_y,
+            seed + 400,
+            frequency=seamount_frequency,
+            mask_frequency=seamount_mask_frequency,
+            mask_threshold=seamount_mask_threshold,
+            octaves=seamount_octaves,
+            lacunarity=seamount_lacunarity,
+            gain=seamount_gain,
+            method=seamount_method,
+        )
+        tile_blend = (
+            np.float32(base_weight) * base
+            + np.float32(ridge_weight) * ridge
+            - np.float32(trench_weight) * trench
+            + np.float32(seamount_weight) * seamount
+        ).astype(np.float32)
+        return row0, row1, col0, col1, tile_blend
+
+    if n_workers == 1:
+        tile_results = [_evaluate_tile(tile) for tile in tiles]
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            tile_results = list(executor.map(_evaluate_tile, tiles))
+
+    for row0, row1, col0, col1, tile_blend in tile_results:
+        blend[row0:row1, col0:col1] = tile_blend
+
+    blend_min = float(np.min(blend))
+    blend_max = float(np.max(blend))
+    if blend_max == blend_min:
+        scaled = np.zeros(blend.shape, dtype=np.float32)
+    else:
+        scaled = (
+            (blend - np.float32(blend_min))
+            / np.float32(blend_max - blend_min)
+            * np.float32(max_amplitude)
+        ).astype(np.float32)
+    raster = np.rint(scaled).astype(np.int16)
+
+    output_path = Path(ocean_floor_raster_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    crs = CRS.from_user_input(ocean_floor_raster_crs)
+    transform = from_origin(
+        minx,
+        maxy,
+        ocean_floor_raster_resolution,
+        ocean_floor_raster_resolution,
+    )
+    with rasterio.open(
+        output_path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=1,
+        dtype="int16",
+        crs=crs.to_wkt(),
+        transform=transform,
+    ) as dataset:
+        dataset.write(raster, 1)
+
+
+
+#### Base geology (ancient seafloor) ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+_GEOLOGY_TOTAL_HEIGHT_M = 15_000
+_GEOLOGY_DATUM_OFFSET_M = 5_000
+_GEOLOGY_SEDIMENT_THICKNESS_M = 1_000
+_VALID_ROCK_TYPES = frozenset({0, 1, 2, 3, 4})
+_ROCK_AIR = 0
+_ROCK_SEDIMENTARY = 1
+_ROCK_METAMORPHIC = 2
+_ROCK_VOLCANIC = 3
+_ROCK_REGOLITH = 4
+_UPLIFT_SMOOTH_MAX_K_M = 120.0
+_COVER_THINNING_DEPTH_M = 1_500.0
+_SPINE_TANGENT_WINDOW_M = 50_000.0
+
+
+def _make_base_geology_blank(
+    base_geology_xy_raster_resolution: int,
+    base_geology_z_raster_resolution: int,
+    base_geology_raster_bbox: tuple[float, float, float, float],
+) -> NDArray[np.uint8]:
+    """
+    Allocate a blank 3D base geology array filled with air (`0`).
+
+    Uses rasterio's band-first layout `(n_z, height, width)` where `n_z` covers
+    a total column height of `15,000` m sliced at
+    `base_geology_z_raster_resolution`.
+
+    ARGS:
+        base_geology_xy_raster_resolution (int): Horizontal pixel size in CRS
+            units (meters).
+        base_geology_z_raster_resolution (int): Vertical slice thickness in
+            meters.
+        base_geology_raster_bbox (tuple[float, float, float, float]): Bounding
+            box `(minx, miny, maxx, maxy)` for the horizontal extent.
+
+    RETURNS:
+        NDArray[np.uint8]: Zero-initialized (`0` = air) array of shape
+            `(n_z, height, width)`.
+
+    RAISES:
+        ValueError: If either resolution is `<= 0` or the bounding box has
+            non-positive width or height.
+    """
+    if base_geology_xy_raster_resolution <= 0:
+        raise ValueError("base_geology_xy_raster_resolution must be > 0")
+    if base_geology_z_raster_resolution <= 0:
+        raise ValueError("base_geology_z_raster_resolution must be > 0")
+
+    minx, miny, maxx, maxy = base_geology_raster_bbox
+    if maxx <= minx or maxy <= miny:
+        raise ValueError("bounding box must have positive width and height")
+
+    width = math.ceil((maxx - minx) / base_geology_xy_raster_resolution)
+    height = math.ceil((maxy - miny) / base_geology_xy_raster_resolution)
+    n_z = math.ceil(_GEOLOGY_TOTAL_HEIGHT_M / base_geology_z_raster_resolution)
+    return np.zeros((n_z, height, width), dtype=np.uint8)
+
+
+def _populate_base_geo(
+    base_geo_raster: NDArray[np.uint8],
+    rock_type: int,
+    slice_dimensions: NDArray[np.bool_],
+) -> NDArray[np.uint8]:
+    """
+    Assign a rock-type code to voxels selected by a boolean mask.
+
+    ARGS:
+        base_geo_raster (NDArray[np.uint8]): 3D geology array of shape
+            `(n_z, height, width)`.
+        rock_type (int): Rock code in `{0, 1, 2, 3, 4}` (`0`=air,
+            `1`=sedimentary, `2`=metamorphic, `3`=volcanic, `4`=regolith).
+        slice_dimensions (NDArray[np.bool_]): Boolean mask with the same shape
+            as `base_geo_raster`.
+
+    RETURNS:
+        NDArray[np.uint8]: The updated `base_geo_raster` array.
+
+    RAISES:
+        ValueError: If `base_geo_raster` is not 3D, `rock_type` is invalid, or
+            `slice_dimensions` shape does not match `base_geo_raster`.
+    """
+    if base_geo_raster.ndim != 3:
+        raise ValueError("base_geo_raster must be a 3D array")
+    if rock_type not in _VALID_ROCK_TYPES:
+        raise ValueError("rock_type must be one of 0, 1, 2, 3, 4")
+    if slice_dimensions.shape != base_geo_raster.shape:
+        raise ValueError("slice_dimensions shape must match base_geo_raster")
+
+    base_geo_raster[slice_dimensions] = np.uint8(rock_type)
+    return base_geo_raster
+
+
+def _create_topography_mask(
+    base_topography_raster_path: str | Path,
+    base_geology_raster_crs: str | CRS,
+    base_geology_xy_raster_resolution: int,
+    base_geology_z_raster_resolution: int,
+    base_geology_raster_bbox: tuple[float, float, float, float],
+) -> NDArray[np.bool_]:
+    """
+    Build a 3D boolean mask for voxels from datum (`0` m) up to topography.
+
+    Downsamples `base_topography_raster_path` onto the geology horizontal grid
+    using average resampling, then marks every vertical slice whose base
+    elevation `z` satisfies `0 <= z < local_elevation`. Slice index `0` starts
+    at `-5,000` m below datum.
+
+    ARGS:
+        base_topography_raster_path (str | Path): Path to the 2D base
+            topography raster (elevations in meters relative to datum `0`).
+        base_geology_raster_crs (str | CRS): Target CRS for the geology grid.
+        base_geology_xy_raster_resolution (int): Horizontal pixel size in CRS
+            units (meters).
+        base_geology_z_raster_resolution (int): Vertical slice thickness in
+            meters.
+        base_geology_raster_bbox (tuple[float, float, float, float]): Bounding
+            box `(minx, miny, maxx, maxy)` for the horizontal extent.
+
+    RETURNS:
+        NDArray[np.bool_]: Boolean mask of shape `(n_z, height, width)` where
+            `True` indicates voxels between `0` m datum and local topography.
+
+    RAISES:
+        ValueError: If either resolution is `<= 0` or the bounding box has
+            non-positive width or height.
+    """
+    if base_geology_xy_raster_resolution <= 0:
+        raise ValueError("base_geology_xy_raster_resolution must be > 0")
+    if base_geology_z_raster_resolution <= 0:
+        raise ValueError("base_geology_z_raster_resolution must be > 0")
+
+    minx, miny, maxx, maxy = base_geology_raster_bbox
+    if maxx <= minx or maxy <= miny:
+        raise ValueError("bounding box must have positive width and height")
+
+    width = math.ceil((maxx - minx) / base_geology_xy_raster_resolution)
+    height = math.ceil((maxy - miny) / base_geology_xy_raster_resolution)
+    n_z = math.ceil(_GEOLOGY_TOTAL_HEIGHT_M / base_geology_z_raster_resolution)
+
+    dst_crs = CRS.from_user_input(base_geology_raster_crs)
+    dst_transform = from_origin(
+        minx,
+        maxy,
+        base_geology_xy_raster_resolution,
+        base_geology_xy_raster_resolution,
+    )
+    topo_downsampled = np.zeros((height, width), dtype=np.float32)
+
+    with rasterio.open(Path(base_topography_raster_path)) as src:
+        reproject(
+            source=rasterio.band(src, 1),
+            destination=topo_downsampled,
+            src_transform=src.transform,
+            src_crs=src.crs,
+            dst_transform=dst_transform,
+            dst_crs=dst_crs.to_wkt(),
+            resampling=Resampling.average,
+        )
+
+    z_elevations = (
+        np.arange(n_z, dtype=np.float32)
+        * np.float32(base_geology_z_raster_resolution)
+        - np.float32(_GEOLOGY_DATUM_OFFSET_M)
+    )[:, None, None]
+
+    return (z_elevations >= np.float32(0.0)) & (z_elevations < topo_downsampled[None, :, :])
+
+
+def _slice_base_elevations(
+    n_z: int,
+    base_geology_z_raster_resolution: int,
+) -> NDArray[np.float32]:
+    return (
+        np.arange(n_z, dtype=np.float32)
+        * np.float32(base_geology_z_raster_resolution)
+        - np.float32(_GEOLOGY_DATUM_OFFSET_M)
+    )
+
+
+def _z_range_mask(
+    shape: tuple[int, int, int],
+    z_elevations: NDArray[np.float32],
+    z_min: float,
+    z_max: float,
+) -> NDArray[np.bool_]:
+    in_range = (z_elevations >= np.float32(z_min)) & (z_elevations < np.float32(z_max))
+    return np.broadcast_to(in_range[:, None, None], shape).copy()
+
+
+def make_base_geology(
+    base_geology_raster_path: str | Path,
+    base_topography_raster_path: str | Path,
+    base_geology_raster_crs: str | CRS,
+    base_geology_xy_raster_resolution: int,
+    base_geology_z_raster_resolution: int,
+    base_geology_raster_bbox: tuple[float, float, float, float],
+) -> None:
+    """
+    Create the base geology raster from the base topography raster.
+    3. Generate the base geology raster (make_base_geology)
+        3.1 Structure of the geology raster
+            * A three-dimensional raster where xy are horizontal directions (xy) and z is altitude
+            * The total height of the raster is 15,000m, with slice thickness determine by z resolution (e.g. z_resolution makes for slices where one slice is 100m thick)
+            * The 5,000m point corresponds to datum (zero) on the topography raster
+            * At base geology the individual pixels are set up as follows:
+                - Pixels at 1,000 - 5,000m below datum (first 4000m of geology): metamorphic rock
+                - Pixels at 0 - 1,000 m below datum (geology 4000 to 5000m): sedimentary rock
+                - Pixels at 0m above datum up to local altitude from the topography are sedimentary
+                - Pixels above tpography are 0 reflecting that they are "air"
+            * The general coding of values of the raster is:
+                - 0 = air
+                - 1 = sedimentary
+                - 2 = metamorphic
+                - 3 = volcanic
+                - 4 = regolith
+            * We use unint 8
+        3.2 Derivation of the geology raster
+            * Downsize the topography raster to the geology_xy_res
+            * Write an all-zero (air = 0) 3D raster of the required dimensions
+            * Fill in the first two layers (metamorphic rock and sedimentary rock up to the topographic datum)
+            * Fill in sedimentary rock up to the heights indicated on the in-memory downsized topographic raster
+            * Sink raster to disk
+
+    ARGS:
+        base_geology_raster_path (str | Path): File path where the generated
+            base geology GeoTIFF raster will be saved as `uint8`.
+        base_topography_raster_path (str | Path): File path to the base topography raster.
+        base_geology_raster_crs (str | CRS): Coordinate reference system for the
+            output raster (e.g., WKT, EPSG string, or `pyproj.CRS`).
+        base_geology_xy_raster_resolution (int): Spatial resolution of the
+            raster in CRS units (typically meters) per pixel.
+        base_geology_z_raster_resolution (int): Vertical resolution of the
+            raster in CRS units (typically meters) per pixel.
+        base_geology_raster_bbox (tuple[float, float, float, float]): Bounding
+            box coordinates `(minx, miny, maxx, maxy)` for the raster extent.
+
+    RETURNS:
+        None: Saves the generated `uint8` raster to `base_geology_raster_path`.
+            Pixel values lie on a scale where 0=air, 1=sedimentary, 2=metamorphic, 3=volcanic, 4=regolith. 
+
+    """
+
+    base_geo_raster = _make_base_geology_blank(
+        base_geology_xy_raster_resolution,
+        base_geology_z_raster_resolution,
+        base_geology_raster_bbox,
+    )
+    z_elevations = _slice_base_elevations(
+        base_geo_raster.shape[0],
+        base_geology_z_raster_resolution,
+    )
+
+    slice_1_dimensions = _z_range_mask(
+        base_geo_raster.shape,
+        z_elevations,
+        -float(_GEOLOGY_DATUM_OFFSET_M),
+        -float(_GEOLOGY_SEDIMENT_THICKNESS_M),
+    )
+    base_geo_raster = _populate_base_geo(
+        base_geo_raster,
+        rock_type=_ROCK_METAMORPHIC,
+        slice_dimensions=slice_1_dimensions,
+    )
+
+    slice_2_dimensions = _z_range_mask(
+        base_geo_raster.shape,
+        z_elevations,
+        -float(_GEOLOGY_SEDIMENT_THICKNESS_M),
+        0.0,
+    )
+    base_geo_raster = _populate_base_geo(
+        base_geo_raster,
+        rock_type=_ROCK_SEDIMENTARY,
+        slice_dimensions=slice_2_dimensions,
+    )
+
+    slice_3_dimensions = _create_topography_mask(
+        base_topography_raster_path,
+        base_geology_raster_crs,
+        base_geology_xy_raster_resolution,
+        base_geology_z_raster_resolution,
+        base_geology_raster_bbox,
+    )
+    base_geo_raster = _populate_base_geo(
+        base_geo_raster,
+        rock_type=_ROCK_SEDIMENTARY,
+        slice_dimensions=slice_3_dimensions,
+    )
+
+    output_path = Path(base_geology_raster_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    minx, _miny, _maxx, maxy = base_geology_raster_bbox
+    crs = CRS.from_user_input(base_geology_raster_crs)
+    transform = from_origin(
+        minx,
+        maxy,
+        base_geology_xy_raster_resolution,
+        base_geology_xy_raster_resolution,
+    )
+    n_z, height, width = base_geo_raster.shape
+    with rasterio.open(
+        output_path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=n_z,
+        dtype="uint8",
+        crs=crs.to_wkt(),
+        transform=transform,
+    ) as dataset:
+        dataset.write(base_geo_raster.astype(np.uint8))
+
+
+
+##########################################################################################################################
+#### DRAW MOUNTAIN SPINES ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+##########################################################################################################################
+
+_SPINE_REQUIRED_COLUMNS = frozenset(
+    {"geometry", "uplift_epoch", "uplift_strength", "spine_name"}
+)
+_SPINE_LINEAGE_COLUMNS = frozenset(
+    {
+        "geometry",
+        "spine_id",
+        "parent_id",
+        "generation",
+        "length_m",
+        "spine_name",
+        "uplift_epoch",
+        "uplift_strength",
+    }
+)
+_STRTREE_REBUILD_BATCH_SIZE = 64
+_SPINE_EPS_M = 1.0
+_BREAK_HALVING_RETRIES = 4
+
+
+def _stochastic_round(value: float, rng: np.random.Generator) -> int:
+    if value <= 0.0:
+        return 0
+    lower = math.floor(value)
+    frac = value - lower
+    if frac > 0.0 and float(rng.random()) < frac:
+        return lower + 1
+    return int(lower)
+
+
+def _as_linestring(geom: object) -> LineString:
+    if isinstance(geom, LineString):
+        return geom
+    raise ValueError("spine geometry must be a LineString")
+
+
+def _line_coords(line: LineString) -> list[tuple[float, float]]:
+    return [(float(x), float(y)) for x, y, *_rest in line.coords]
+
+
+def _ray_linestring(
+    origin: Point,
+    bearing_rad: float,
+    length_m: float,
+) -> LineString:
+    return LineString(
+        [
+            (float(origin.x), float(origin.y)),
+            (
+                float(origin.x) + length_m * math.cos(bearing_rad),
+                float(origin.y) + length_m * math.sin(bearing_rad),
+            ),
+        ]
+    )
+
+
+def _rotate_xy(
+    x: float,
+    y: float,
+    origin_x: float,
+    origin_y: float,
+    theta_rad: float,
+) -> tuple[float, float]:
+    dx = x - origin_x
+    dy = y - origin_y
+    cos_t = math.cos(theta_rad)
+    sin_t = math.sin(theta_rad)
+    return (
+        origin_x + cos_t * dx - sin_t * dy,
+        origin_y + sin_t * dx + cos_t * dy,
+    )
+
+
+def _rotate_linestring(
+    line: LineString,
+    origin: tuple[float, float],
+    theta_rad: float,
+) -> LineString:
+    rotated = [
+        _rotate_xy(x, y, origin[0], origin[1], theta_rad)
+        for x, y in _line_coords(line)
+    ]
+    return LineString(rotated)
+
+
+def _translate_xy(
+    x: float,
+    y: float,
+    dx: float,
+    dy: float,
+) -> tuple[float, float]:
+    return (x + dx, y + dy)
+
+
+def _translate_linestring(
+    line: LineString,
+    dx: float,
+    dy: float,
+) -> LineString:
+    translated = [
+        _translate_xy(x, y, dx, dy) for x, y in _line_coords(line)
+    ]
+    return LineString(translated)
+
+
+def _unit_perp(dx: float, dy: float) -> tuple[float, float]:
+    length = math.hypot(dx, dy)
+    if length <= 0.0:
+        return (0.0, 0.0)
+    return (-dy / length, dx / length)
+
+
+def _clamp_offset_to_shift(
+    offset_m: float,
+    rot_dx: float,
+    rot_dy: float,
+    perp_x: float,
+    perp_y: float,
+    max_shift_m: float,
+) -> float:
+    if offset_m == 0.0 or max_shift_m <= 0.0:
+        return 0.0
+
+    def _shift(offset: float) -> float:
+        return math.hypot(
+            rot_dx + offset * perp_x,
+            rot_dy + offset * perp_y,
+        )
+
+    if _shift(offset_m) <= max_shift_m:
+        return offset_m
+    if _shift(0.0) > max_shift_m:
+        return 0.0
+    lo = 0.0
+    hi = offset_m
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if _shift(mid) <= max_shift_m:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def _collect_points(geom: BaseGeometry) -> list[Point]:
+    if geom.is_empty:
+        return []
+    if geom.geom_type == "Point" and isinstance(geom, Point):
+        return [geom]
+    if geom.geom_type in {"MultiPoint", "GeometryCollection"}:
+        points: list[Point] = []
+        for part in geom.geoms:
+            points.extend(_collect_points(part))
+        return points
+    if geom.geom_type in {"LineString", "LinearRing"}:
+        coords = list(geom.coords)
+        return [Point(coords[0]), Point(coords[-1])]
+    if geom.geom_type == "MultiLineString":
+        points = []
+        for part in geom.geoms:
+            points.extend(_collect_points(part))
+        return points
+    return []
+
+
+def _first_hit_distance(
+    ray: LineString,
+    geom: BaseGeometry,
+    ignore_before_m: float,
+) -> float | None:
+    inter = ray.intersection(geom)
+    hit_distances = [
+        float(ray.project(point))
+        for point in _collect_points(inter)
+        if float(ray.project(point)) > ignore_before_m
+    ]
+    if not hit_distances:
+        return None
+    return min(hit_distances)
+
+
+def _enforce_junction_spacing(
+    distances: list[float],
+    start_d: float,
+    end_d: float,
+    spacing_m: float,
+) -> list[float]:
+    placed = sorted(distances)
+    if spacing_m <= 0.0:
+        return [min(max(distance, start_d), end_d) for distance in placed]
+    while placed:
+        candidate = placed[:]
+        for index in range(1, len(candidate)):
+            min_allowed = candidate[index - 1] + spacing_m
+            candidate[index] = max(candidate[index], min_allowed)
+        if candidate[0] >= start_d and candidate[-1] <= end_d:
+            return candidate
+        if candidate[-1] > end_d:
+            candidate[-1] = end_d
+            for index in range(len(candidate) - 2, -1, -1):
+                max_allowed = candidate[index + 1] - spacing_m
+                candidate[index] = min(candidate[index], max_allowed)
+            if candidate[0] >= start_d and candidate[-1] <= end_d:
+                return candidate
+        placed = placed[:-1]
+    return []
+
+
+def _insert_distances_on_line(
+    line: LineString,
+    distances: list[float],
+) -> LineString:
+    length = float(line.length)
+    sample_distances = {0.0, length}
+    travelled = 0.0
+    coords = _line_coords(line)
+    sample_distances.add(0.0)
+    for start, end in itertools.pairwise(coords):
+        travelled += math.hypot(end[0] - start[0], end[1] - start[1])
+        sample_distances.add(travelled)
+    for distance in distances:
+        if 0.0 < distance < length:
+            sample_distances.add(distance)
+    ordered = sorted(sample_distances)
+    new_coords = [
+        (float(line.interpolate(distance).x), float(line.interpolate(distance).y))
+        for distance in ordered
+    ]
+    return LineString(new_coords)
+
+
+def _subdivide_long_segments(
+    line: LineString,
+    max_segment_length_m: float,
+) -> LineString:
+    coords = _line_coords(line)
+    new_coords = [coords[0]]
+    for start, end in itertools.pairwise(coords):
+        seg_len = math.hypot(end[0] - start[0], end[1] - start[1])
+        if seg_len > max_segment_length_m:
+            n_pieces = math.ceil(seg_len / max_segment_length_m)
+            for piece in range(1, n_pieces):
+                frac = piece / n_pieces
+                new_coords.append(
+                    (
+                        start[0] + frac * (end[0] - start[0]),
+                        start[1] + frac * (end[1] - start[1]),
+                    )
+                )
+        new_coords.append(end)
+    return LineString(new_coords)
+
+
+def _truncated_exponential(
+    rng: np.random.Generator,
+    scale: float,
+    upper: float,
+) -> float:
+    if upper <= 0.0:
+        return 0.0
+    cdf_upper = 1.0 - math.exp(-upper / scale)
+    sample_u = float(rng.uniform(0.0, cdf_upper))
+    return -scale * math.log(1.0 - sample_u)
+
+
+def _clamp_rotation_rad(
+    theta_rad: float,
+    pivot: tuple[float, float],
+    moving_points: list[tuple[float, float]],
+    max_shift_m: float,
+) -> float:
+    if max_shift_m <= 0.0 or not moving_points:
+        return 0.0
+    max_radius = max(
+        math.hypot(x - pivot[0], y - pivot[1]) for x, y in moving_points
+    )
+    if max_radius <= 0.0:
+        return theta_rad
+    max_sin = max_shift_m / (2.0 * max_radius)
+    if max_sin >= 1.0:
+        return theta_rad
+    theta_max = 2.0 * math.asin(max_sin)
+    if abs(theta_rad) <= theta_max:
+        return theta_rad
+    return math.copysign(theta_max, theta_rad)
+
+
+def _parent_child_conflict(parent: LineString, child: LineString) -> bool:
+    child_start = Point(child.coords[0])
+    if float(child_start.distance(parent)) > _SPINE_EPS_M:
+        return True
+    if parent.crosses(child):
+        return True
+    inter = parent.intersection(child)
+    if inter.is_empty:
+        return True
+    if inter.geom_type in {"LineString", "MultiLineString"}:
+        return True
+    points = _collect_points(inter)
+    extra_points = [
+        point
+        for point in points
+        if float(point.distance(child_start)) > _SPINE_EPS_M
+    ]
+    return len(extra_points) > 0
+
+
+def _find_parent_geom(
+    junction_point: Point,
+    indexed_geoms: list[LineString],
+) -> LineString | None:
+    best_geom: LineString | None = None
+    best_distance = _SPINE_EPS_M
+    for geom in indexed_geoms:
+        distance = float(geom.distance(junction_point))
+        if distance <= best_distance:
+            best_geom = geom
+            best_distance = distance
+    return best_geom
+
+
+def _collect_descendant_ids(
+    root_id: int,
+    children_of: dict[int, list[int]],
+) -> set[int]:
+    descendants: set[int] = set()
+    stack = list(children_of.get(root_id, []))
+    while stack:
+        child_id = stack.pop()
+        if child_id in descendants:
+            continue
+        descendants.add(child_id)
+        stack.extend(children_of.get(child_id, []))
+    return descendants
+
+
+def _load_epoch_spines(
+    spine_input_gpkg_path: str | Path,
+    input_layer: str,
+    spine_epoch: int,
+) -> GeoDataFrame:
+    """
+    Load, validate, and normalize manual mountain spines for a single epoch.
+
+    Reads the caller-specified GeoPackage layer, validates the required schema
+    (`geometry`, `uplift_epoch`, `uplift_strength`, `spine_name`), checks that
+    the CRS is projected (linear meter units), filters to `spine_epoch`,
+    explodes any `MultiLineString` geometries into single `LineString` rows,
+    and initializes lineage columns (`spine_id`, `parent_id`, `generation`,
+    `length_m`) used across fractal iterations and downstream uplift steps.
+    A missing `input_layer` raises `ValueError`.
+
+    ARGS:
+        spine_input_gpkg_path (str | Path): Path to the input GeoPackage
+            containing manually drawn mountain axes.
+        input_layer (str): Layer name inside the input GeoPackage (defined by
+            the caller in the runner notebook).
+        spine_epoch (int): Orogeny epoch to filter on
+            (`uplift_epoch == spine_epoch`).
+
+    RETURNS:
+        GeoDataFrame: Filtered `LineString` GeoDataFrame for `spine_epoch` with
+            lineage columns (`spine_id`, `parent_id`, `generation`, `length_m`,
+            `spine_name`, `uplift_epoch`, `uplift_strength`, `geometry`).
+
+    RAISES:
+        FileNotFoundError: If `spine_input_gpkg_path` does not exist.
+        ValueError: If `input_layer` is empty or missing from the GeoPackage,
+            required columns are missing, the CRS is missing or non-projected,
+            non-line geometries are present, or no spines match `spine_epoch`.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    spine_path = Path(spine_input_gpkg_path)
+    if not spine_path.exists():
+        raise FileNotFoundError(f"Spine GeoPackage does not exist: {spine_path}")
+    if input_layer == "":
+        raise ValueError("input_layer must be non-empty")
+
+    layers = gpd.list_layers(spine_path)
+    layer_names = {str(name) for name in layers["name"].tolist()}
+    if input_layer not in layer_names:
+        raise ValueError(f"input_layer not found: {input_layer}")
+
+    spines = gpd.read_file(spine_path, layer=input_layer)
+    if spines.crs is None or not spines.crs.is_projected:
+        raise ValueError("spine CRS must be present and projected")
+    if not _SPINE_REQUIRED_COLUMNS <= set(spines.columns):
+        raise ValueError("spine layer is missing required columns")
+
+    filtered = spines[spines["uplift_epoch"] == spine_epoch].copy()
+    if filtered.empty:
+        raise ValueError(f"no spines match spine_epoch={spine_epoch}")
+
+    exploded = filtered.explode(index_parts=False).reset_index(drop=True)
+    for geom in exploded.geometry:
+        if geom is None or geom.is_empty or geom.geom_type != "LineString":
+            raise ValueError("spine geometries must be valid LineStrings")
+        if not geom.is_valid:
+            raise ValueError("spine geometries must be valid LineStrings")
+
+    exploded["spine_id"] = np.arange(len(exploded), dtype=np.int64)
+    exploded["parent_id"] = -1
+    exploded["generation"] = 0
+    exploded["length_m"] = exploded.geometry.length.astype(float)
+    return exploded
+
+
+def _sample_junction_positions(
+    parent_line: LineString,
+    sub_spine_count_range: tuple[float, float],
+    reference_length_m: float,
+    min_junction_spacing_m: float,
+    end_margin_frac: float,
+    rng: np.random.Generator,
+) -> list[tuple[float, Point, float]]:
+    """
+    Sample spaced junction points and local tangent headings along a parent spine.
+
+    Scales `sub_spine_count_range` proportionally by
+    `parent_line.length / reference_length_m`, restricts placements to the
+    interior interval `[end_margin_frac, 1 - end_margin_frac]` with at least
+    `min_junction_spacing_m` between adjacent junctions, evaluates the local
+    tangent bearing (radians) along potentially curved multi-vertex parents,
+    and orders junctions from the parent midpoint outward so central spurs are
+    placed before outer/tip spurs.
+
+    The scaled count is drawn uniformly and rounded stochastically: a
+    fractional part `f` rounds up with probability `f`. If
+    `min_junction_spacing_m == 0`, the spacing cap is skipped. Otherwise
+    junctions are placed in stratified jittered slots on the usable arc and
+    then shifted, or dropped from the outside inward, until
+    `min_junction_spacing_m` holds. Local tangents use a `1.0` m epsilon.
+
+    ARGS:
+        parent_line (LineString): Parent spine geometry in projected CRS units.
+        sub_spine_count_range (tuple[float, float]): `(min_count, max_count)`
+            expected spur count for a spine of length `reference_length_m`.
+        reference_length_m (float): Reference parent length in meters used to
+            scale spur counts proportionally across spine lengths.
+        min_junction_spacing_m (float): Minimum arc-length separation in meters
+            between consecutive junctions on the same parent spine.
+        end_margin_frac (float): Fraction of parent length excluded at each end
+            (e.g., `0.05` keeps junctions within `[5%, 95%]` of length).
+        rng (np.random.Generator): Seeded random generator for reproducibility.
+
+    RETURNS:
+        list[tuple[float, Point, float]]: Ordered list of
+            `(arc_distance_m, junction_point, tangent_angle_rad)` tuples sorted
+            from the parent midpoint outward.
+
+    RAISES:
+        ValueError: If count range, `reference_length_m`, spacing, or
+            `end_margin_frac` are invalid.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    min_count, max_count = sub_spine_count_range
+    if min_count < 0.0 or max_count < min_count:
+        raise ValueError("sub_spine_count_range is invalid")
+    if reference_length_m <= 0.0:
+        raise ValueError("reference_length_m must be > 0")
+    if min_junction_spacing_m < 0.0:
+        raise ValueError("min_junction_spacing_m must be >= 0")
+    if end_margin_frac < 0.0 or end_margin_frac >= 0.5:
+        raise ValueError("end_margin_frac must be in [0.0, 0.5)")
+
+    parent_length = float(parent_line.length)
+    if parent_length <= 0.0:
+        return []
+
+    start_d = end_margin_frac * parent_length
+    end_d = (1.0 - end_margin_frac) * parent_length
+    usable = end_d - start_d
+    length_scale = parent_length / reference_length_m
+    raw_count = float(
+        rng.uniform(min_count * length_scale, max_count * length_scale)
+    )
+    spur_count = _stochastic_round(raw_count, rng)
+    if min_junction_spacing_m > 0.0:
+        spur_cap = math.floor(usable / min_junction_spacing_m) + 1
+        spur_count = min(spur_count, spur_cap)
+    if spur_count <= 0:
+        return []
+
+    slot_width = usable / spur_count
+    sampled = [
+        float(rng.uniform(start_d + index * slot_width, start_d + (index + 1) * slot_width))
+        for index in range(spur_count)
+    ]
+    distances = _enforce_junction_spacing(
+        sampled,
+        start_d,
+        end_d,
+        min_junction_spacing_m,
+    )
+
+    junctions: list[tuple[float, Point, float]] = []
+    for distance in distances:
+        junction_pt = parent_line.interpolate(distance)
+        back_d = max(0.0, distance - _SPINE_EPS_M)
+        fwd_d = min(parent_length, distance + _SPINE_EPS_M)
+        back_pt = parent_line.interpolate(back_d)
+        fwd_pt = parent_line.interpolate(fwd_d)
+        tangent_angle_rad = math.atan2(
+            float(fwd_pt.y) - float(back_pt.y),
+            float(fwd_pt.x) - float(back_pt.x),
+        )
+        junctions.append((distance, junction_pt, tangent_angle_rad))
+
+    midpoint = 0.5 * parent_length
+    junctions.sort(key=lambda item: abs(item[0] - midpoint))
+    return junctions
+
+
+def _resolve_non_overlapping_spur(
+    junction_point: Point,
+    parent_tangent_rad: float,
+    length_range_m: tuple[float, float],
+    angle_range_deg: tuple[float, float],
+    min_allowed_length_m: float,
+    min_clearance_m: float,
+    indexed_geoms: list[LineString],
+    spatial_index: STRtree,
+    pending_geoms: list[LineString],
+    rng: np.random.Generator,
+    max_angle_attempts: int = 8,
+) -> LineString | None:
+    """
+    Generate one non-overlapping candidate spur from a junction using dynamic adjustment.
+
+    Samples an acute deviation angle `alpha` in `angle_range_deg` with unbiased
+    4-quadrant flipping: side in `{-1, +1}` (p=0.5) and forward/backward
+    orientation in `{alpha, 180° - alpha}` (p=0.5). Collision checks offset the
+    probe by `1.0` m away from `junction_point` so contact with the parent at
+    the junction is not treated as an overlap, and evaluate against both
+    `spatial_index` (over `indexed_geoms`) and the small unindexed
+    `pending_geoms` buffer awaiting the next batched `STRtree` rebuild.
+
+    The direct parent is the indexed spine whose distance to `junction_point`
+    is at most `1.0` m. That parent is excluded from clearance queries. The
+    candidate may touch the parent at the junction and must not cross or
+    re-intersect it later. `min_clearance_m` applies only to non-parent spines.
+    Trim distance is the first intersection of the candidate ray with those
+    other spines buffered by `min_clearance_m`, or with a later parent
+    re-intersection.
+
+    Dynamic collision-avoidance ladder:
+        1. Try all 4 flip quadrants in randomized order at the sampled angle
+           and target length.
+        2. Re-sample up to `max_angle_attempts` alternate angles within
+           `angle_range_deg` across all quadrants.
+        3. Ray-cast length trimming: trim the best bearing to the clearance
+           hit distance and accept if the remaining length is at least
+           `min_allowed_length_m`.
+        4. Drop the candidate (`return None`) if blocked in all directions
+           below `min_allowed_length_m`.
+
+    ARGS:
+        junction_point (Point): Exact point on the parent spine where the new
+            spur begins.
+        parent_tangent_rad (float): Local parent spine bearing in radians at
+            `junction_point`.
+        length_range_m (tuple[float, float]): `(min_len, max_len)` target spur
+            length in meters for the current parent and iteration.
+        angle_range_deg (tuple[float, float]): `(min_deg, max_deg)` acute
+            deviation angle from the parent tangent (e.g., `(15.0, 75.0)`).
+        min_allowed_length_m (float): Absolute minimum spur length in meters
+            permitted after dynamic length trimming.
+        min_clearance_m (float): Minimum gap in meters maintained between a
+            trimmed spur's tip and any blocking spine.
+        indexed_geoms (list[LineString]): Spine geometries currently indexed by
+            `spatial_index`.
+        spatial_index (STRtree): Shapely `STRtree` over `indexed_geoms` for
+            spatial collision queries.
+        pending_geoms (list[LineString]): Recently accepted spur geometries not
+            yet folded into `spatial_index` (checked linearly between batched
+            rebuilds).
+        rng (np.random.Generator): Seeded random generator for reproducibility.
+        max_angle_attempts (int): Maximum alternate angle samples tried before
+            falling back to ray-cast length trimming. Defaults to `8`.
+
+    RETURNS:
+        LineString | None: A valid non-overlapping 2-point `LineString` starting
+            at `junction_point`, or `None` if no valid placement exists.
+
+    RAISES:
+        ValueError: If length or angle ranges, clearance, or `max_angle_attempts`
+            are invalid.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    length_min, length_max = length_range_m
+    angle_min, angle_max = angle_range_deg
+    if not (0.0 < min_allowed_length_m <= length_min <= length_max):
+        raise ValueError("length range is invalid")
+    if not (0.0 < angle_min <= angle_max <= 90.0):
+        raise ValueError("angle range is invalid")
+    if min_clearance_m < 0.0:
+        raise ValueError("min_clearance_m must be >= 0")
+    if max_angle_attempts < 1:
+        raise ValueError("max_angle_attempts must be >= 1")
+
+    target_length = float(rng.uniform(length_min, length_max))
+    parent_geom = _find_parent_geom(junction_point, indexed_geoms)
+
+    def _probe_line(bearing_rad: float, length_m: float) -> LineString:
+        candidate = _ray_linestring(junction_point, bearing_rad, length_m)
+        if length_m <= _SPINE_EPS_M:
+            return candidate
+        start = Point(
+            float(junction_point.x) + _SPINE_EPS_M * math.cos(bearing_rad),
+            float(junction_point.y) + _SPINE_EPS_M * math.sin(bearing_rad),
+        )
+        end = Point(candidate.coords[-1])
+        return LineString([(start.x, start.y), (end.x, end.y)])
+
+    def _clearance_blockers(probe: LineString) -> list[LineString]:
+        blockers: list[LineString] = []
+        query_distance = max(min_clearance_m, 0.0)
+        if len(indexed_geoms) > 0:
+            if query_distance > 0.0:
+                hit_idx = spatial_index.query(
+                    probe,
+                    predicate="dwithin",
+                    distance=query_distance,
+                )
+            else:
+                hit_idx = spatial_index.query(probe, predicate="intersects")
+            for index in hit_idx:
+                geom = indexed_geoms[int(index)]
+                if parent_geom is not None and geom.equals(parent_geom):
+                    continue
+                blockers.append(geom)
+        for geom in pending_geoms:
+            if parent_geom is not None and geom.equals(parent_geom):
+                continue
+            if float(probe.distance(geom)) <= min_clearance_m:
+                blockers.append(geom)
+        return blockers
+
+    def _check_ray(
+        bearing_rad: float,
+        length_m: float,
+    ) -> tuple[bool, LineString | None, float]:
+        candidate = _ray_linestring(junction_point, bearing_rad, length_m)
+        probe = _probe_line(bearing_rad, length_m)
+        parent_hit: float | None = None
+        if parent_geom is not None:
+            parent_hit = _first_hit_distance(
+                candidate,
+                parent_geom,
+                _SPINE_EPS_M,
+            )
+        blockers = _clearance_blockers(probe)
+        parent_ok = parent_geom is None or not _parent_child_conflict(
+            parent_geom,
+            candidate,
+        )
+        if parent_hit is None and not blockers and parent_ok:
+            return True, candidate, length_m
+
+        hit_distances: list[float] = []
+        if parent_hit is not None:
+            hit_distances.append(max(0.0, parent_hit - _SPINE_EPS_M))
+        ray = candidate
+        for blocker in blockers:
+            buffered: BaseGeometry = (
+                blocker.buffer(min_clearance_m)
+                if min_clearance_m > 0.0
+                else blocker
+            )
+            hit = _first_hit_distance(ray, buffered, 0.0)
+            if hit is not None:
+                hit_distances.append(hit)
+        if not hit_distances:
+            return False, None, 0.0
+        avail_len = max(0.0, min(hit_distances))
+        return False, None, avail_len
+
+    quadrants = [(side, flip) for side in (-1, 1) for flip in (False, True)]
+    best_len = 0.0
+    best_bearing: float | None = None
+    for _attempt in range(max_angle_attempts):
+        alpha_deg = float(rng.uniform(angle_min, angle_max))
+        shuffled = quadrants[:]
+        rng.shuffle(shuffled)
+        for side, flip in shuffled:
+            offset_deg = (180.0 - alpha_deg) if flip else alpha_deg
+            bearing_rad = parent_tangent_rad + side * math.radians(offset_deg)
+            ok, geom, avail_len = _check_ray(bearing_rad, target_length)
+            if ok and geom is not None:
+                return geom
+            if avail_len > best_len:
+                best_len = avail_len
+                best_bearing = bearing_rad
+
+    if best_bearing is not None and best_len >= min_allowed_length_m:
+        trimmed_len = min(best_len, target_length)
+        ok, geom, _avail = _check_ray(best_bearing, trimmed_len)
+        if ok and geom is not None:
+            return geom
+    return None
+
+
+def _fractal_draw_spines(
+    spines: GeoDataFrame,
+    current_iteration: int,
+    new_spines_range: tuple[float, float],
+    new_spines_length_range: tuple[float, float],
+    new_spines_angle_range: tuple[float, float],
+    rng: np.random.Generator,
+    length_scale_per_iter: float = 0.6,
+    parent_length_ratio_cap: float = 0.85,
+    reference_length_m: float = 500_000.0,
+    min_junction_spacing_m: float = 25_000.0,
+    min_allowed_length_m: float = 15_000.0,
+    min_clearance_m: float = 5_000.0,
+    end_margin_frac: float = 0.05,
+    max_angle_attempts: int = 8,
+) -> GeoDataFrame:
+    """
+    Execute one fractal generation step, branching new spurs off the latest generation.
+
+    Selects only rows where `generation == current_iteration` as parent spines
+    (so manual master spines at `generation == 0` branch only in iteration `0`)
+    while checking non-overlap against all existing generations
+    (`0..current_iteration`) plus newly accepted sibling spurs. Parents are
+    processed in ascending `spine_id` order. To avoid quadratic index rebuild
+    overhead, accepted spurs accumulate in a small `pending_geoms` buffer
+    checked linearly alongside `spatial_index`, and the `STRtree` is rebuilt
+    in batches every `_STRTREE_REBUILD_BATCH_SIZE` additions. Spur lengths
+    scale down per iteration by `length_scale_per_iter ** current_iteration`
+    and are capped at `parent_length_ratio_cap * parent.length_m`. After
+    capping, a parent is skipped when the capped maximum is below
+    `min_allowed_length_m`; if the capped maximum is below the scaled minimum,
+    the minimum is set equal to that maximum. Direct parent spines are
+    excluded from child clearance queries. Returns the concatenated
+    `GeoDataFrame` containing all prior generations and the newly generated
+    `generation == current_iteration + 1` spines with inherited metadata
+    (`spine_name`, `uplift_epoch`, `uplift_strength`).
+
+    ARGS:
+        spines (GeoDataFrame): Accumulated spine network containing generations
+            `0..current_iteration`.
+        current_iteration (int): Zero-based iteration index (`0` branches off
+            manual spines, `1` branches off gen-1 spines, etc.).
+        new_spines_range (tuple[float, float]): `(min_count, max_count)` spur
+            count per `reference_length_m` of parent spine.
+        new_spines_length_range (tuple[float, float]): Base `(min_len, max_len)`
+            spur length in meters for iteration `0`.
+        new_spines_angle_range (tuple[float, float]): `(min_deg, max_deg)` acute
+            branching angle deviation from parent tangent.
+        rng (np.random.Generator): Seeded random generator passed from
+            `draw_mountain_spines` for deterministic reproducibility.
+        length_scale_per_iter (float): Multiplicative length decay factor in
+            `(0, 1]` applied per iteration (`scale ** current_iteration`).
+            Defaults to `0.6`.
+        parent_length_ratio_cap (float): Maximum ratio of child spur length to
+            its parent spine's length. Defaults to `0.85`.
+        reference_length_m (float): Reference parent length in meters for
+            proportional spur-count scaling. Defaults to `500_000.0`.
+        min_junction_spacing_m (float): Minimum distance in meters between
+            junctions on the same parent spine (scaled down with iteration).
+            Defaults to `25_000.0`.
+        min_allowed_length_m (float): Shortest acceptable spur length in meters
+            after dynamic trimming. Defaults to `15_000.0`.
+        min_clearance_m (float): Minimum clearance buffer in meters between
+            non-joined spines. Defaults to `5_000.0`.
+        end_margin_frac (float): Fractional margin excluded near both parent
+            endpoints. Defaults to `0.05`.
+        max_angle_attempts (int): Maximum alternate angle samples passed to
+            `_resolve_non_overlapping_spur`. Defaults to `8`.
+
+    RETURNS:
+        GeoDataFrame: Updated spine network containing all existing spines plus
+            the newly generated `generation == current_iteration + 1` spines.
+
+    RAISES:
+        ValueError: If `current_iteration < 0`, scaling factors are out of
+            range, or required lineage columns are missing from `spines`.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    if current_iteration < 0:
+        raise ValueError("current_iteration must be >= 0")
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("spines are missing required lineage columns")
+    if not (0.0 < length_scale_per_iter <= 1.0):
+        raise ValueError("length_scale_per_iter must be in (0, 1]")
+    if not (0.0 < parent_length_ratio_cap <= 1.0):
+        raise ValueError("parent_length_ratio_cap must be in (0, 1]")
+    if reference_length_m <= 0.0:
+        raise ValueError("reference_length_m must be > 0")
+    if min_junction_spacing_m < 0.0 or min_clearance_m < 0.0:
+        raise ValueError("spacing and clearance must be >= 0")
+    if min_allowed_length_m <= 0.0:
+        raise ValueError("min_allowed_length_m must be > 0")
+    if end_margin_frac < 0.0 or end_margin_frac >= 0.5:
+        raise ValueError("end_margin_frac must be in [0.0, 0.5)")
+    if max_angle_attempts < 1:
+        raise ValueError("max_angle_attempts must be >= 1")
+    if new_spines_length_range[0] <= 0.0 or (
+        new_spines_length_range[1] < new_spines_length_range[0]
+    ):
+        raise ValueError("new_spines_length_range is invalid")
+
+    parent_rows = spines[spines["generation"] == current_iteration].sort_values(
+        "spine_id"
+    )
+    if parent_rows.empty:
+        return spines.copy()
+
+    scale = length_scale_per_iter**current_iteration
+    iter_len_min = new_spines_length_range[0] * scale
+    iter_len_max = new_spines_length_range[1] * scale
+    iter_spacing = max(min_clearance_m, min_junction_spacing_m * scale)
+
+    indexed_geoms = [_as_linestring(geom) for geom in spines.geometry]
+    spatial_index = STRtree(indexed_geoms)
+    pending_geoms: list[LineString] = []
+    next_spine_id = int(spines["spine_id"].max()) + 1
+    new_records: list[dict[str, object]] = []
+
+    for parent in parent_rows.itertuples(index=False):
+        parent_line = _as_linestring(parent.geometry)
+        parent_len_max = min(
+            iter_len_max,
+            parent_length_ratio_cap * float(parent.length_m),
+        )
+        parent_len_min = iter_len_min
+        if parent_len_max < min_allowed_length_m:
+            continue
+        parent_len_min = min(parent_len_min, parent_len_max)
+
+        junctions = _sample_junction_positions(
+            parent_line,
+            new_spines_range,
+            reference_length_m,
+            iter_spacing,
+            end_margin_frac,
+            rng,
+        )
+        for _arc_dist, junction_pt, tangent_rad in junctions:
+            candidate = _resolve_non_overlapping_spur(
+                junction_pt,
+                tangent_rad,
+                (parent_len_min, parent_len_max),
+                new_spines_angle_range,
+                min_allowed_length_m,
+                min_clearance_m,
+                indexed_geoms,
+                spatial_index,
+                pending_geoms,
+                rng,
+                max_angle_attempts=max_angle_attempts,
+            )
+            if candidate is None:
+                continue
+            new_records.append(
+                {
+                    "spine_id": next_spine_id,
+                    "parent_id": int(parent.spine_id),
+                    "generation": current_iteration + 1,
+                    "length_m": float(candidate.length),
+                    "spine_name": parent.spine_name,
+                    "uplift_epoch": parent.uplift_epoch,
+                    "uplift_strength": parent.uplift_strength,
+                    "geometry": candidate,
+                }
+            )
+            next_spine_id += 1
+            pending_geoms.append(candidate)
+            if len(pending_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+                indexed_geoms.extend(pending_geoms)
+                pending_geoms.clear()
+                spatial_index = STRtree(indexed_geoms)
+
+    if not new_records:
+        return spines.copy()
+    new_gdf = GeoDataFrame(new_records, crs=spines.crs)
+    combined = pd.concat([spines, new_gdf], ignore_index=True)
+    return GeoDataFrame(combined, crs=spines.crs)
+
+
+def _break_spines(
+    spines: GeoDataFrame,
+    rng: np.random.Generator,
+    max_break_angle_deg: float = 5.0,
+    angle_decay_scale: float = 1.5,
+    max_segment_shift_m: float = 25_000.0,
+    max_segment_offset_m: float = 20_000.0,
+    max_segment_length_m: float | None = None,
+    perturb_master_spines: bool = True,
+    junction_snap_tolerance_m: float = 1.0,
+    min_clearance_m: float = 5_000.0,
+) -> GeoDataFrame:
+    """
+    Split spines at child junctions and apply collision-checked local jitter.
+
+    Nodes every parent `LineString` at the exact origin point of each direct
+    child (within `junction_snap_tolerance_m`). When `max_segment_length_m` is
+    set, subdivides long unbroken stretches on both canonical master spines
+    and derived spines, including masters that start as a single long segment.
+    Then perturbs the broken-up sections of both canonical master spines
+    (`generation == 0`, enabled by default) and derived spines. Each original
+    spine remains one row. A child origin farther than
+    `junction_snap_tolerance_m` from its parent raises `ValueError`.
+
+    At each internal break vertex, only the next segment is rotated around
+    that vertex, using a decaying angle distribution on
+    `[0, max_break_angle_deg]`. The remaining downstream chain is then
+    translated by the same displacement so the spine stays connected. A signed
+    lateral offset, drawn uniformly on
+    `[-max_segment_offset_m, max_segment_offset_m]` and applied perpendicular
+    to the incoming segment, then inserts a short jog and steps the downstream
+    section sideways so neighbouring range pieces show a visible discontinuity.
+    Descendants whose junction lies on the moved downstream section are
+    translated by the same vector so junctions stay connected; descendants
+    attached at the break vertex stay put. The local rotation and lateral
+    offset are capped so that any moved vertex, including descendants, shifts
+    by at most `max_segment_shift_m` (on the order of tens of kilometers by
+    default). Before committing each perturbed section (and any translated
+    descendant subtrees attached to it), the candidate geometry is verified
+    against BOTH:
+        1. Intra-spine overlap — no self-intersection or crossing between
+           broken-up sections of the same spine (excluding shared break
+           vertices).
+        2. Inter-spine overlap — parent-child pairs may touch at their shared
+           junction and must not cross later; all other pairs must also keep
+           `min_clearance_m`. Checks use a batched `STRtree` plus a small
+           `dirty_geoms` overlay of recently modified spines rebuilt every
+           `_STRTREE_REBUILD_BATCH_SIZE` updates.
+
+    If an overlap is detected, the angle and lateral offset are halved (up to
+    4 retries) or skipped for that break vertex so the final ridge graph
+    remains overlap-free, with each spine still stored as one `LineString`.
+
+    ARGS:
+        spines (GeoDataFrame): Complete multi-generation spine network produced
+            by `_fractal_draw_spines`.
+        rng (np.random.Generator): Seeded random generator passed from
+            `draw_mountain_spines` for deterministic reproducibility.
+        max_break_angle_deg (float): Maximum absolute angle perturbation in
+            degrees per break. Defaults to `5.0`.
+        angle_decay_scale (float): Exponential decay scale in degrees
+            controlling concentration near `0°` (smaller = tighter around `0°`).
+            Defaults to `1.5`.
+        max_segment_shift_m (float): Maximum allowed displacement in meters of
+            any broken-up section (order of tens of kilometers). Defaults to
+            `25_000.0`.
+        max_segment_offset_m (float): Maximum absolute lateral offset in meters
+            applied to the downstream section at each break, producing a
+            sideways step between neighbouring range pieces. Defaults to
+            `20_000.0`.
+        max_segment_length_m (float | None): Optional maximum straight segment
+            length in meters; segments longer than this are subdivided before
+            perturbation on master and derived spines alike. `None` splits
+            only at child junctions. Defaults to `None`.
+        perturb_master_spines (bool): Whether to apply jitter to canonical
+            master spines (`generation == 0`) in addition to derived spines.
+            Defaults to `True`.
+        junction_snap_tolerance_m (float): Distance tolerance in meters for
+            matching a child's origin point onto its parent `LineString`.
+            Defaults to `1.0`.
+        min_clearance_m (float): Minimum clearance in meters enforced between
+            non-adjacent broken-up sections and spines. Defaults to `5_000.0`.
+
+    RETURNS:
+        GeoDataFrame: Topologically noded and jittered spine network preserving
+            all lineage columns, CRS, and strict non-overlap across all
+            broken-up sections, with local kinks and lateral steps on the
+            perturbed spines.
+
+    RAISES:
+        ValueError: If `max_break_angle_deg < 0`, `angle_decay_scale <= 0`,
+            `max_segment_shift_m < 0`, `max_segment_offset_m < 0`,
+            `max_segment_length_m <= 0`, `min_clearance_m < 0`, required
+            columns are missing, or a child origin lies farther than
+            `junction_snap_tolerance_m` from its parent.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    if max_break_angle_deg < 0.0:
+        raise ValueError("max_break_angle_deg must be >= 0")
+    if angle_decay_scale <= 0.0:
+        raise ValueError("angle_decay_scale must be > 0")
+    if max_segment_shift_m < 0.0:
+        raise ValueError("max_segment_shift_m must be >= 0")
+    if max_segment_offset_m < 0.0:
+        raise ValueError("max_segment_offset_m must be >= 0")
+    if max_segment_length_m is not None and max_segment_length_m <= 0.0:
+        raise ValueError("max_segment_length_m must be > 0")
+    if min_clearance_m < 0.0:
+        raise ValueError("min_clearance_m must be >= 0")
+    if junction_snap_tolerance_m < 0.0:
+        raise ValueError("junction_snap_tolerance_m must be >= 0")
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("spines are missing required lineage columns")
+
+    working = spines.copy().reset_index(drop=True)
+    geom_by_id: dict[int, LineString] = {
+        int(row.spine_id): _as_linestring(row.geometry)
+        for row in working.itertuples(index=False)
+    }
+    parent_of: dict[int, int] = {
+        int(row.spine_id): int(row.parent_id)
+        for row in working.itertuples(index=False)
+    }
+    children_of: dict[int, list[int]] = {spine_id: [] for spine_id in geom_by_id}
+    for spine_id, parent_id in parent_of.items():
+        if parent_id >= 0:
+            if parent_id not in children_of:
+                raise ValueError("parent_id does not match any spine_id")
+            children_of[parent_id].append(spine_id)
+
+    for parent_id, child_ids in children_of.items():
+        parent_line = geom_by_id[parent_id]
+        junction_distances: list[float] = []
+        for child_id in child_ids:
+            child_line = geom_by_id[child_id]
+            child_start = Point(child_line.coords[0])
+            if float(child_start.distance(parent_line)) > junction_snap_tolerance_m:
+                raise ValueError(
+                    "child origin is farther than junction_snap_tolerance_m"
+                )
+            snap_distance = float(parent_line.project(child_start))
+            snapped = parent_line.interpolate(snap_distance)
+            child_coords = _line_coords(child_line)
+            child_coords[0] = (float(snapped.x), float(snapped.y))
+            geom_by_id[child_id] = LineString(child_coords)
+            junction_distances.append(snap_distance)
+        noded = _insert_distances_on_line(parent_line, junction_distances)
+        if max_segment_length_m is not None:
+            noded = _subdivide_long_segments(noded, max_segment_length_m)
+        geom_by_id[parent_id] = noded
+
+    if max_segment_length_m is not None:
+        for spine_id, line in list(geom_by_id.items()):
+            geom_by_id[spine_id] = _subdivide_long_segments(
+                line,
+                max_segment_length_m,
+            )
+
+    if max_break_angle_deg > 0.0 or max_segment_offset_m > 0.0:
+        spine_ids = [
+            int(spine_id)
+            for spine_id in working.sort_values(
+                ["generation", "spine_id"]
+            )["spine_id"].tolist()
+        ]
+        generation_of = {
+            int(row.spine_id): int(row.generation)
+            for row in working.itertuples(index=False)
+        }
+        current_ids = list(geom_by_id)
+        current_geoms = [geom_by_id[spine_id] for spine_id in current_ids]
+        spatial_index = STRtree(current_geoms)
+        dirty_geoms: dict[int, LineString] = {}
+        id_to_index = {
+            spine_id: index for index, spine_id in enumerate(current_ids)
+        }
+
+        def _geom_for(spine_id: int, overrides: dict[int, LineString]) -> LineString:
+            if spine_id in overrides:
+                return overrides[spine_id]
+            if spine_id in dirty_geoms:
+                return dirty_geoms[spine_id]
+            return geom_by_id[spine_id]
+
+        def _candidate_ok(overrides: dict[int, LineString]) -> bool:
+            moved_ids = set(overrides)
+            for spine_id, geom in overrides.items():
+                if not geom.is_simple:
+                    return False
+            checked: set[tuple[int, int]] = set()
+            for spine_id in moved_ids:
+                geom = overrides[spine_id]
+                query_distance = max(min_clearance_m, _SPINE_EPS_M)
+                hit_idx = spatial_index.query(
+                    geom,
+                    predicate="dwithin",
+                    distance=query_distance,
+                )
+                neighbor_ids = {
+                    current_ids[int(index)]
+                    for index in hit_idx
+                    if current_ids[int(index)] not in dirty_geoms
+                    and current_ids[int(index)] not in moved_ids
+                }
+                neighbor_ids.update(
+                    dirty_id
+                    for dirty_id in dirty_geoms
+                    if dirty_id not in moved_ids
+                )
+                neighbor_ids.update(moved_ids - {spine_id})
+                for other_id in neighbor_ids:
+                    pair = (min(spine_id, other_id), max(spine_id, other_id))
+                    if pair in checked:
+                        continue
+                    checked.add(pair)
+                    other_geom = _geom_for(other_id, overrides)
+                    parent_child = (
+                        parent_of.get(spine_id) == other_id
+                        or parent_of.get(other_id) == spine_id
+                    )
+                    if parent_child:
+                        if parent_of.get(spine_id) == other_id:
+                            conflict = _parent_child_conflict(other_geom, geom)
+                        else:
+                            conflict = _parent_child_conflict(geom, other_geom)
+                    else:
+                        conflict = float(geom.distance(other_geom)) < min_clearance_m
+                    if conflict:
+                        return False
+            return True
+
+        for spine_id in spine_ids:
+            if generation_of[spine_id] == 0 and not perturb_master_spines:
+                continue
+            coords = _line_coords(geom_by_id[spine_id])
+            if len(coords) < 3:
+                continue
+            for vertex_index in range(len(coords) - 2, 0, -1):
+                coords = _line_coords(geom_by_id[spine_id])
+                pivot = coords[vertex_index]
+                prev_point = coords[vertex_index - 1]
+                next_point = coords[vertex_index + 1]
+                downstream_points = coords[vertex_index + 1 :]
+                moved_child_ids: set[int] = set()
+                for child_id in children_of[spine_id]:
+                    child_start = geom_by_id[child_id].coords[0]
+                    on_downstream = any(
+                        math.hypot(
+                            float(child_start[0]) - point[0],
+                            float(child_start[1]) - point[1],
+                        )
+                        <= _SPINE_EPS_M
+                        for point in downstream_points
+                    )
+                    if on_downstream:
+                        moved_child_ids.add(child_id)
+                        moved_child_ids.update(
+                            _collect_descendant_ids(child_id, children_of)
+                        )
+
+                if max_break_angle_deg > 0.0:
+                    magnitude = _truncated_exponential(
+                        rng,
+                        angle_decay_scale,
+                        max_break_angle_deg,
+                    )
+                    angle_sign = -1.0 if float(rng.random()) < 0.5 else 1.0
+                    delta_deg = angle_sign * magnitude
+                else:
+                    delta_deg = 0.0
+                delta_rad = _clamp_rotation_rad(
+                    math.radians(delta_deg),
+                    pivot,
+                    [next_point],
+                    max_segment_shift_m,
+                )
+                perp_x, perp_y = _unit_perp(
+                    pivot[0] - prev_point[0],
+                    pivot[1] - prev_point[1],
+                )
+                if max_segment_offset_m > 0.0 and (perp_x != 0.0 or perp_y != 0.0):
+                    offset_sign = -1.0 if float(rng.random()) < 0.5 else 1.0
+                    offset_m = offset_sign * float(
+                        rng.uniform(0.0, max_segment_offset_m)
+                    )
+                else:
+                    offset_m = 0.0
+                accepted = False
+                for _retry in range(_BREAK_HALVING_RETRIES + 1):
+                    rotated_next = _rotate_xy(
+                        next_point[0],
+                        next_point[1],
+                        pivot[0],
+                        pivot[1],
+                        delta_rad,
+                    )
+                    rot_dx = rotated_next[0] - next_point[0]
+                    rot_dy = rotated_next[1] - next_point[1]
+                    clamped_offset_m = _clamp_offset_to_shift(
+                        offset_m,
+                        rot_dx,
+                        rot_dy,
+                        perp_x,
+                        perp_y,
+                        max_segment_shift_m,
+                    )
+                    offset_dx = clamped_offset_m * perp_x
+                    offset_dy = clamped_offset_m * perp_y
+                    dx = rot_dx + offset_dx
+                    dy = rot_dy + offset_dy
+                    new_coords = list(coords[: vertex_index + 1])
+                    if math.hypot(offset_dx, offset_dy) > _SPINE_EPS_M:
+                        new_coords.append(
+                            (pivot[0] + offset_dx, pivot[1] + offset_dy)
+                        )
+                    new_coords.extend(
+                        _translate_xy(x, y, dx, dy)
+                        for x, y in coords[vertex_index + 1 :]
+                    )
+                    overrides = {spine_id: LineString(new_coords)}
+                    for moved_id in moved_child_ids:
+                        overrides[moved_id] = _translate_linestring(
+                            geom_by_id[moved_id],
+                            dx,
+                            dy,
+                        )
+                    if _candidate_ok(overrides):
+                        for moved_id, moved_geom in overrides.items():
+                            geom_by_id[moved_id] = moved_geom
+                            dirty_geoms[moved_id] = moved_geom
+                            current_geoms[id_to_index[moved_id]] = moved_geom
+                        accepted = True
+                        break
+                    delta_rad *= 0.5
+                    offset_m *= 0.5
+                if accepted and len(dirty_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+                    current_geoms = [
+                        geom_by_id[current_id] for current_id in current_ids
+                    ]
+                    spatial_index = STRtree(current_geoms)
+                    dirty_geoms.clear()
+
+    working["geometry"] = [
+        geom_by_id[int(spine_id)] for spine_id in working["spine_id"].tolist()
+    ]
+    working["length_m"] = working.geometry.length.astype(float)
+    return GeoDataFrame(working, crs=spines.crs)
+
+
+def _branch_int(value: object) -> int:
+    return int(cast(int, value))
+
+
+def _branch_line(value: object) -> LineString:
+    return _as_linestring(value)
+
+
+def _seed_distances(length_m: float, spacing_m: float) -> list[float]:
+    if length_m <= 0.0:
+        return []
+    distances = [
+        float(distance)
+        for distance in np.arange(0.0, length_m, spacing_m)
+    ]
+    if not distances or length_m - distances[-1] > _SPINE_EPS_M:
+        distances.append(length_m)
+    return distances
+
+
+def _sample_corridor_attractors(
+    corridor: BaseGeometry,
+    master_union: BaseGeometry,
+    corridor_half_width_m: float,
+    spacing_m: float,
+    kill_radius_m: float,
+    rng: np.random.Generator,
+    falloff_power: float = 1.5,
+    perlin_frequency: float = 3.0e-6,
+    perlin_floor: float = 0.25,
+) -> list[tuple[float, float]]:
+    minx, miny, maxx, maxy = corridor.bounds
+    if maxx < minx or maxy < miny:
+        return []
+    xs = np.arange(minx, maxx + spacing_m, spacing_m)
+    ys = np.arange(miny, maxy + spacing_m, spacing_m)
+    candidates: list[tuple[float, float]] = []
+    candidate_distances: list[float] = []
+    jitter_scale = 0.45 * spacing_m
+    for x_coord in xs:
+        for y_coord in ys:
+            jitter_x = float(rng.uniform(-jitter_scale, jitter_scale))
+            jitter_y = float(rng.uniform(-jitter_scale, jitter_scale))
+            point = Point(float(x_coord) + jitter_x, float(y_coord) + jitter_y)
+            if not corridor.contains(point):
+                continue
+            distance = float(point.distance(master_union))
+            if distance <= kill_radius_m:
+                continue
+            candidates.append((float(point.x), float(point.y)))
+            candidate_distances.append(distance)
+
+    if not candidates:
+        return []
+
+    n_candidates = len(candidates)
+    distances_arr = np.asarray(candidate_distances, dtype=np.float64)
+    if falloff_power == 0.0:
+        radial_weights = np.ones(n_candidates, dtype=np.float64)
+    else:
+        normalized = np.clip(
+            1.0 - distances_arr / corridor_half_width_m,
+            0.0,
+            1.0,
+        )
+        radial_weights = np.power(normalized, falloff_power)
+
+    if perlin_floor == 1.0:
+        perlin_weights = np.ones(n_candidates, dtype=np.float64)
+    else:
+        coords_arr = np.asarray(candidates, dtype=np.float64)
+        perlin_seed = int(rng.integers(0, 2**31 - 1))
+        perlin_x = (coords_arr[:, 0] * perlin_frequency).astype(np.float32)[None, :]
+        perlin_y = (coords_arr[:, 1] * perlin_frequency).astype(np.float32)[None, :]
+        perlin_vals = perlin_noise_2d(
+            perlin_x,
+            perlin_y,
+            perlin_seed,
+        )[0].astype(np.float64)
+        perlin_weights = perlin_floor + (1.0 - perlin_floor) * perlin_vals
+
+    keep_probs = radial_weights * perlin_weights
+    draws = rng.random(n_candidates)
+    return [
+        coord
+        for coord, keep in zip(candidates, draws < keep_probs, strict=True)
+        if bool(keep)
+    ]
+
+
+def _kill_consumed_attractors(
+    attractors: list[tuple[float, float]],
+    node_xy: list[tuple[float, float]],
+    kill_radius_m: float,
+) -> list[tuple[float, float]]:
+    if not attractors or not node_xy:
+        return attractors
+    attractor_xy = np.asarray(attractors, dtype=np.float64)
+    nodes = np.asarray(node_xy, dtype=np.float64)
+    delta = attractor_xy[:, None, :] - nodes[None, :, :]
+    min_dist = np.sqrt(np.min(np.sum(delta * delta, axis=2), axis=1))
+    keep = min_dist > kill_radius_m
+    return [
+        (float(x_coord), float(y_coord))
+        for (x_coord, y_coord), kept in zip(attractors, keep, strict=True)
+        if bool(kept)
+    ]
+
+
+def _assign_attractor_pulls(
+    attractors: list[tuple[float, float]],
+    node_xy: list[tuple[float, float]],
+    influence_radius_m: float,
+) -> dict[int, list[tuple[float, float]]]:
+    if not attractors or not node_xy:
+        return {}
+    attractor_xy = np.asarray(attractors, dtype=np.float64)
+    nodes = np.asarray(node_xy, dtype=np.float64)
+    delta = attractor_xy[:, None, :] - nodes[None, :, :]
+    distances = np.sqrt(np.sum(delta * delta, axis=2))
+    nearest_idx = np.argmin(distances, axis=1)
+    nearest_dist = distances[np.arange(len(attractors)), nearest_idx]
+    pulls: dict[int, list[tuple[float, float]]] = {}
+    for attractor, node_idx, distance in zip(
+        attractors,
+        nearest_idx,
+        nearest_dist,
+        strict=True,
+    ):
+        if float(distance) <= influence_radius_m:
+            pulls.setdefault(int(node_idx), []).append(attractor)
+    return pulls
+
+
+def _mean_unit_direction(
+    node: tuple[float, float],
+    attractors: list[tuple[float, float]],
+) -> tuple[float, float] | None:
+    sum_x = 0.0
+    sum_y = 0.0
+    for attractor in attractors:
+        dx = attractor[0] - node[0]
+        dy = attractor[1] - node[1]
+        length = math.hypot(dx, dy)
+        if length <= _SPINE_EPS_M:
+            continue
+        sum_x += dx / length
+        sum_y += dy / length
+    magnitude = math.hypot(sum_x, sum_y)
+    if magnitude <= _SPINE_EPS_M:
+        return None
+    return (sum_x / magnitude, sum_y / magnitude)
+
+
+def _colonization_parent_geom(
+    node_idx: int,
+    node_xy: list[tuple[float, float]],
+    node_parent: list[int],
+    node_root: list[int],
+    master_geoms: dict[int, LineString],
+) -> LineString:
+    parent_idx = node_parent[node_idx]
+    if parent_idx < 0:
+        return master_geoms[node_root[node_idx]]
+    return LineString([node_xy[parent_idx], node_xy[node_idx]])
+
+
+def _intersection_is_shared_junction(
+    geom_a: LineString,
+    geom_b: LineString,
+) -> bool:
+    if geom_a.crosses(geom_b):
+        return False
+    inter = geom_a.intersection(geom_b)
+    if inter.is_empty:
+        return False
+    if inter.geom_type in {"LineString", "MultiLineString"}:
+        return False
+    points = _collect_points(inter)
+    if not points:
+        return False
+    ends_a = (Point(geom_a.coords[0]), Point(geom_a.coords[-1]))
+    ends_b = (Point(geom_b.coords[0]), Point(geom_b.coords[-1]))
+    for point in points:
+        near_a = min(float(point.distance(end)) for end in ends_a) <= _SPINE_EPS_M
+        near_b = min(float(point.distance(end)) for end in ends_b) <= _SPINE_EPS_M
+        if not (near_a and near_b):
+            return False
+    return True
+
+
+def _colonization_candidate_ok(
+    candidate: LineString,
+    parent_geom: LineString,
+    indexed_geoms: list[LineString],
+    spatial_index: STRtree,
+    pending_geoms: list[LineString],
+    min_clearance_m: float,
+) -> bool:
+    if candidate.is_empty or float(candidate.length) <= _SPINE_EPS_M:
+        return False
+    if not candidate.is_simple:
+        return False
+    if _parent_child_conflict(parent_geom, candidate):
+        return False
+    query_distance = max(min_clearance_m, _SPINE_EPS_M)
+    hit_idx = spatial_index.query(
+        candidate,
+        predicate="dwithin",
+        distance=query_distance,
+    )
+    neighbors = [indexed_geoms[int(index)] for index in hit_idx]
+    neighbors.extend(pending_geoms)
+    seen: set[int] = set()
+    for other in neighbors:
+        other_key = id(other)
+        if other_key in seen or other is parent_geom:
+            continue
+        seen.add(other_key)
+        if other.equals(parent_geom):
+            continue
+        if _intersection_is_shared_junction(candidate, other):
+            continue
+        if candidate.crosses(other):
+            return False
+        if float(candidate.distance(other)) < min_clearance_m:
+            return False
+    return True
+
+
+def _node_degree(
+    node_idx: int,
+    node_parent: list[int],
+    node_children: list[list[int]],
+) -> int:
+    degree = len(node_children[node_idx])
+    if node_parent[node_idx] >= 0:
+        degree += 1
+    return degree
+
+
+def _walk_branch_nodes(
+    start_idx: int,
+    next_idx: int,
+    node_parent: list[int],
+    node_children: list[list[int]],
+) -> list[int]:
+    chain = [start_idx, next_idx]
+    current = next_idx
+    while _node_degree(current, node_parent, node_children) == 2:
+        children = node_children[current]
+        if len(children) != 1:
+            break
+        current = children[0]
+        chain.append(current)
+    return chain
+
+
+def _extract_colonized_branches(
+    node_xy: list[tuple[float, float]],
+    node_parent: list[int],
+    node_root: list[int],
+    node_children: list[list[int]],
+    min_spur_length_m: float,
+) -> list[dict[str, object]]:
+    raw_branches: list[dict[str, object]] = []
+    next_branch_id = 0
+    start_nodes = [
+        node_idx
+        for node_idx in range(len(node_xy))
+        if node_children[node_idx]
+        and (
+            node_parent[node_idx] < 0
+            or _node_degree(node_idx, node_parent, node_children) != 2
+        )
+    ]
+    branch_ending_at: dict[int, int] = {}
+    for start_idx in start_nodes:
+        for child_idx in node_children[start_idx]:
+            chain = _walk_branch_nodes(
+                start_idx,
+                child_idx,
+                node_parent,
+                node_children,
+            )
+            geom = LineString([node_xy[node_idx] for node_idx in chain])
+            if float(geom.length) <= _SPINE_EPS_M:
+                continue
+            raw_branches.append(
+                {
+                    "branch_id": next_branch_id,
+                    "start_idx": start_idx,
+                    "end_idx": chain[-1],
+                    "root_spine_id": node_root[start_idx],
+                    "geometry": geom,
+                    "parent_branch_id": None,
+                }
+            )
+            branch_ending_at[chain[-1]] = next_branch_id
+            next_branch_id += 1
+
+    for branch in raw_branches:
+        start_idx = _branch_int(branch["start_idx"])
+        if node_parent[start_idx] >= 0:
+            branch["parent_branch_id"] = branch_ending_at.get(start_idx)
+
+    changed = True
+    while changed:
+        changed = False
+        children_of: dict[int, list[int]] = {
+            _branch_int(branch["branch_id"]): [] for branch in raw_branches
+        }
+        for branch in raw_branches:
+            parent_branch_id = branch["parent_branch_id"]
+            if parent_branch_id is not None:
+                children_of[_branch_int(parent_branch_id)].append(
+                    _branch_int(branch["branch_id"])
+                )
+        survivors: list[dict[str, object]] = []
+        for branch in raw_branches:
+            branch_id = _branch_int(branch["branch_id"])
+            geom = _branch_line(branch["geometry"])
+            is_terminal = not children_of[branch_id]
+            if is_terminal and float(geom.length) < min_spur_length_m:
+                changed = True
+                continue
+            survivors.append(branch)
+        raw_branches = survivors
+
+    if not raw_branches:
+        return []
+
+    # Re-collapse any degree-2 joints left by pruning.
+    by_id = {
+        _branch_int(branch["branch_id"]): branch for branch in raw_branches
+    }
+    children_of = {branch_id: [] for branch_id in by_id}
+    for branch in raw_branches:
+        parent_branch_id = branch["parent_branch_id"]
+        if (
+            parent_branch_id is not None
+            and _branch_int(parent_branch_id) in by_id
+        ):
+            children_of[_branch_int(parent_branch_id)].append(
+                _branch_int(branch["branch_id"])
+            )
+        elif parent_branch_id is not None:
+            branch["parent_branch_id"] = None
+
+    collapsed: list[dict[str, object]] = []
+    consumed: set[int] = set()
+
+    def _collapse_from(branch_id: int) -> dict[str, object]:
+        branch = by_id[branch_id]
+        coords = _line_coords(_branch_line(branch["geometry"]))
+        current_id = branch_id
+        while len(children_of[current_id]) == 1:
+            child_id = children_of[current_id][0]
+            child_coords = _line_coords(_branch_line(by_id[child_id]["geometry"]))
+            coords.extend(child_coords[1:])
+            consumed.add(child_id)
+            current_id = child_id
+        collapsed_branch = dict(branch)
+        collapsed_branch["geometry"] = LineString(coords)
+        collapsed_branch["end_idx"] = by_id[current_id]["end_idx"]
+        collapsed_branch["child_source_id"] = current_id
+        return collapsed_branch
+
+    roots = [
+        _branch_int(branch["branch_id"])
+        for branch in raw_branches
+        if branch["parent_branch_id"] is None
+    ]
+    queue = list(roots)
+    collapsed_by_source: dict[int, dict[str, object]] = {}
+    while queue:
+        branch_id = queue.pop(0)
+        if branch_id in consumed:
+            continue
+        collapsed_branch = _collapse_from(branch_id)
+        collapsed.append(collapsed_branch)
+        collapsed_by_source[branch_id] = collapsed_branch
+        source_id = _branch_int(collapsed_branch["child_source_id"])
+        queue.extend(children_of[source_id])
+
+    for collapsed_branch in collapsed:
+        parent_branch_id = collapsed_branch["parent_branch_id"]
+        if parent_branch_id is None:
+            continue
+        parent_source = _branch_int(parent_branch_id)
+        while parent_source in consumed:
+            parent_branch = by_id[parent_source]
+            ancestor = parent_branch["parent_branch_id"]
+            if ancestor is None:
+                break
+            parent_source = _branch_int(ancestor)
+        if parent_source in collapsed_by_source:
+            collapsed_branch["parent_branch_id"] = parent_source
+        else:
+            collapsed_branch["parent_branch_id"] = None
+
+    children_collapsed: dict[int, list[int]] = {
+        _branch_int(branch["branch_id"]): [] for branch in collapsed
+    }
+    for branch in collapsed:
+        parent_branch_id = branch["parent_branch_id"]
+        if parent_branch_id is not None:
+            children_collapsed[_branch_int(parent_branch_id)].append(
+                _branch_int(branch["branch_id"])
+            )
+
+    strahler: dict[int, int] = {}
+
+    def _assign_strahler(branch_id: int) -> int:
+        child_ids = children_collapsed[branch_id]
+        if not child_ids:
+            strahler[branch_id] = 1
+            return 1
+        child_orders = [_assign_strahler(child_id) for child_id in child_ids]
+        highest = max(child_orders)
+        if child_orders.count(highest) >= 2:
+            strahler[branch_id] = highest + 1
+        else:
+            strahler[branch_id] = highest
+        return strahler[branch_id]
+
+    for branch in collapsed:
+        if branch["parent_branch_id"] is None:
+            _assign_strahler(_branch_int(branch["branch_id"]))
+    for branch in collapsed:
+        branch["strahler"] = strahler[_branch_int(branch["branch_id"])]
+
+    # Stable outward order so parent ids are assigned before children.
+    ordered: list[dict[str, object]] = []
+    remaining = {
+        _branch_int(branch["branch_id"]): branch for branch in collapsed
+    }
+    ready = [
+        branch
+        for branch in collapsed
+        if branch["parent_branch_id"] is None
+    ]
+    while ready:
+        branch = ready.pop(0)
+        ordered.append(branch)
+        remaining.pop(_branch_int(branch["branch_id"]), None)
+        ready.extend(
+            remaining[child_id]
+            for child_id in children_collapsed[_branch_int(branch["branch_id"])]
+            if child_id in remaining
+        )
+    return ordered
+
+
+def _map_inverted_strahler(
+    order: int,
+    order_max: int,
+    max_generations: int,
+) -> int:
+    if max_generations <= 1 or order_max <= 1:
+        return 1
+    scaled = (order_max - order) / (order_max - 1)
+    generation = 1 + int(scaled * (max_generations - 1) + 0.5)
+    return min(max_generations, max(1, generation))
+
+
+def _colonize_mountain_spines(
+    spines: GeoDataFrame,
+    rng: np.random.Generator,
+    corridor_half_width_m: float = 250_000.0,
+    attractor_spacing_m: float = 35_000.0,
+    attractor_falloff_power: float = 1.5,
+    attractor_perlin_frequency: float = 3.0e-6,
+    attractor_perlin_floor: float = 0.25,
+    influence_radius_m: float = 180_000.0,
+    kill_radius_m: float = 30_000.0,
+    step_length_m: float = 20_000.0,
+    seed_node_spacing_m: float = 40_000.0,
+    max_steps: int = 200,
+    max_generations: int = 3,
+    min_spur_length_m: float = 15_000.0,
+    min_clearance_m: float = 4_000.0,
+    direction_jitter_deg: float = 8.0,
+    exclusion_mask_geoms: Sequence[BaseGeometry] | None = None,
+) -> GeoDataFrame:
+    """
+    Grow a non-overlapping branching mountain spine network via Space Colonization.
+
+    Scatters attractor points inside an uplift corridor around the canonical
+    master spines (`generation == 0`)—optionally excluding forbidden zones such
+    as ocean polygons—thinned by radial distance falloff from the master spines
+    and a low-frequency 2D Perlin density field (`perlin_noise_2d`) so mountain
+    belts taper naturally into outer foothills and form organic salients rather
+    than uniform-width bands. Iteratively grows ridge branches outward from
+    seed nodes sampled along the master spines; on each tick, every active
+    attractor pulls only its nearest ridge node within `influence_radius_m`, so
+    competing branches naturally curve away from each other, fill the mountain
+    belt, and terminate once attractors are consumed within `kill_radius_m`.
+
+    After growth stops, the emergent node-edge tree is decomposed into branch
+    `LineString`s, pruned below `min_spur_length_m`, and assigned hierarchical
+    `generation` values in `1..max_generations` by inverting Horton–Strahler
+    branch order (so major primary spurs receive `generation == 1` and the
+    finest outer foothills receive `generation == max_generations`). Uses pure
+    NumPy + Shapely `STRtree` (batched rebuilds every
+    `_STRTREE_REBUILD_BATCH_SIZE` segments) with no extra package dependencies.
+
+    ARGS:
+        spines (GeoDataFrame): Master spine network (`generation == 0`) loaded
+            by `_load_epoch_spines`.
+        rng (np.random.Generator): Seeded random generator passed from
+            `draw_mountain_spines` for deterministic reproducibility.
+        corridor_half_width_m (float): Maximum distance in meters from master
+            spines defining the attractor scattering belt (scales mountain-belt
+            width). Defaults to `250_000.0`.
+        attractor_spacing_m (float): Nominal spacing in meters between jittered
+            attractor points (smaller = denser, bushier ridge network).
+            Defaults to `35_000.0`.
+        attractor_falloff_power (float): Exponent (`>= 0.0`) for radial
+            distance thinning `(1 - d / corridor_half_width_m) ** power`;
+            `0.0` disables radial decay, higher values concentrate spurs near
+            the master axis and taper outer foothills. Defaults to `1.5`.
+        attractor_perlin_frequency (float): Spatial frequency in cycles per
+            meter (`> 0.0`) for low-frequency Perlin clustering of attractors
+            into salients and massifs. Defaults to `3.0e-6`.
+        attractor_perlin_floor (float): Minimum multiplier in `[0.0, 1.0]` for
+            Perlin troughs (`floor + (1 - floor) * perlin`); `1.0` disables
+            Perlin modulation. Defaults to `0.25`.
+        influence_radius_m (float): Maximum distance in meters at which an
+            attractor can attract a ridge node (`> kill_radius_m`). Defaults to
+            `180_000.0`.
+        kill_radius_m (float): Distance in meters within which a ridge node
+            consumes and removes nearby attractors (`>= step_length_m`).
+            Defaults to `30_000.0`.
+        step_length_m (float): Growth increment in meters added per active node
+            on each colonization tick. Defaults to `20_000.0`.
+        seed_node_spacing_m (float): Arc-length spacing in meters for initial
+            seed nodes placed along each master spine. Defaults to `40_000.0`.
+        max_steps (int): Hard cap on colonization ticks to guarantee
+            termination. Defaults to `200`.
+        max_generations (int): Maximum derived generation depth (`>= 1`) mapped
+            from inverted Strahler branch order. Defaults to `3`.
+        min_spur_length_m (float): Minimum branch length in meters retained
+            after tree extraction; shorter terminal stubs are pruned. Defaults
+            to `15_000.0`.
+        min_clearance_m (float): Minimum separation in meters enforced between
+            newly grown segments and non-parent ridges. Defaults to `4_000.0`.
+        direction_jitter_deg (float): Small angular noise in degrees added to
+            each growth step for organic curvature. Defaults to `8.0`.
+        exclusion_mask_geoms (Sequence[BaseGeometry] | None): Optional polygons
+            (e.g., ocean masks) in the spine CRS where attractors are discarded
+            so spurs stop/curve short of coastlines. Defaults to `None`.
+
+    RETURNS:
+        GeoDataFrame: Multi-generation `LineString` spine network containing
+            the original `generation == 0` master spines plus colonized derived
+            branches (`generation` in `1..max_generations`) preserving the
+            standard lineage schema (`spine_id`, `parent_id`, `generation`,
+            `length_m`, `spine_name`, `uplift_epoch`, `uplift_strength`,
+            `geometry`).
+
+    RAISES:
+        ValueError: If lineage columns are missing, distance/radius bounds are
+            inconsistent (`kill_radius_m >= influence_radius_m`,
+            `step_length_m <= 0`, `corridor_half_width_m <= 0`,
+            `attractor_spacing_m <= 0`), `attractor_falloff_power < 0`,
+            `attractor_perlin_frequency <= 0`, `attractor_perlin_floor` is
+            outside `[0.0, 1.0]`, `max_steps < 1`, or `max_generations < 1`.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate lineage columns and geometric parameter bounds
+    ##    (0 < step_length_m <= kill_radius_m < influence_radius_m,
+    ##     corridor_half_width_m > 0, attractor_spacing_m > 0, max_steps >= 1, max_generations >= 1)
+    ## 2. Build uplift corridor union around generation == 0 master spines buffered by corridor_half_width_m
+    ##    (optionally weighted per spine by uplift_strength); subtract exclusion_mask_geoms if provided
+    ## 3. Sample jittered attractor points across the corridor at nominal spacing attractor_spacing_m,
+    ##    thinned by radial distance falloff and low-frequency Perlin density modulation:
+    ##      - Generate grid over corridor bounds, add uniform jitter in [-0.45, 0.45] * spacing
+    ##      - Filter to points strictly inside the corridor and farther than kill_radius_m from master spines
+    ##      - Keep each point with probability (1 - d / corridor_half_width_m)**falloff * (floor + (1 - floor) * perlin)
+    ## 4. Seed initial graph nodes along every master spine at seed_node_spacing_m:
+    ##      - Each seed node stores (xy, root_spine_id, parent_node_idx=-1, master_metadata)
+    ##      - Initialize batched STRtree over existing master LineStrings + empty pending_segments list
+    ## 5. Run space colonization loop for up to max_steps ticks (stopping early if no attractors remain
+    ##    or no node is pulled):
+    ##      a. Remove attractors within kill_radius_m of any existing ridge node (vectorized NumPy / STRtree)
+    ##      b. For each remaining attractor, find nearest ridge node within influence_radius_m
+    ##      c. For each pulled node, average unit vectors toward its assigned attractors,
+    ##         apply small random rotation in [-direction_jitter_deg, +direction_jitter_deg],
+    ##         and propose new_node = node_xy + step_length_m * unit_dir
+    ##      d. Reject proposed segment if it crosses or violates min_clearance_m against non-parent segments
+    ##         (checked via batched STRtree + pending_segments; rebuild STRtree every _STRTREE_REBUILD_BATCH_SIZE)
+    ##      e. Append accepted node & directed tree edge (parent_node -> child_node)
+    ## 6. Extract branch LineStrings from the directed node tree:
+    ##      - Collapse degree-2 chains between branch forks / tips into single LineStrings
+    ##      - Prune terminal stub branches shorter than min_spur_length_m
+    ##      - Compute Horton-Strahler order bottom-up from tips to master junctions, then map inverted order
+    ##        onto generation in 1..max_generations (largest/longest branches -> 1, finest tips -> max_generations)
+    ##      - Assign sequential spine_id, parent_id (parent branch or master spine_id), length_m,
+    ##        and inherit (spine_name, uplift_epoch, uplift_strength) from the root master spine
+    ## 7. Concatenate master spines with derived branch GeoDataFrame (preserving CRS) and return
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("spines are missing required lineage columns")
+    if step_length_m <= 0.0:
+        raise ValueError("step_length_m must be > 0")
+    if corridor_half_width_m <= 0.0:
+        raise ValueError("corridor_half_width_m must be > 0")
+    if attractor_spacing_m <= 0.0:
+        raise ValueError("attractor_spacing_m must be > 0")
+    if attractor_falloff_power < 0.0:
+        raise ValueError("attractor_falloff_power must be >= 0")
+    if attractor_perlin_frequency <= 0.0:
+        raise ValueError("attractor_perlin_frequency must be > 0")
+    if attractor_perlin_floor < 0.0 or attractor_perlin_floor > 1.0:
+        raise ValueError("attractor_perlin_floor must be in [0.0, 1.0]")
+    if kill_radius_m >= influence_radius_m:
+        raise ValueError("kill_radius_m must be < influence_radius_m")
+    if kill_radius_m < step_length_m:
+        raise ValueError("kill_radius_m must be >= step_length_m")
+    if max_steps < 1:
+        raise ValueError("max_steps must be >= 1")
+    if max_generations < 1:
+        raise ValueError("max_generations must be >= 1")
+    if seed_node_spacing_m <= 0.0:
+        raise ValueError("seed_node_spacing_m must be > 0")
+    if min_spur_length_m < 0.0:
+        raise ValueError("min_spur_length_m must be >= 0")
+    if min_clearance_m < 0.0:
+        raise ValueError("min_clearance_m must be >= 0")
+
+    masters = spines[spines["generation"] == 0].copy().reset_index(drop=True)
+    if masters.empty:
+        return spines.copy()
+
+    master_ids = [int(spine_id) for spine_id in masters["spine_id"].tolist()]
+    master_geoms = {
+        int(row.spine_id): _as_linestring(row.geometry)
+        for row in masters.itertuples(index=False)
+    }
+    master_meta = {
+        int(row.spine_id): (
+            row.spine_name,
+            row.uplift_epoch,
+            row.uplift_strength,
+        )
+        for row in masters.itertuples(index=False)
+    }
+    master_union = unary_union(list(master_geoms.values()))
+    corridor: BaseGeometry = unary_union(
+        [
+            geom.buffer(corridor_half_width_m)
+            for geom in master_geoms.values()
+        ]
+    )
+    if exclusion_mask_geoms:
+        exclusion_union = unary_union(
+            [
+                geom
+                for geom in exclusion_mask_geoms
+                if geom is not None and not geom.is_empty
+            ]
+        )
+        if not exclusion_union.is_empty:
+            corridor = corridor.difference(exclusion_union)
+    if corridor.is_empty:
+        return masters
+
+    attractors = _sample_corridor_attractors(
+        corridor,
+        master_union,
+        corridor_half_width_m,
+        attractor_spacing_m,
+        kill_radius_m,
+        rng,
+        falloff_power=attractor_falloff_power,
+        perlin_frequency=attractor_perlin_frequency,
+        perlin_floor=attractor_perlin_floor,
+    )
+
+    node_xy: list[tuple[float, float]] = []
+    node_parent: list[int] = []
+    node_root: list[int] = []
+    node_children: list[list[int]] = []
+    for master_id in master_ids:
+        master_line = master_geoms[master_id]
+        for distance in _seed_distances(
+            float(master_line.length),
+            seed_node_spacing_m,
+        ):
+            point = master_line.interpolate(distance)
+            node_xy.append((float(point.x), float(point.y)))
+            node_parent.append(-1)
+            node_root.append(master_id)
+            node_children.append([])
+
+    grown_geoms: list[LineString] = []
+    grown_nodes: list[int] = []
+    indexed_geoms: list[LineString] = [
+        master_geoms[master_id] for master_id in master_ids
+    ]
+    spatial_index = STRtree(indexed_geoms)
+    pending_geoms: list[LineString] = []
+    pending_nodes: list[int] = []
+
+    for _step in range(max_steps):
+        if not attractors:
+            break
+        attractors = _kill_consumed_attractors(
+            attractors,
+            node_xy,
+            kill_radius_m,
+        )
+        if not attractors:
+            break
+        pulls = _assign_attractor_pulls(
+            attractors,
+            node_xy,
+            influence_radius_m,
+        )
+        if not pulls:
+            break
+
+        grew = False
+        for node_idx in sorted(pulls):
+            direction = _mean_unit_direction(node_xy[node_idx], pulls[node_idx])
+            if direction is None:
+                continue
+            jitter_deg = float(
+                rng.uniform(-direction_jitter_deg, direction_jitter_deg)
+            )
+            heading = math.atan2(direction[1], direction[0]) + math.radians(
+                jitter_deg
+            )
+            start_xy = node_xy[node_idx]
+            end_xy = (
+                start_xy[0] + step_length_m * math.cos(heading),
+                start_xy[1] + step_length_m * math.sin(heading),
+            )
+            candidate = LineString([start_xy, end_xy])
+            parent_geom = _colonization_parent_geom(
+                node_idx,
+                node_xy,
+                node_parent,
+                node_root,
+                master_geoms,
+            )
+            if not _colonization_candidate_ok(
+                candidate,
+                parent_geom,
+                indexed_geoms,
+                spatial_index,
+                pending_geoms,
+                min_clearance_m,
+            ):
+                continue
+            child_idx = len(node_xy)
+            node_xy.append(end_xy)
+            node_parent.append(node_idx)
+            node_root.append(node_root[node_idx])
+            node_children.append([])
+            node_children[node_idx].append(child_idx)
+            pending_geoms.append(candidate)
+            pending_nodes.append(child_idx)
+            grew = True
+            if len(pending_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+                indexed_geoms.extend(pending_geoms)
+                grown_geoms.extend(pending_geoms)
+                grown_nodes.extend(pending_nodes)
+                pending_geoms.clear()
+                pending_nodes.clear()
+                spatial_index = STRtree(indexed_geoms)
+        if pending_geoms:
+            indexed_geoms.extend(pending_geoms)
+            grown_geoms.extend(pending_geoms)
+            grown_nodes.extend(pending_nodes)
+            pending_geoms.clear()
+            pending_nodes.clear()
+            spatial_index = STRtree(indexed_geoms)
+        if not grew:
+            break
+
+    branches = _extract_colonized_branches(
+        node_xy,
+        node_parent,
+        node_root,
+        node_children,
+        min_spur_length_m,
+    )
+    if not branches:
+        masters["length_m"] = masters.geometry.length.astype(float)
+        return GeoDataFrame(masters, crs=spines.crs)
+
+    order_max = max(_branch_int(branch["strahler"]) for branch in branches)
+    next_spine_id = int(masters["spine_id"].max()) + 1
+    branch_spine_id: dict[int, int] = {}
+    records: list[dict[str, object]] = []
+    for branch in branches:
+        spine_id = next_spine_id
+        next_spine_id += 1
+        branch_spine_id[_branch_int(branch["branch_id"])] = spine_id
+        parent_branch_id = branch["parent_branch_id"]
+        if parent_branch_id is None:
+            parent_id = _branch_int(branch["root_spine_id"])
+        else:
+            parent_id = branch_spine_id[_branch_int(parent_branch_id)]
+        geom = _branch_line(branch["geometry"])
+        spine_name, uplift_epoch, uplift_strength = master_meta[
+            _branch_int(branch["root_spine_id"])
+        ]
+        records.append(
+            {
+                "spine_id": spine_id,
+                "parent_id": parent_id,
+                "generation": _map_inverted_strahler(
+                    _branch_int(branch["strahler"]),
+                    order_max,
+                    max_generations,
+                ),
+                "length_m": float(geom.length),
+                "spine_name": spine_name,
+                "uplift_epoch": uplift_epoch,
+                "uplift_strength": uplift_strength,
+                "geometry": geom,
+            }
+        )
+
+    derived = GeoDataFrame(records, crs=spines.crs)
+    masters["length_m"] = masters.geometry.length.astype(float)
+    combined = pd.concat([masters, derived], ignore_index=True)
+    return GeoDataFrame(combined, crs=spines.crs)
+
+
+def _displace_spines_midpoint(
+    spines: GeoDataFrame,
+    rng: np.random.Generator,
+    recursion_depth: int = 4,
+    roughness: float = 0.25,
+    hurst: float = 0.7,
+    multifractal_spread: float = 0.35,
+    min_segment_length_m: float = 5_000.0,
+    max_displacement_m: float = 25_000.0,
+    perturb_master_spines: bool = True,
+    junction_snap_tolerance_m: float = 1.0,
+    min_clearance_m: float = 4_000.0,
+) -> GeoDataFrame:
+    """
+    Apply collision-checked recursive multifractal midpoint displacement to spines.
+
+    Nodes every parent `LineString` at all direct child origin points (within
+    `junction_snap_tolerance_m`) and marks those junction vertices—plus spine
+    endpoints—as pinned so the ridge graph remains strictly connected. Each
+    straight span between consecutive vertices is then recursively subdivided
+    up to `recursion_depth` levels (stopping when a sub-segment falls below
+    `min_segment_length_m`), displacing each midpoint perpendicular to its
+    chord by a scale-decaying fractal amplitude (`2 ** (-hurst * level)`)
+    modulated by a local multiplicative cascade (`multifractal_spread`) so
+    roughness clusters organically into craggy cores and smoother flanks.
+
+    Every candidate midpoint displacement is capped at `max_displacement_m`
+    (keeping canonical axes within tens of kilometers) and verified against
+    BOTH intra-spine simplicity (no self-crossing) and inter-spine clearance
+    (`min_clearance_m`, excluding exact parent–child junction touches) via a
+    batched `STRtree` plus `dirty_geoms` overlay rebuilt every
+    `_STRTREE_REBUILD_BATCH_SIZE` updates. On collision, the midpoint's shift
+    is halved up to 4 retries or zeroed so the output remains strictly
+    non-overlapping.
+
+    ARGS:
+        spines (GeoDataFrame): Multi-generation spine network (e.g., from
+            `_colonize_mountain_spines`).
+        rng (np.random.Generator): Seeded random generator passed from
+            `draw_mountain_spines` for deterministic reproducibility.
+        recursion_depth (int): Maximum number of midpoint-subdivision levels
+            (`>= 0`). Higher values add finer-scale alpine cragginess. Defaults
+            to `4`.
+        roughness (float): Base lateral displacement scale as a fraction of
+            segment length at recursion level `0` (e.g., `0.25`). Defaults to
+            `0.25`.
+        hurst (float): Fractal persistence exponent in `(0.0, 1.0)`; lower
+            values produce rougher/more jagged ridges, higher values produce
+            smoother arcs. Defaults to `0.7`.
+        multifractal_spread (float): Standard deviation (`>= 0.0`) of the
+            log-normal multiplicative cascade applied across sub-segments to
+            create spatially varying (multifractal) roughness; `0.0` reduces to
+            monofractal fBm. Defaults to `0.35`.
+        min_segment_length_m (float): Minimum segment length in meters below
+            which subdivision stops (match to DEM/geology grid resolution).
+            Defaults to `5_000.0`.
+        max_displacement_m (float): Hard upper bound in meters on any single
+            midpoint displacement (order of tens of kilometers). Defaults to
+            `25_000.0`.
+        perturb_master_spines (bool): Whether to apply midpoint displacement to
+            canonical master spines (`generation == 0`) between pinned child
+            junctions. Defaults to `True`.
+        junction_snap_tolerance_m (float): Distance tolerance in meters when
+            noding child origins onto parent spines. Defaults to `1.0`.
+        min_clearance_m (float): Minimum separation in meters enforced between
+            non-adjacent spines during displacement. Defaults to `4_000.0`.
+
+    RETURNS:
+        GeoDataFrame: Noded, multifractally displaced spine network preserving
+            all lineage columns, CRS, junction connectivity, and strict
+            non-overlap.
+
+    RAISES:
+        ValueError: If lineage columns are missing, `recursion_depth < 0`,
+            `roughness < 0`, `hurst` is outside `(0.0, 1.0)`,
+            `multifractal_spread < 0`, `min_segment_length_m <= 0`,
+            `max_displacement_m < 0`, `min_clearance_m < 0`, or a child origin
+            exceeds `junction_snap_tolerance_m` from its parent.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate lineage columns and parameters (recursion_depth >= 0, roughness >= 0,
+    ##    0 < hurst < 1, multifractal_spread >= 0, min_segment_length_m > 0, max_displacement_m >= 0)
+    ## 2. Node every parent spine at exact direct-child origin points (within junction_snap_tolerance_m)
+    ##    and mark all endpoints + child junction coordinates as pinned vertices
+    ## 3. If recursion_depth == 0 or roughness == 0.0 or max_displacement_m == 0.0:
+    ##      recompute length_m and return noded GeoDataFrame
+    ## 4. Build initial spatial_index = STRtree(current_geoms) and empty dirty_geoms: dict[int, LineString]
+    ## 5. Traverse spines in ascending (generation, spine_id) order:
+    ##      - If generation == 0 and not perturb_master_spines: skip displacement
+    ##      - Initialize per-segment multifractal weight = 1.0 along the spine's initial chords
+    ##      - For level in range(recursion_depth):
+    ##          - Iterate over current segments (A, B) with length >= 2 * min_segment_length_m:
+    ##              a. Draw child multifractal multipliers m_left, m_right ~ exp(Normal(0, multifractal_spread))
+    ##                 normalized to preserve mean scale (clamped to avoid extreme spikes)
+    ##              b. Compute midpoint M = 0.5 * (A + B) and unit normal N perpendicular to (A -> B)
+    ##              c. Compute signed offset delta = rng.normal(0, 1) * roughness * seg_len
+    ##                 * (2 ** (-hurst * level)) * local_multifractal_weight,
+    ##                 clamped to [-max_displacement_m, +max_displacement_m]
+    ##              d. Test candidate spine with M' = M + delta * N inserted between A and B:
+    ##                   - Intra-spine check: candidate.is_simple (no self-crossing)
+    ##                   - Inter-spine check: query batched STRtree (skipping dirty_geoms) + linear scan
+    ##                     over dirty_geoms; verify _parent_child_conflict for parent/child pairs and
+    ##                     distance >= min_clearance_m for all other spines
+    ##              e. If conflict: halve delta (up to 4 retries), or fall back to unshifted midpoint M
+    ##          - Commit updated spine into current_geoms & dirty_geoms
+    ##          - If len(dirty_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+    ##              rebuild spatial_index = STRtree(current_geoms) and clear dirty_geoms
+    ## 6. Recompute length_m for all spines and return updated GeoDataFrame preserving CRS and lineage
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("spines are missing required lineage columns")
+    if recursion_depth < 0:
+        raise ValueError("recursion_depth must be >= 0")
+    if roughness < 0.0:
+        raise ValueError("roughness must be >= 0")
+    if not (0.0 < hurst < 1.0):
+        raise ValueError("hurst must be in (0.0, 1.0)")
+    if multifractal_spread < 0.0:
+        raise ValueError("multifractal_spread must be >= 0")
+    if min_segment_length_m <= 0.0:
+        raise ValueError("min_segment_length_m must be > 0")
+    if max_displacement_m < 0.0:
+        raise ValueError("max_displacement_m must be >= 0")
+    if min_clearance_m < 0.0:
+        raise ValueError("min_clearance_m must be >= 0")
+    if junction_snap_tolerance_m < 0.0:
+        raise ValueError("junction_snap_tolerance_m must be >= 0")
+
+    working = spines.copy().reset_index(drop=True)
+    geom_by_id: dict[int, LineString] = {
+        int(row.spine_id): _as_linestring(row.geometry)
+        for row in working.itertuples(index=False)
+    }
+    parent_of: dict[int, int] = {
+        int(row.spine_id): int(row.parent_id)
+        for row in working.itertuples(index=False)
+    }
+    generation_of: dict[int, int] = {
+        int(row.spine_id): int(row.generation)
+        for row in working.itertuples(index=False)
+    }
+    children_of: dict[int, list[int]] = {spine_id: [] for spine_id in geom_by_id}
+    for spine_id, parent_id in parent_of.items():
+        if parent_id >= 0:
+            if parent_id not in children_of:
+                raise ValueError("parent_id does not match any spine_id")
+            children_of[parent_id].append(spine_id)
+
+    for parent_id, child_ids in children_of.items():
+        parent_line = geom_by_id[parent_id]
+        junction_distances: list[float] = []
+        for child_id in child_ids:
+            child_line = geom_by_id[child_id]
+            child_start = Point(child_line.coords[0])
+            if float(child_start.distance(parent_line)) > junction_snap_tolerance_m:
+                raise ValueError(
+                    "child origin is farther than junction_snap_tolerance_m"
+                )
+            snap_distance = float(parent_line.project(child_start))
+            snapped = parent_line.interpolate(snap_distance)
+            child_coords = _line_coords(child_line)
+            child_coords[0] = (float(snapped.x), float(snapped.y))
+            geom_by_id[child_id] = LineString(child_coords)
+            junction_distances.append(snap_distance)
+        geom_by_id[parent_id] = _insert_distances_on_line(
+            parent_line,
+            junction_distances,
+        )
+
+    if (
+        recursion_depth == 0
+        or roughness == 0.0
+        or max_displacement_m == 0.0
+    ):
+        working["geometry"] = [
+            geom_by_id[int(spine_id)]
+            for spine_id in working["spine_id"].tolist()
+        ]
+        working["length_m"] = working.geometry.length.astype(float)
+        return GeoDataFrame(working, crs=spines.crs)
+
+    spine_ids = [
+        int(spine_id)
+        for spine_id in working.sort_values(
+            ["generation", "spine_id"]
+        )["spine_id"].tolist()
+    ]
+    current_ids = list(geom_by_id)
+    current_geoms = [geom_by_id[spine_id] for spine_id in current_ids]
+    spatial_index = STRtree(current_geoms)
+    dirty_geoms: dict[int, LineString] = {}
+    id_to_index = {
+        spine_id: index for index, spine_id in enumerate(current_ids)
+    }
+
+    def _geom_for(spine_id: int, candidate: LineString | None = None) -> LineString:
+        if candidate is not None:
+            return candidate
+        if spine_id in dirty_geoms:
+            return dirty_geoms[spine_id]
+        return geom_by_id[spine_id]
+
+    def _candidate_ok(spine_id: int, candidate: LineString) -> bool:
+        if not candidate.is_simple:
+            return False
+        query_distance = max(min_clearance_m, _SPINE_EPS_M)
+        hit_idx = spatial_index.query(
+            candidate,
+            predicate="dwithin",
+            distance=query_distance,
+        )
+        neighbor_ids = {
+            current_ids[int(index)]
+            for index in hit_idx
+            if current_ids[int(index)] not in dirty_geoms
+            and current_ids[int(index)] != spine_id
+        }
+        neighbor_ids.update(
+            dirty_id for dirty_id in dirty_geoms if dirty_id != spine_id
+        )
+        for other_id in neighbor_ids:
+            other_geom = _geom_for(other_id)
+            parent_child = (
+                parent_of.get(spine_id) == other_id
+                or parent_of.get(other_id) == spine_id
+            )
+            if parent_child:
+                if parent_of.get(spine_id) == other_id:
+                    conflict = _parent_child_conflict(other_geom, candidate)
+                else:
+                    conflict = _parent_child_conflict(candidate, other_geom)
+            elif _intersection_is_shared_junction(candidate, other_geom):
+                conflict = False
+            else:
+                conflict = float(candidate.distance(other_geom)) < min_clearance_m
+            if conflict:
+                return False
+        return True
+
+    def _cascade_pair() -> tuple[float, float]:
+        if multifractal_spread == 0.0:
+            return (1.0, 1.0)
+        raw_left = math.exp(float(rng.normal(0.0, multifractal_spread)))
+        raw_right = math.exp(float(rng.normal(0.0, multifractal_spread)))
+        mean = 0.5 * (raw_left + raw_right)
+        left = raw_left / mean
+        right = raw_right / mean
+        left = min(4.0, max(0.25, left))
+        right = min(4.0, max(0.25, right))
+        renorm = 0.5 * (left + right)
+        return (left / renorm, right / renorm)
+
+    for spine_id in spine_ids:
+        if generation_of[spine_id] == 0 and not perturb_master_spines:
+            continue
+        coords = _line_coords(geom_by_id[spine_id])
+        if len(coords) < 2:
+            continue
+        weights = [1.0] * (len(coords) - 1)
+        spine_changed = False
+        for level in range(recursion_depth):
+            new_coords = [coords[0]]
+            new_weights: list[float] = []
+            for seg_index, (start, end) in enumerate(
+                itertools.pairwise(coords)
+            ):
+                seg_len = math.hypot(end[0] - start[0], end[1] - start[1])
+                if seg_len < 2.0 * min_segment_length_m:
+                    new_coords.append(end)
+                    new_weights.append(weights[seg_index])
+                    continue
+                left_mult, right_mult = _cascade_pair()
+                mid = (
+                    0.5 * (start[0] + end[0]),
+                    0.5 * (start[1] + end[1]),
+                )
+                perp_x, perp_y = _unit_perp(
+                    end[0] - start[0],
+                    end[1] - start[1],
+                )
+                delta = (
+                    float(rng.normal(0.0, 1.0))
+                    * roughness
+                    * seg_len
+                    * (2.0 ** (-hurst * level))
+                    * weights[seg_index]
+                )
+                delta = min(max_displacement_m, max(-max_displacement_m, delta))
+                accepted_mid = mid
+                for _retry in range(_BREAK_HALVING_RETRIES + 1):
+                    trial_mid = (
+                        mid[0] + delta * perp_x,
+                        mid[1] + delta * perp_y,
+                    )
+                    trial_coords = new_coords + [trial_mid, end]
+                    trial_coords.extend(coords[seg_index + 2 :])
+                    trial_geom = LineString(trial_coords)
+                    if _candidate_ok(spine_id, trial_geom):
+                        accepted_mid = trial_mid
+                        break
+                    delta *= 0.5
+                else:
+                    accepted_mid = mid
+                new_coords.append(accepted_mid)
+                new_coords.append(end)
+                new_weights.append(weights[seg_index] * left_mult)
+                new_weights.append(weights[seg_index] * right_mult)
+                spine_changed = True
+            coords = new_coords
+            weights = new_weights
+            geom_by_id[spine_id] = LineString(coords)
+            current_geoms[id_to_index[spine_id]] = geom_by_id[spine_id]
+            dirty_geoms[spine_id] = geom_by_id[spine_id]
+            if len(dirty_geoms) >= _STRTREE_REBUILD_BATCH_SIZE:
+                current_geoms = [
+                    geom_by_id[current_id] for current_id in current_ids
+                ]
+                spatial_index = STRtree(current_geoms)
+                dirty_geoms.clear()
+        if spine_changed:
+            dirty_geoms[spine_id] = geom_by_id[spine_id]
+
+    working["geometry"] = [
+        geom_by_id[int(spine_id)] for spine_id in working["spine_id"].tolist()
+    ]
+    working["length_m"] = working.geometry.length.astype(float)
+    return GeoDataFrame(working, crs=spines.crs)
+
+
+def draw_mountain_spines(
+    spine_input_gpkg_path: str | Path,
+    spine_output_gpkg_path: str | Path,
+    input_layer: str,
+    output_layer: str,
+    spine_epoch: int,
+    seed: int,
+    corridor_half_width_m: float = 250_000.0,
+    attractor_spacing_m: float = 35_000.0,
+    attractor_falloff_power: float = 1.5,
+    attractor_perlin_frequency: float = 3.0e-6,
+    attractor_perlin_floor: float = 0.25,
+    influence_radius_m: float = 180_000.0,
+    kill_radius_m: float = 30_000.0,
+    step_length_m: float = 20_000.0,
+    seed_node_spacing_m: float = 40_000.0,
+    max_steps: int = 200,
+    max_generations: int = 3,
+    min_spur_length_m: float = 15_000.0,
+    min_clearance_m: float = 4_000.0,
+    direction_jitter_deg: float = 8.0,
+    exclusion_mask_paths: Sequence[str | Path] | None = None,
+    exclusion_mask_layers: Sequence[str | None] | None = None,
+    recursion_depth: int = 4,
+    roughness: float = 0.25,
+    hurst: float = 0.7,
+    multifractal_spread: float = 0.35,
+    min_segment_length_m: float = 5_000.0,
+    max_displacement_m: float = 25_000.0,
+    perturb_master_spines: bool = True,
+    junction_snap_tolerance_m: float = 1.0,
+) -> None:
+    """
+    Generate a multifractal branching mountain spine network from manual axes.
+
+    Orchestrates the Space Colonization + Recursive Multifractal Midpoint
+    Displacement workflow for a single tectonic epoch:
+        1. Load and validate the manual spine axes for `spine_epoch` from
+           `input_layer` in `spine_input_gpkg_path` (`_load_epoch_spines`).
+        2. Optionally load and reproject vector exclusion masks (e.g., ocean
+           polygons) into the spine CRS so attractors inside forbidden zones
+           are discarded.
+        3. Grow a non-overlapping branching ridge hierarchy outward from the
+           canonical master spines via Space Colonization
+           (`_colonize_mountain_spines`), using radial distance falloff and
+           low-frequency Perlin density modulation on the attractor field and
+           mapping inverted Horton–Strahler order onto `generation` in
+           `1..max_generations`.
+        4. Node all spines at child junctions (pinning endpoints and junctions)
+           and apply collision-checked recursive multifractal midpoint
+           displacement (`_displace_spines_midpoint`), giving every generation
+           organic multi-scale alpine curvature while preserving strict
+           non-overlap and bounded displacement (`max_displacement_m`).
+        5. Save the complete multi-generation `LineString` network (with
+           lineage attributes `spine_id`, `parent_id`, `generation`,
+           `length_m`, `spine_name`, `uplift_epoch`, `uplift_strength`) to
+           `output_layer` in `spine_output_gpkg_path`. If that layer already
+           exists, it is replaced.
+
+    ARGS:
+        spine_input_gpkg_path (str | Path): Path to the input GeoPackage
+            containing manually drawn mountain range axes.
+        spine_output_gpkg_path (str | Path): Path to the output GeoPackage
+            where the generated mountain spines will be saved.
+        input_layer (str): Layer name to read from `spine_input_gpkg_path`
+            (caller-defined in the runner notebook).
+        output_layer (str): Layer name to write into `spine_output_gpkg_path`
+            (caller-defined in the runner notebook).
+        spine_epoch (int): Tectonic epoch used to filter the input spines
+            (`uplift_epoch == spine_epoch`).
+        seed (int): Random seed for deterministic colonization and fractal
+            displacement.
+        corridor_half_width_m (float): Maximum distance in meters from master
+            spines defining the attractor scattering belt. Defaults to
+            `250_000.0`.
+        attractor_spacing_m (float): Nominal spacing in meters between jittered
+            attractor points (smaller = denser branching). Defaults to
+            `35_000.0`.
+        attractor_falloff_power (float): Exponent (`>= 0.0`) for radial
+            distance thinning `(1 - d / corridor_half_width_m) ** power`;
+            `0.0` disables radial decay. Defaults to `1.5`.
+        attractor_perlin_frequency (float): Spatial frequency in cycles per
+            meter (`> 0.0`) for low-frequency Perlin attractor clustering into
+            salients and massifs. Defaults to `3.0e-6`.
+        attractor_perlin_floor (float): Minimum multiplier in `[0.0, 1.0]` for
+            Perlin troughs; `1.0` disables Perlin modulation. Defaults to
+            `0.25`.
+        influence_radius_m (float): Maximum distance in meters at which an
+            attractor pulls a ridge node (`> kill_radius_m`). Defaults to
+            `180_000.0`.
+        kill_radius_m (float): Distance in meters within which a ridge node
+            consumes nearby attractors (`>= step_length_m`). Defaults to
+            `30_000.0`.
+        step_length_m (float): Growth increment in meters per colonization
+            tick. Defaults to `20_000.0`.
+        seed_node_spacing_m (float): Arc-length spacing in meters for initial
+            seed nodes along each canonical master spine. Defaults to
+            `40_000.0`.
+        max_steps (int): Hard cap on colonization ticks. Defaults to `200`.
+        max_generations (int): Maximum derived generation depth (`>= 1`) mapped
+            from inverted Strahler branch order. Defaults to `3`.
+        min_spur_length_m (float): Minimum branch length in meters retained
+            after colonization pruning. Defaults to `15_000.0`.
+        min_clearance_m (float): Minimum separation in meters enforced between
+            non-parent spines during both colonization and midpoint
+            displacement. Defaults to `4_000.0`.
+        direction_jitter_deg (float): Small angular noise in degrees added per
+            colonization growth step. Defaults to `8.0`.
+        exclusion_mask_paths (Sequence[str | Path] | None): Optional sequence
+            of vector mask file paths (e.g., ocean polygons) where attractors
+            are excluded so ridges stop short of coastlines. Defaults to `None`.
+        exclusion_mask_layers (Sequence[str | None] | None): Optional layer
+            names matching `exclusion_mask_paths` (for multi-layer
+            GeoPackages). Defaults to `None`.
+        recursion_depth (int): Number of recursive midpoint-subdivision levels
+            (`>= 0`). Defaults to `4`.
+        roughness (float): Base lateral displacement scale as a fraction of
+            segment length at recursion level `0`. Defaults to `0.25`.
+        hurst (float): Fractal persistence exponent in `(0.0, 1.0)`; lower =
+            more jagged, higher = smoother arcs. Defaults to `0.7`.
+        multifractal_spread (float): Log-normal cascade spread (`>= 0.0`) for
+            spatially varying roughness (`0.0` = monofractal). Defaults to
+            `0.35`.
+        min_segment_length_m (float): Minimum segment length in meters below
+            which midpoint subdivision stops. Defaults to `5_000.0`.
+        max_displacement_m (float): Hard upper bound in meters on any single
+            midpoint displacement (order of tens of kilometers). Defaults to
+            `25_000.0`.
+        perturb_master_spines (bool): Whether to apply midpoint displacement to
+            canonical master spines (`generation == 0`) between pinned
+            junctions. Defaults to `True`.
+        junction_snap_tolerance_m (float): Distance tolerance in meters when
+            noding child origins onto parent spines. Defaults to `1.0`.
+
+    RETURNS:
+        None: Writes the generated multi-generation `LineString` GeoDataFrame
+            to `output_layer` in `spine_output_gpkg_path`.
+
+    RAISES:
+        FileNotFoundError: If `spine_input_gpkg_path` or any path in
+            `exclusion_mask_paths` does not exist.
+        ValueError: If `input_layer` or `output_layer` is empty, `input_layer`
+            is missing, required columns are missing, `spine_epoch` yields no
+            spines, `exclusion_mask_layers` length mismatches
+            `exclusion_mask_paths`, or any colonization/displacement parameter
+            fails validation.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    if input_layer == "" or output_layer == "":
+        raise ValueError("input_layer and output_layer must be non-empty")
+    if exclusion_mask_paths is None:
+        if exclusion_mask_layers is not None:
+            raise ValueError(
+                "exclusion_mask_layers requires exclusion_mask_paths"
+            )
+    elif (
+        exclusion_mask_layers is not None
+        and len(exclusion_mask_layers) != len(exclusion_mask_paths)
+    ):
+        raise ValueError(
+            "exclusion_mask_layers length must match exclusion_mask_paths"
+        )
+
+    rng = np.random.default_rng(seed)
+    spines = _load_epoch_spines(
+        spine_input_gpkg_path,
+        input_layer,
+        spine_epoch,
+    )
+
+    exclusion_mask_geoms: list[BaseGeometry] | None = None
+    if exclusion_mask_paths is not None:
+        exclusion_mask_geoms = []
+        for index, mask_path in enumerate(exclusion_mask_paths):
+            path = Path(mask_path)
+            if not path.exists():
+                raise FileNotFoundError(
+                    f"Exclusion mask file does not exist: {path}"
+                )
+            layer = (
+                None
+                if exclusion_mask_layers is None
+                else exclusion_mask_layers[index]
+            )
+            mask_gdf = (
+                gpd.read_file(path)
+                if layer is None
+                else gpd.read_file(path, layer=layer)
+            )
+            if spines.crs is not None and mask_gdf.crs != spines.crs:
+                mask_gdf = mask_gdf.to_crs(spines.crs)
+            exclusion_mask_geoms.extend(
+                geom
+                for geom in mask_gdf.geometry
+                if geom is not None and not geom.is_empty
+            )
+
+    # --- Previous ray-branching + step-break mechanism (commented out) ---
+    # for iteration in range(process_iterations):
+    #     spines = _fractal_draw_spines(...)
+    # spines = _break_spines(...)
+
+    # --- Space Colonization + Recursive Multifractal Midpoint Displacement ---
+    spines = _colonize_mountain_spines(
+        spines=spines,
+        rng=rng,
+        corridor_half_width_m=corridor_half_width_m,
+        attractor_spacing_m=attractor_spacing_m,
+        attractor_falloff_power=attractor_falloff_power,
+        attractor_perlin_frequency=attractor_perlin_frequency,
+        attractor_perlin_floor=attractor_perlin_floor,
+        influence_radius_m=influence_radius_m,
+        kill_radius_m=kill_radius_m,
+        step_length_m=step_length_m,
+        seed_node_spacing_m=seed_node_spacing_m,
+        max_steps=max_steps,
+        max_generations=max_generations,
+        min_spur_length_m=min_spur_length_m,
+        min_clearance_m=min_clearance_m,
+        direction_jitter_deg=direction_jitter_deg,
+        exclusion_mask_geoms=exclusion_mask_geoms,
+    )
+    spines = _displace_spines_midpoint(
+        spines=spines,
+        rng=rng,
+        recursion_depth=recursion_depth,
+        roughness=roughness,
+        hurst=hurst,
+        multifractal_spread=multifractal_spread,
+        min_segment_length_m=min_segment_length_m,
+        max_displacement_m=max_displacement_m,
+        perturb_master_spines=perturb_master_spines,
+        junction_snap_tolerance_m=junction_snap_tolerance_m,
+        min_clearance_m=min_clearance_m,
+    )
+
+    output_path = Path(spine_output_gpkg_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    spines.to_file(output_path, layer=output_layer, driver="GPKG")
+
+
+
+
+######################################################################################################
+##### ELEVATE GEOLOGY
+######################################################################################################
+
+_UPLIFT_HALO_FACTOR = 2.0
+_PEAK_JITTER_FRAC = 0.25
+
+
+def _configure_numba(n_workers: int) -> None:
+    if n_workers < 1:
+        raise ValueError("n_workers must be >= 1")
+    numba.set_num_threads(n_workers)
+
+
+def _validate_n_workers_tile_size(
+    n_workers: int,
+    tile_size: int | None,
+) -> None:
+    if n_workers < 1:
+        raise ValueError("n_workers must be >= 1")
+    if tile_size is not None and tile_size < 1:
+        raise ValueError("tile_size must be >= 1 when provided")
+
+
+def _validate_geology_grid(
+    grid_shape: tuple[int, int],
+    geology_xy_resolution: int,
+    geology_bbox: tuple[float, float, float, float],
+) -> tuple[int, int]:
+    if len(grid_shape) != 2:
+        raise ValueError("grid_shape must be (height, width)")
+    height, width = int(grid_shape[0]), int(grid_shape[1])
+    if height < 1 or width < 1:
+        raise ValueError("grid_shape must be positive")
+    if geology_xy_resolution <= 0:
+        raise ValueError("geology_xy_resolution must be positive")
+    minx, miny, maxx, maxy = geology_bbox
+    if maxx <= minx or maxy <= miny:
+        raise ValueError("geology_bbox must have positive width and height")
+    expected_width = math.ceil((maxx - minx) / geology_xy_resolution)
+    expected_height = math.ceil((maxy - miny) / geology_xy_resolution)
+    if height != expected_height or width != expected_width:
+        raise ValueError("grid_shape does not match geology_bbox and resolution")
+    return height, width
+
+
+def _iter_xy_tiles(
+    height: int,
+    width: int,
+    tile_size: int | None,
+) -> list[tuple[int, int, int, int]]:
+    if tile_size is None:
+        return [(0, height, 0, width)]
+    tiles: list[tuple[int, int, int, int]] = []
+    for row0 in range(0, height, tile_size):
+        row1 = min(row0 + tile_size, height)
+        for col0 in range(0, width, tile_size):
+            col1 = min(col0 + tile_size, width)
+            tiles.append((row0, row1, col0, col1))
+    return tiles
+
+
+def _tile_bounds_m(
+    geology_bbox: tuple[float, float, float, float],
+    geology_xy_resolution: int,
+    row0: int,
+    row1: int,
+    col0: int,
+    col1: int,
+) -> tuple[float, float, float, float]:
+    minx, _miny, _maxx, maxy = geology_bbox
+    tile_minx = minx + col0 * geology_xy_resolution
+    tile_maxx = minx + col1 * geology_xy_resolution
+    tile_maxy = maxy - row0 * geology_xy_resolution
+    tile_miny = maxy - row1 * geology_xy_resolution
+    return tile_minx, tile_miny, tile_maxx, tile_maxy
+
+
+def _load_uplift_spines(
+    spine_gpkg_path: str | Path,
+    spine_layer_name: str,
+    spine_epoch: int,
+    target_crs: CRS,
+) -> GeoDataFrame:
+    spine_path = Path(spine_gpkg_path)
+    if not spine_path.exists():
+        raise FileNotFoundError(f"Spine GeoPackage does not exist: {spine_path}")
+    if spine_layer_name == "":
+        raise ValueError("spine_layer_name must be non-empty")
+
+    layers = gpd.list_layers(spine_path)
+    layer_names = {str(name) for name in layers["name"].tolist()}
+    if spine_layer_name not in layer_names:
+        raise ValueError(f"spine_layer_name not found: {spine_layer_name}")
+
+    spines = gpd.read_file(spine_path, layer=spine_layer_name)
+    if spines.crs is None or not spines.crs.is_projected:
+        raise ValueError("spine CRS must be present and projected")
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("spine layer is missing lineage columns")
+
+    filtered = spines[spines["uplift_epoch"] == spine_epoch].copy()
+    if filtered.empty:
+        raise ValueError(f"no spines match spine_epoch={spine_epoch}")
+
+    exploded = filtered.explode(index_parts=False).reset_index(drop=True)
+    for geom in exploded.geometry:
+        if geom is None or geom.is_empty or geom.geom_type != "LineString":
+            raise ValueError("spine geometries must be valid LineStrings")
+        if not geom.is_valid:
+            raise ValueError("spine geometries must be valid LineStrings")
+
+    if exploded.crs != target_crs:
+        exploded = exploded.to_crs(target_crs)
+    exploded["length_m"] = exploded.geometry.length.astype(float)
+    return exploded
+
+
+def _require_uplift_spine_schema(spines: GeoDataFrame) -> None:
+    if spines.crs is None or not spines.crs.is_projected:
+        raise ValueError("spine CRS must be present and projected")
+    if not _SPINE_LINEAGE_COLUMNS <= set(spines.columns):
+        raise ValueError("lineage columns are missing")
+    if spines.empty:
+        raise ValueError("spines must be non-empty")
+    for geom in spines.geometry:
+        if geom is None or geom.is_empty or geom.geom_type != "LineString":
+            raise ValueError("spine geometries must be valid LineStrings")
+
+
+def _assign_spine_vergence(
+    spines: GeoDataFrame,
+    rng: np.random.Generator,
+    vergence_column: str | None,
+) -> dict[int, int]:
+    if vergence_column is not None and vergence_column not in spines.columns:
+        raise ValueError(f"vergence_column not found: {vergence_column}")
+
+    parent_of = {
+        int(spine_id): int(parent_id)
+        for spine_id, parent_id in zip(
+            spines["spine_id"].tolist(),
+            spines["parent_id"].tolist(),
+            strict=True,
+        )
+    }
+    generation_of = {
+        int(spine_id): int(generation)
+        for spine_id, generation in zip(
+            spines["spine_id"].tolist(),
+            spines["generation"].tolist(),
+            strict=True,
+        )
+    }
+    vergence_of: dict[int, int] = {}
+    master_ids = sorted(
+        spine_id
+        for spine_id, generation in generation_of.items()
+        if generation == 0
+    )
+    master_rows = spines[spines["generation"] == 0].sort_values("spine_id")
+    if vergence_column is None:
+        for spine_id in master_ids:
+            vergence_of[spine_id] = 1 if float(rng.random()) < 0.5 else -1
+    else:
+        for row in master_rows.itertuples(index=False):
+            sign = int(getattr(row, vergence_column))
+            if sign not in (-1, 1):
+                raise ValueError("vergence_column values must be +1 or -1")
+            vergence_of[int(row.spine_id)] = sign
+
+    def _root_master(spine_id: int) -> int:
+        seen: set[int] = set()
+        current = spine_id
+        while generation_of.get(current, 0) != 0:
+            if current in seen:
+                raise ValueError("spine parent_id cycle detected")
+            seen.add(current)
+            parent_id = parent_of.get(current, -1)
+            if parent_id < 0 or parent_id not in generation_of:
+                return current
+            current = parent_id
+        return current
+
+    for spine_id in sorted(generation_of):
+        root_id = _root_master(spine_id)
+        if root_id not in vergence_of:
+            if vergence_column is None:
+                vergence_of[root_id] = 1 if float(rng.random()) < 0.5 else -1
+            else:
+                raise ValueError("derived spine is missing a master vergence")
+        vergence_of[spine_id] = vergence_of[root_id]
+    return vergence_of
+
+
+def _spine_unit_tangent(
+    line: LineString,
+    distance_m: float,
+    window_m: float = _SPINE_TANGENT_WINDOW_M,
+) -> tuple[float, float]:
+    length_m = float(line.length)
+    half_win = min(window_m, max(length_m * 0.5, 1.0e-6))
+    d0 = max(0.0, min(distance_m, length_m) - half_win)
+    d1 = min(length_m, d0 + 2.0 * half_win)
+    if d1 <= d0:
+        d1 = min(length_m, d0 + half_win)
+        d0 = max(0.0, d1 - half_win)
+    start = line.interpolate(d0)
+    end = line.interpolate(d1)
+    dx = float(end.x - start.x)
+    dy = float(end.y - start.y)
+    norm = math.hypot(dx, dy)
+    if norm <= 0.0:
+        return 1.0, 0.0
+    return dx / norm, dy / norm
+
+
+def _foreland_normal(
+    tangent_x: float,
+    tangent_y: float,
+    vergence_sign: int,
+) -> tuple[float, float]:
+    if vergence_sign >= 0:
+        return -tangent_y, tangent_x
+    return tangent_y, -tangent_x
+
+
+def _place_spine_peaks(
+    length_m: float,
+    peak_spacing_m: float,
+    rng: np.random.Generator,
+) -> NDArray[np.float64]:
+    n_peaks = max(1, round(length_m / peak_spacing_m))
+    slot_width = length_m / float(n_peaks) if n_peaks > 0 else length_m
+    distances = np.empty(n_peaks, dtype=np.float64)
+    for peak_index in range(n_peaks):
+        center = (peak_index + 0.5) * slot_width
+        jitter = float(rng.uniform(-_PEAK_JITTER_FRAC, _PEAK_JITTER_FRAC))
+        distances[peak_index] = min(
+            length_m,
+            max(0.0, center + jitter * slot_width),
+        )
+    distances.sort()
+    return distances
+
+
+def _map_peak_height(
+    rng: np.random.Generator,
+    peak_height_range_m: tuple[float, float],
+    peak_height_decay_scale: float,
+    uplift_strength: float,
+    generation: int,
+    generation_height_decay: float,
+) -> float:
+    unit_height = _truncated_exponential(
+        rng,
+        scale=peak_height_decay_scale,
+        upper=1.0,
+    )
+    min_m, max_m = peak_height_range_m
+    base_height = min_m + unit_height * (max_m - min_m)
+    return (
+        base_height
+        * uplift_strength
+        * (generation_height_decay ** generation)
+    )
+
+
+def _saddle_crest_height(
+    distance_m: float,
+    peak_distances: NDArray[np.float64],
+    peak_heights: NDArray[np.float64],
+    saddle_decay_rate: float,
+) -> float:
+    if peak_distances.size == 0:
+        return 0.0
+    right_index = int(np.searchsorted(peak_distances, distance_m, side="left"))
+    if right_index <= 0:
+        delta = abs(distance_m - float(peak_distances[0]))
+        return float(peak_heights[0]) * math.exp(-saddle_decay_rate * delta)
+    if right_index >= peak_distances.size:
+        last = peak_distances.size - 1
+        delta = abs(distance_m - float(peak_distances[last]))
+        return float(peak_heights[last]) * math.exp(-saddle_decay_rate * delta)
+    left_index = right_index - 1
+    left_height = float(peak_heights[left_index]) * math.exp(
+        -saddle_decay_rate * abs(distance_m - float(peak_distances[left_index]))
+    )
+    right_height = float(peak_heights[right_index]) * math.exp(
+        -saddle_decay_rate * abs(distance_m - float(peak_distances[right_index]))
+    )
+    return max(left_height, right_height)
+
+
+def _dense_spine_distances(
+    length_m: float,
+    sample_spacing_m: float,
+) -> NDArray[np.float64]:
+    if length_m <= 0.0:
+        return np.array([0.0], dtype=np.float64)
+    n_steps = max(1, math.ceil(length_m / sample_spacing_m))
+    distances = np.linspace(0.0, length_m, n_steps + 1, dtype=np.float64)
+    return distances
+
+
+def _pack_uplift_profile_samples(
+    spines: GeoDataFrame,
+    geology_xy_resolution: int,
+    rng: np.random.Generator,
+    peak_spacing_m: float,
+    peak_height_range_m: tuple[float, float],
+    peak_height_decay_scale: float,
+    generation_height_decay: float,
+    saddle_decay_rate: float,
+    vergence_of: dict[int, int],
+) -> tuple[
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.int32],
+    int,
+]:
+    ordered = spines.sort_values("spine_id").reset_index(drop=True)
+    spine_ids = [int(value) for value in ordered["spine_id"].tolist()]
+    id_to_index = {spine_id: index for index, spine_id in enumerate(spine_ids)}
+    xs: list[float] = []
+    ys: list[float] = []
+    crests: list[float] = []
+    nxs: list[float] = []
+    nys: list[float] = []
+    spine_index: list[int] = []
+
+    for row in ordered.itertuples(index=False):
+        line = _as_linestring(row.geometry)
+        length_m = float(line.length)
+        spine_id = int(row.spine_id)
+        generation = int(row.generation)
+        uplift_strength = float(row.uplift_strength)
+        peak_distances = _place_spine_peaks(length_m, peak_spacing_m, rng)
+        peak_heights = np.array(
+            [
+                _map_peak_height(
+                    rng,
+                    peak_height_range_m,
+                    peak_height_decay_scale,
+                    uplift_strength,
+                    generation,
+                    generation_height_decay,
+                )
+                for _peak in peak_distances
+            ],
+            dtype=np.float64,
+        )
+        sample_distances = _dense_spine_distances(
+            length_m,
+            float(geology_xy_resolution),
+        )
+        vergence_sign = vergence_of[spine_id]
+        packed_index = id_to_index[spine_id]
+        for distance_m in sample_distances:
+            point = line.interpolate(float(distance_m))
+            tangent_x, tangent_y = _spine_unit_tangent(line, float(distance_m))
+            normal_x, normal_y = _foreland_normal(
+                tangent_x,
+                tangent_y,
+                vergence_sign,
+            )
+            xs.append(float(point.x))
+            ys.append(float(point.y))
+            crests.append(
+                _saddle_crest_height(
+                    float(distance_m),
+                    peak_distances,
+                    peak_heights,
+                    saddle_decay_rate,
+                )
+            )
+            nxs.append(normal_x)
+            nys.append(normal_y)
+            spine_index.append(packed_index)
+
+    return (
+        np.asarray(xs, dtype=np.float32),
+        np.asarray(ys, dtype=np.float32),
+        np.asarray(crests, dtype=np.float32),
+        np.asarray(nxs, dtype=np.float32),
+        np.asarray(nys, dtype=np.float32),
+        np.asarray(spine_index, dtype=np.int32),
+        len(spine_ids),
+    )
+
+
+def _infer_master_vergence_from_field(
+    spines: GeoDataFrame,
+    vergence_x: NDArray[np.float32],
+    vergence_y: NDArray[np.float32],
+    geology_xy_resolution: int,
+    geology_bbox: tuple[float, float, float, float],
+) -> dict[int, int]:
+    height, width = vergence_x.shape
+    minx, _miny, _maxx, maxy = geology_bbox
+    inferred: dict[int, int] = {}
+    masters = spines[spines["generation"] == 0]
+    for row in masters.itertuples(index=False):
+        line = _as_linestring(row.geometry)
+        mid = line.interpolate(0.5, normalized=True)
+        tangent_x, tangent_y = _spine_unit_tangent(line, 0.5 * float(line.length))
+        left_x, left_y = _foreland_normal(tangent_x, tangent_y, 1)
+        probe = max(float(geology_xy_resolution), 1.0)
+        probe_x = float(mid.x) + left_x * probe
+        probe_y = float(mid.y) + left_y * probe
+        col = int((probe_x - minx) / geology_xy_resolution)
+        row_i = int((maxy - probe_y) / geology_xy_resolution)
+        col = min(max(col, 0), width - 1)
+        row_i = min(max(row_i, 0), height - 1)
+        vx = float(vergence_x[row_i, col])
+        vy = float(vergence_y[row_i, col])
+        if vx == 0.0 and vy == 0.0:
+            col = int((float(mid.x) - minx) / geology_xy_resolution)
+            row_i = int((maxy - float(mid.y)) / geology_xy_resolution)
+            col = min(max(col, 0), width - 1)
+            row_i = min(max(row_i, 0), height - 1)
+            vx = float(vergence_x[row_i, col])
+            vy = float(vergence_y[row_i, col])
+        left_dot = vx * left_x + vy * left_y
+        inferred[int(row.spine_id)] = 1 if left_dot >= 0.0 else -1
+    derived = spines[spines["generation"] != 0]
+    parent_of = {
+        int(spine_id): int(parent_id)
+        for spine_id, parent_id in zip(
+            spines["spine_id"].tolist(),
+            spines["parent_id"].tolist(),
+            strict=True,
+        )
+    }
+    generation_of = {
+        int(spine_id): int(generation)
+        for spine_id, generation in zip(
+            spines["spine_id"].tolist(),
+            spines["generation"].tolist(),
+            strict=True,
+        )
+    }
+    for spine_id in (int(value) for value in derived["spine_id"].tolist()):
+        current = spine_id
+        seen: set[int] = set()
+        while generation_of.get(current, 0) != 0:
+            if current in seen:
+                break
+            seen.add(current)
+            parent_id = parent_of.get(current, -1)
+            if parent_id < 0:
+                break
+            current = parent_id
+        inferred[spine_id] = inferred.get(current, 1)
+    return inferred
+
+
+def _pack_master_nappe_samples(
+    spines: GeoDataFrame,
+    geology_xy_resolution: int,
+    rng: np.random.Generator,
+    vergence_of: dict[int, int],
+) -> tuple[
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+]:
+    masters = spines[spines["generation"] == 0].sort_values("spine_id")
+    xs: list[float] = []
+    ys: list[float] = []
+    nxs: list[float] = []
+    nys: list[float] = []
+    strengths: list[float] = []
+    phases: list[float] = []
+    for row in masters.itertuples(index=False):
+        line = _as_linestring(row.geometry)
+        phase_offset = float(rng.uniform(0.0, 2.0 * math.pi))
+        uplift_strength = float(row.uplift_strength)
+        vergence_sign = vergence_of[int(row.spine_id)]
+        for distance_m in _dense_spine_distances(
+            float(line.length),
+            float(geology_xy_resolution),
+        ):
+            point = line.interpolate(float(distance_m))
+            tangent_x, tangent_y = _spine_unit_tangent(line, float(distance_m))
+            normal_x, normal_y = _foreland_normal(
+                tangent_x,
+                tangent_y,
+                vergence_sign,
+            )
+            xs.append(float(point.x))
+            ys.append(float(point.y))
+            nxs.append(normal_x)
+            nys.append(normal_y)
+            strengths.append(uplift_strength)
+            phases.append(phase_offset)
+    return (
+        np.asarray(xs, dtype=np.float32),
+        np.asarray(ys, dtype=np.float32),
+        np.asarray(nxs, dtype=np.float32),
+        np.asarray(nys, dtype=np.float32),
+        np.asarray(strengths, dtype=np.float32),
+        np.asarray(phases, dtype=np.float32),
+    )
+
+
+def _filter_samples_to_halo(
+    sample_x: NDArray[np.float32],
+    sample_y: NDArray[np.float32],
+    tile_bounds: tuple[float, float, float, float],
+    halo_m: float,
+) -> NDArray[np.int32]:
+    tile_minx, tile_miny, tile_maxx, tile_maxy = tile_bounds
+    keep = (
+        (sample_x >= np.float32(tile_minx - halo_m))
+        & (sample_x <= np.float32(tile_maxx + halo_m))
+        & (sample_y >= np.float32(tile_miny - halo_m))
+        & (sample_y <= np.float32(tile_maxy + halo_m))
+    )
+    return np.nonzero(keep)[0].astype(np.int32)
+
+
+def _build_sample_bins(
+    sample_x: NDArray[np.float32],
+    sample_y: NDArray[np.float32],
+    origin_x: float,
+    origin_y: float,
+    bin_size_m: float,
+    n_bins_x: int,
+    n_bins_y: int,
+) -> tuple[NDArray[np.int32], NDArray[np.int32]]:
+    n_bins = n_bins_x * n_bins_y
+    counts = np.zeros(n_bins, dtype=np.int32)
+    bin_ids = np.empty(sample_x.shape[0], dtype=np.int32)
+    for index in range(sample_x.shape[0]):
+        bin_x = int((float(sample_x[index]) - origin_x) / bin_size_m)
+        bin_y = int((float(sample_y[index]) - origin_y) / bin_size_m)
+        bin_x = min(max(bin_x, 0), n_bins_x - 1)
+        bin_y = min(max(bin_y, 0), n_bins_y - 1)
+        bin_id = bin_y * n_bins_x + bin_x
+        bin_ids[index] = bin_id
+        counts[bin_id] += 1
+    offsets = np.zeros(n_bins + 1, dtype=np.int32)
+    offsets[1:] = np.cumsum(counts)
+    indices = np.empty(sample_x.shape[0], dtype=np.int32)
+    cursor = offsets[:-1].copy()
+    for index in range(sample_x.shape[0]):
+        bin_id = int(bin_ids[index])
+        indices[int(cursor[bin_id])] = index
+        cursor[bin_id] += 1
+    return offsets, indices
+
+
+def _sample_bin_layout(
+    geology_bbox: tuple[float, float, float, float],
+    halo_m: float,
+    cutoff_m: float,
+) -> tuple[float, float, float, int, int]:
+    minx, miny, maxx, maxy = geology_bbox
+    origin_x = minx - halo_m
+    origin_y = miny - halo_m
+    bin_size_m = max(cutoff_m / 8.0, 1.0)
+    n_bins_x = max(1, math.ceil((maxx - minx + 2.0 * halo_m) / bin_size_m))
+    n_bins_y = max(1, math.ceil((maxy - miny + 2.0 * halo_m) / bin_size_m))
+    return origin_x, origin_y, bin_size_m, n_bins_x, n_bins_y
+
+
+@njit()
+def _smoothstep_tail(value: float, start: float, end: float) -> float:
+    if value <= start:
+        return 1.0
+    if value >= end or end <= start:
+        return 0.0
+    t = (value - start) / (end - start)
+    fade = t * t * (3.0 - 2.0 * t)
+    return 1.0 - fade
+
+
+@njit()
+def _polynomial_smooth_max(a: float, b: float, k: float) -> float:
+    h = max(k - abs(a - b), 0.0) / k
+    return max(a, b) + h * h * k * 0.25
+
+
+@njit(parallel=True)
+def _uplift_tile_kernel(
+    row0: int,
+    col0: int,
+    tile_height: int,
+    tile_width: int,
+    minx: float,
+    maxy: float,
+    xy_resolution: float,
+    sample_x: NDArray[np.float32],
+    sample_y: NDArray[np.float32],
+    sample_crest: NDArray[np.float32],
+    sample_nx: NDArray[np.float32],
+    sample_ny: NDArray[np.float32],
+    sample_spine: NDArray[np.int32],
+    n_spines: int,
+    bin_offsets: NDArray[np.int32],
+    bin_indices: NDArray[np.int32],
+    bin_origin_x: float,
+    bin_origin_y: float,
+    bin_size_m: float,
+    n_bins_x: int,
+    n_bins_y: int,
+    search_cutoff_m: float,
+    foreland_half_width_m: float,
+    hinterland_half_width_m: float,
+    smooth_k_m: float,
+    uplift_out: NDArray[np.float32],
+    vergence_x_out: NDArray[np.float32],
+    vergence_y_out: NDArray[np.float32],
+) -> None:
+    n_samples = sample_x.shape[0]
+    for local_row in prange(tile_height):
+        best_dist = np.empty(n_spines, dtype=np.float32)
+        best_idx = np.empty(n_spines, dtype=np.int32)
+        row = row0 + local_row
+        py = maxy - (row + 0.5) * xy_resolution
+        for local_col in range(tile_width):
+            col = col0 + local_col
+            px = minx + (col + 0.5) * xy_resolution
+            for spine_i in range(n_spines):
+                best_dist[spine_i] = 1.0e30
+                best_idx[spine_i] = -1
+            if n_samples > 0 and n_spines > 0:
+                bin_x0 = int((px - search_cutoff_m - bin_origin_x) / bin_size_m)
+                bin_x1 = int((px + search_cutoff_m - bin_origin_x) / bin_size_m)
+                bin_y0 = int((py - search_cutoff_m - bin_origin_y) / bin_size_m)
+                bin_y1 = int((py + search_cutoff_m - bin_origin_y) / bin_size_m)
+                bin_x0 = max(bin_x0, 0)
+                bin_y0 = max(bin_y0, 0)
+                if bin_x1 >= n_bins_x:
+                    bin_x1 = n_bins_x - 1
+                if bin_y1 >= n_bins_y:
+                    bin_y1 = n_bins_y - 1
+                cutoff_sq = search_cutoff_m * search_cutoff_m
+                for bin_y in range(bin_y0, bin_y1 + 1):
+                    for bin_x in range(bin_x0, bin_x1 + 1):
+                        bin_id = bin_y * n_bins_x + bin_x
+                        start = bin_offsets[bin_id]
+                        stop = bin_offsets[bin_id + 1]
+                        for cursor in range(start, stop):
+                            sample_i = bin_indices[cursor]
+                            dx = px - sample_x[sample_i]
+                            dy = py - sample_y[sample_i]
+                            dist_sq = dx * dx + dy * dy
+                            if dist_sq > cutoff_sq:
+                                continue
+                            spine_i = sample_spine[sample_i]
+                            dist = math.sqrt(dist_sq)
+                            if dist < best_dist[spine_i]:
+                                best_dist[spine_i] = dist
+                                best_idx[spine_i] = sample_i
+            uplift = 0.0
+            weight_x = 0.0
+            weight_y = 0.0
+            weight = 0.0
+            has_uplift = False
+            for spine_i in range(n_spines):
+                sample_i = best_idx[spine_i]
+                if sample_i < 0:
+                    continue
+                dx = px - sample_x[sample_i]
+                dy = py - sample_y[sample_i]
+                dist = float(best_dist[spine_i])
+                signed_s = dx * sample_nx[sample_i] + dy * sample_ny[sample_i]
+                if dist > 1.0e-6:
+                    cos_side = signed_s / dist
+                    if cos_side < -1.0:
+                        cos_side = -1.0
+                    elif cos_side > 1.0:
+                        cos_side = 1.0
+                else:
+                    cos_side = 0.0
+                half_w = hinterland_half_width_m + 0.5 * (
+                    1.0 + cos_side
+                ) * (foreland_half_width_m - hinterland_half_width_m)
+                cutoff = 2.0 * half_w
+                if dist >= cutoff:
+                    continue
+                tail = _smoothstep_tail(dist, 1.6 * half_w, cutoff)
+                decay = math.exp(-2.0 * dist / half_w) * tail
+                contrib = sample_crest[sample_i] * decay
+                if not has_uplift:
+                    uplift = contrib
+                    has_uplift = True
+                else:
+                    uplift = _polynomial_smooth_max(uplift, contrib, smooth_k_m)
+                weight_x += contrib * sample_nx[sample_i]
+                weight_y += contrib * sample_ny[sample_i]
+                weight += contrib
+            uplift_out[row, col] = np.float32(uplift)
+            if weight > 0.0:
+                norm = math.sqrt(weight_x * weight_x + weight_y * weight_y)
+                if norm > 0.0:
+                    vergence_x_out[row, col] = np.float32(weight_x / norm)
+                    vergence_y_out[row, col] = np.float32(weight_y / norm)
+                else:
+                    vergence_x_out[row, col] = np.float32(0.0)
+                    vergence_y_out[row, col] = np.float32(0.0)
+            else:
+                vergence_x_out[row, col] = np.float32(0.0)
+                vergence_y_out[row, col] = np.float32(0.0)
+
+
+@njit(parallel=True)
+def _nappe_tile_kernel(
+    row0: int,
+    col0: int,
+    tile_height: int,
+    tile_width: int,
+    minx: float,
+    maxy: float,
+    xy_resolution: float,
+    sample_x: NDArray[np.float32],
+    sample_y: NDArray[np.float32],
+    sample_nx: NDArray[np.float32],
+    sample_ny: NDArray[np.float32],
+    sample_strength: NDArray[np.float32],
+    sample_phase: NDArray[np.float32],
+    bin_offsets: NDArray[np.int32],
+    bin_indices: NDArray[np.int32],
+    bin_origin_x: float,
+    bin_origin_y: float,
+    bin_size_m: float,
+    n_bins_x: int,
+    n_bins_y: int,
+    search_cutoff_m: float,
+    perlin_tile: NDArray[np.float32],
+    vergence_x: NDArray[np.float32],
+    vergence_y: NDArray[np.float32],
+    nappe_offset_m: float,
+    nappe_belt_width_m: float,
+    nappe_wavelength_m: float,
+    nappe_amplitude_m: float,
+    nappe_shortening_m: float,
+    nappe_asymmetry: float,
+    nappe_perlin_warp_m: float,
+    nappe_ux_out: NDArray[np.float32],
+    nappe_uy_out: NDArray[np.float32],
+    nappe_uz_out: NDArray[np.float32],
+) -> None:
+    n_samples = sample_x.shape[0]
+    two_pi = 2.0 * math.pi
+    for local_row in prange(tile_height):
+        row = row0 + local_row
+        py = maxy - (row + 0.5) * xy_resolution
+        for local_col in range(tile_width):
+            col = col0 + local_col
+            px = minx + (col + 0.5) * xy_resolution
+            nappe_ux_out[row, col] = np.float32(0.0)
+            nappe_uy_out[row, col] = np.float32(0.0)
+            nappe_uz_out[row, col] = np.float32(0.0)
+            if n_samples == 0:
+                continue
+            best_dist_sq = 1.0e30
+            best_i = -1
+            bin_x0 = int((px - search_cutoff_m - bin_origin_x) / bin_size_m)
+            bin_x1 = int((px + search_cutoff_m - bin_origin_x) / bin_size_m)
+            bin_y0 = int((py - search_cutoff_m - bin_origin_y) / bin_size_m)
+            bin_y1 = int((py + search_cutoff_m - bin_origin_y) / bin_size_m)
+            bin_x0 = max(bin_x0, 0)
+            bin_y0 = max(bin_y0, 0)
+            if bin_x1 >= n_bins_x:
+                bin_x1 = n_bins_x - 1
+            if bin_y1 >= n_bins_y:
+                bin_y1 = n_bins_y - 1
+            cutoff_sq = search_cutoff_m * search_cutoff_m
+            for bin_y in range(bin_y0, bin_y1 + 1):
+                for bin_x in range(bin_x0, bin_x1 + 1):
+                    bin_id = bin_y * n_bins_x + bin_x
+                    start = bin_offsets[bin_id]
+                    stop = bin_offsets[bin_id + 1]
+                    for cursor in range(start, stop):
+                        sample_i = bin_indices[cursor]
+                        dx = px - sample_x[sample_i]
+                        dy = py - sample_y[sample_i]
+                        dist_sq = dx * dx + dy * dy
+                        if dist_sq < best_dist_sq:
+                            best_dist_sq = dist_sq
+                            best_i = sample_i
+            if best_i < 0 or best_dist_sq > cutoff_sq:
+                continue
+            euclid_d = math.sqrt(best_dist_sq)
+            proj = (px - sample_x[best_i]) * sample_nx[best_i] + (
+                py - sample_y[best_i]
+            ) * sample_ny[best_i]
+            if proj <= 0.0 or euclid_d <= 1.0e-6:
+                continue
+            cos_foreland = proj / euclid_d
+            if cos_foreland < 0.4:
+                end_t = cos_foreland / 0.4
+                end_fade = end_t * end_t * (3.0 - 2.0 * end_t)
+            else:
+                end_fade = 1.0
+            perlin = float(perlin_tile[local_row, local_col])
+            d_warped = euclid_d + (2.0 * perlin - 1.0) * nappe_perlin_warp_m
+            t = (d_warped - nappe_offset_m) / nappe_belt_width_m
+            if t < 0.0 or t > 1.0:
+                continue
+            envelope = math.sin(math.pi * t)
+            envelope = envelope * envelope * end_fade
+            phase = (two_pi / nappe_wavelength_m) * (
+                d_warped - nappe_offset_m
+            ) + float(sample_phase[best_i])
+            fold = 0.5 * (
+                1.0 + math.sin(phase + nappe_asymmetry * math.sin(phase))
+            )
+            strength = float(sample_strength[best_i])
+            nappe_uz_out[row, col] = np.float32(
+                strength * envelope * nappe_amplitude_m * fold
+            )
+            vx = float(vergence_x[row, col])
+            vy = float(vergence_y[row, col])
+            if vx == 0.0 and vy == 0.0:
+                vx = float(sample_nx[best_i])
+                vy = float(sample_ny[best_i])
+            nappe_ux_out[row, col] = np.float32(
+                strength * envelope * nappe_shortening_m * vx
+            )
+            nappe_uy_out[row, col] = np.float32(
+                strength * envelope * nappe_shortening_m * vy
+            )
+
+
+@njit(parallel=True)
+def _advect_tile_kernel(
+    geology_volume: NDArray[np.uint8],
+    out_volume: NDArray[np.uint8],
+    step_uplift_m: NDArray[np.float32],
+    vergence_x: NDArray[np.float32],
+    vergence_y: NDArray[np.float32],
+    step_nappe_ux_m: NDArray[np.float32],
+    step_nappe_uy_m: NDArray[np.float32],
+    step_nappe_uz_m: NDArray[np.float32],
+    cumulative_uplift_m: NDArray[np.float32],
+    z_base_m: NDArray[np.float32],
+    row0: int,
+    row1: int,
+    col0: int,
+    col1: int,
+    halo_row0: int,
+    halo_col0: int,
+    height: int,
+    width: int,
+    xy_resolution: float,
+    z_resolution: float,
+    thrust_ratio: float,
+    decollement_elevation_m: float,
+    core_pierce_threshold_m: float,
+    cover_thinning_factor: float,
+    cover_thinning_depth_m: float,
+    rock_air: int,
+    rock_metamorphic: int,
+) -> None:
+    n_z = geology_volume.shape[0]
+    for row in prange(row0, row1):
+        for col in range(col0, col1):
+            du_z = float(step_uplift_m[row, col])
+            du_x = du_z * thrust_ratio * float(vergence_x[row, col])
+            du_y = du_z * thrust_ratio * float(vergence_y[row, col])
+            cumulative = float(cumulative_uplift_m[row, col])
+            for k in range(n_z):
+                voxel_du_z = du_z
+                voxel_du_x = du_x
+                voxel_du_y = du_y
+                z_m = float(z_base_m[k])
+                z_interface = decollement_elevation_m + cumulative
+                if (
+                    cover_thinning_factor > 0.0
+                    and cumulative > core_pierce_threshold_m
+                    and z_m > z_interface
+                ):
+                    alpha_t = (z_m - z_interface) / cover_thinning_depth_m
+                    alpha_t = min(max(alpha_t, 0.0), 1.0)
+                    voxel_du_z = voxel_du_z * (
+                        1.0 - cover_thinning_factor * alpha_t
+                    )
+                if z_m > decollement_elevation_m:
+                    voxel_du_x += float(step_nappe_ux_m[row, col])
+                    voxel_du_y += float(step_nappe_uy_m[row, col])
+                    voxel_du_z += float(step_nappe_uz_m[row, col])
+                k_src = round(k - voxel_du_z / z_resolution)
+                y_src = round(row + voxel_du_y / xy_resolution)
+                x_src = round(col - voxel_du_x / xy_resolution)
+                if y_src < 0:
+                    y_src = 0
+                elif y_src >= height:
+                    y_src = height - 1
+                if x_src < 0:
+                    x_src = 0
+                elif x_src >= width:
+                    x_src = width - 1
+                if k_src < 0:
+                    out_volume[k, row, col] = rock_metamorphic
+                elif k_src >= n_z:
+                    out_volume[k, row, col] = rock_air
+                else:
+                    src_row = y_src - halo_row0
+                    src_col = x_src - halo_col0
+                    if src_row < 0:
+                        src_row = 0
+                    elif src_row >= geology_volume.shape[1]:
+                        src_row = geology_volume.shape[1] - 1
+                    if src_col < 0:
+                        src_col = 0
+                    elif src_col >= geology_volume.shape[2]:
+                        src_col = geology_volume.shape[2] - 1
+                    out_volume[k, row, col] = geology_volume[
+                        k_src,
+                        src_row,
+                        src_col,
+                    ]
+
+
+@njit(parallel=True)
+def _extract_top_k_kernel(
+    geology_volume: NDArray[np.uint8],
+    top_k: NDArray[np.int16],
+    rock_air: int,
+) -> None:
+    n_z, height, width = geology_volume.shape
+    for row in prange(height):
+        for col in range(width):
+            found = -1
+            for k in range(n_z - 1, -1, -1):
+                if geology_volume[k, row, col] != rock_air:
+                    found = k
+                    break
+            top_k[row, col] = np.int16(found)
+
+
+@njit(parallel=True)
+def _talus_mark_kernel(
+    top_k: NDArray[np.int16],
+    unstable: NDArray[np.uint8],
+    dest_row: NDArray[np.int32],
+    dest_col: NDArray[np.int32],
+    max_dz_slices: int,
+    row0: int,
+    row1: int,
+    col0: int,
+    col1: int,
+) -> None:
+    height, width = top_k.shape
+    for row in prange(row0, row1):
+        for col in range(col0, col1):
+            unstable[row, col] = 0
+            dest_row[row, col] = -1
+            dest_col[row, col] = -1
+            current = int(top_k[row, col])
+            if current < 0:
+                continue
+            lowest = current
+            steep_row = -1
+            steep_col = -1
+            for d_row in range(-1, 2):
+                for d_col in range(-1, 2):
+                    if d_row == 0 and d_col == 0:
+                        continue
+                    n_row = row + d_row
+                    n_col = col + d_col
+                    if n_row < 0 or n_row >= height or n_col < 0 or n_col >= width:
+                        continue
+                    neighbor = int(top_k[n_row, n_col])
+                    lowest = min(lowest, neighbor)
+                    if neighbor < current and (
+                        steep_row < 0
+                        or neighbor < int(top_k[steep_row, steep_col])
+                    ):
+                        steep_row = n_row
+                        steep_col = n_col
+            if current - lowest > max_dz_slices:
+                unstable[row, col] = 1
+                dest_row[row, col] = steep_row
+                dest_col[row, col] = steep_col
+
+
+@njit()
+def _talus_apply_kernel(
+    geology_volume: NDArray[np.uint8],
+    top_k: NDArray[np.int16],
+    unstable: NDArray[np.uint8],
+    dest_row: NDArray[np.int32],
+    dest_col: NDArray[np.int32],
+    row0: int,
+    row1: int,
+    col0: int,
+    col1: int,
+    deposit_regolith: int,
+    rock_air: int,
+    rock_regolith: int,
+) -> None:
+    n_z = geology_volume.shape[0]
+    for row in range(row0, row1):
+        for col in range(col0, col1):
+            if unstable[row, col] == 0:
+                continue
+            current = int(top_k[row, col])
+            if current < 0:
+                continue
+            geology_volume[current, row, col] = rock_air
+            top_k[row, col] = np.int16(current - 1)
+    if deposit_regolith == 0:
+        return
+    for row in range(row0, row1):
+        for col in range(col0, col1):
+            if unstable[row, col] == 0:
+                continue
+            target_row = int(dest_row[row, col])
+            target_col = int(dest_col[row, col])
+            if target_row < 0 or target_col < 0:
+                continue
+            next_k = int(top_k[target_row, target_col]) + 1
+            if next_k >= n_z:
+                continue
+            geology_volume[next_k, target_row, target_col] = rock_regolith
+            top_k[target_row, target_col] = np.int16(next_k)
+
+
+def _read_geology_volume(
+    geology_input_raster_path: str | Path,
+    geology_xy_resolution: int,
+    geology_z_resolution: int,
+    geology_bbox: tuple[float, float, float, float],
+) -> tuple[NDArray[np.uint8], CRS, object]:
+    raster_path = Path(geology_input_raster_path)
+    if not raster_path.exists():
+        raise FileNotFoundError(
+            f"Geology raster does not exist: {raster_path}"
+        )
+    if geology_xy_resolution <= 0 or geology_z_resolution <= 0:
+        raise ValueError("geology resolutions must be positive")
+    with rasterio.open(raster_path) as dataset:
+        if dataset.crs is None:
+            raise ValueError("geology raster CRS is missing")
+        volume = np.asarray(dataset.read(), dtype=np.uint8)
+        transform = dataset.transform
+        bounds = dataset.bounds
+        crs = CRS.from_user_input(dataset.crs)
+    if volume.ndim != 3:
+        raise ValueError("geology raster must be a multi-band 3D volume")
+    expected_n_z = math.ceil(_GEOLOGY_TOTAL_HEIGHT_M / geology_z_resolution)
+    if volume.shape[0] != expected_n_z:
+        raise ValueError("geology raster band count mismatches z resolution")
+    minx, miny, maxx, maxy = geology_bbox
+    expected_width = math.ceil((maxx - minx) / geology_xy_resolution)
+    expected_height = math.ceil((maxy - miny) / geology_xy_resolution)
+    if volume.shape[1] != expected_height or volume.shape[2] != expected_width:
+        raise ValueError("geology raster shape mismatches bbox and resolution")
+    if (
+        abs(float(transform.a) - float(geology_xy_resolution)) > 1.0e-6
+        or abs(float(transform.e) + float(geology_xy_resolution)) > 1.0e-6
+    ):
+        raise ValueError("geology raster resolution mismatches metadata")
+    if (
+        abs(float(bounds.left) - minx) > 1.0e-3
+        or abs(float(bounds.bottom) - miny) > 1.0e-3
+        or abs(float(bounds.right) - maxx) > 1.0e-3
+        or abs(float(bounds.top) - maxy) > 1.0e-3
+    ):
+        raise ValueError("geology raster bbox mismatches metadata")
+    return volume, crs, transform
+
+
+def _write_geology_volume(
+    geology_output_raster_path: str | Path,
+    geology_volume: NDArray[np.uint8],
+    crs: CRS,
+    transform: object,
+) -> None:
+    output_path = Path(geology_output_raster_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    n_z, height, width = geology_volume.shape
+    with rasterio.open(
+        output_path,
+        "w",
+        driver="GTiff",
+        height=height,
+        width=width,
+        count=n_z,
+        dtype="uint8",
+        crs=crs.to_wkt(),
+        transform=transform,
+    ) as dataset:
+        dataset.write(geology_volume.astype(np.uint8))
+
+
+def _build_spine_uplift_field(
+    spines: GeoDataFrame,
+    grid_shape: tuple[int, int],
+    geology_xy_resolution: int,
+    geology_bbox: tuple[float, float, float, float],
+    rng: np.random.Generator,
+    peak_spacing_m: float = 80_000.0,
+    peak_height_range_m: tuple[float, float] = (1_500.0, 6_500.0),
+    peak_height_decay_scale: float = 0.35,
+    generation_height_decay: float = 0.65,
+    saddle_decay_rate: float = 0.000015,
+    foreland_half_width_m: float = 65_000.0,
+    hinterland_half_width_m: float = 120_000.0,
+    vergence_column: str | None = None,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+    """
+    Build a continuous asymmetric 2D uplift field and foreland vergence vectors.
+
+    Converts the epoch's multi-generation mountain spine network into a smooth,
+    continuous 2D orogenic uplift-amplitude grid `uplift_m` and a unit foreland
+    vergence vector field `(vergence_x, vergence_y)` aligned to the geology
+    `(height, width)` raster. All output fields stay strictly 2D `float32` (no
+    3D float coordinate arrays are ever materialized) so production 500 m grids
+    remain memory-safe.
+
+    Along each spine, mountain peaks are placed at ~`peak_spacing_m` intervals
+    with heights drawn from a decaying distribution on `peak_height_range_m`
+    (highest peaks rarest), scaled by both the spine's `uplift_strength` and
+    `generation_height_decay ** generation` (so canonical master chains carry
+    the highest peaks and outer foothill spurs remain low). Between adjacent
+    peaks along a spine, crest elevation decays into cols/saddles controlled by
+    `saddle_decay_rate`.
+
+    Each canonical master spine (`generation == 0`) is assigned a consistent
+    foreland vergence side (`+1` or `-1`, read from `vergence_column` if
+    provided or drawn deterministically from `rng`) and propagated to its
+    derived spurs. Cross-ridge influence decays asymmetrically—tighter and
+    steeper on the foreland thrust front (`foreland_half_width_m`), broader and
+    gentler on the hinterland back-slope (`hinterland_half_width_m`)—and
+    overlapping spines blend via smooth-maximum so intersecting ridges form
+    coherent massifs rather than isolated cones.
+
+    IMPLEMENTATION ARCHITECTURE:
+        - Raster evaluation delegates to a pure-array Numba leaf kernel
+          (`@njit(parallel=True)` with `prange` across `n_workers` threads)
+          taking only contiguous NumPy arrays of spine profile samples and
+          scalars (no GeoDataFrames or Shapely objects inside the kernel),
+          enabling a clean future GPU/ROCm swap without changing callers.
+        - Optional `(y, x)` spatial tiling (`tile_size`) processes chunks
+          independently using a halo of `max(foreland, hinterland)` cutoff
+          distance; `tile_size=None` evaluates the full grid in one pass.
+
+    ARGS:
+        spines (GeoDataFrame): Epoch mountain spine network containing lineage
+            columns (`geometry`, `spine_id`, `parent_id`, `generation`,
+            `uplift_strength`, `spine_name`).
+        grid_shape (tuple[int, int]): Target `(height, width)` of the geology
+            raster in pixels.
+        geology_xy_resolution (int): Horizontal pixel size of the geology
+            raster in meters.
+        geology_bbox (tuple[float, float, float, float]): Geology raster extent
+            `(minx, miny, maxx, maxy)` in CRS meters.
+        rng (np.random.Generator): Seeded random generator for deterministic
+            peak allocation, heights, and default vergence sides.
+        peak_spacing_m (float): Nominal along-spine spacing in meters between
+            allocated peaks. Defaults to `80_000.0`.
+        peak_height_range_m (tuple[float, float]): `(min_m, max_m)` base total
+            uplift range for `generation == 0` master peaks before
+            `uplift_strength` scaling. Defaults to `(1_500.0, 6_500.0)`.
+        peak_height_decay_scale (float): Exponential decay scale on `[0, 1]`
+            controlling rarity of maximum peaks (smaller = rarer high peaks).
+            Defaults to `0.35`.
+        generation_height_decay (float): Multiplicative peak-height decay per
+            branch generation (`decay ** generation`). Defaults to `0.65`.
+        saddle_decay_rate (float): Along-spine exponential decay rate (per
+            meter) lowering crest height into cols/saddles between peaks.
+            Defaults to `0.000015`.
+        foreland_half_width_m (float): Cross-ridge decay half-width in meters
+            on the steeper foreland (thrust-front) side. Defaults to `65_000.0`.
+        hinterland_half_width_m (float): Cross-ridge decay half-width in meters
+            on the broader hinterland (back-slope) side. Defaults to
+            `120_000.0`.
+        vergence_column (str | None): Optional column name in `spines` giving
+            explicit foreland side (`+1` or `-1`) per master spine. Defaults to
+            `None` (deterministic random sign per master spine).
+        n_workers (int): Number of Numba CPU threads (`>= 1`) used by the leaf
+            kernel. Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked evaluation (`None` = single full-grid pass). Defaults
+            to `None`.
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+            `(uplift_m, vergence_x, vergence_y)` arrays of shape
+            `(height, width)` giving total epoch vertical uplift in meters and
+            local unit foreland-vergence direction vectors.
+
+    RAISES:
+        ValueError: If lineage columns are missing, `grid_shape` or resolution
+            is non-positive, `peak_height_range_m` is invalid, `n_workers < 1`,
+            `tile_size < 1` (when provided), or decay/width parameters are out
+            of bounds.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate spines schema, grid_shape, resolution, bbox, n_workers, tile_size, and parameter bounds
+    ## 2. Assign foreland vergence sign (+1 / -1) per generation == 0 master spine
+    ##    (from vergence_column if provided, else rng) and inherit down each spine tree.
+    ##    Convention relative to local digitization tangent (tx, ty):
+    ##      +1 = left normal (-ty, tx) (90 deg CCW); -1 = right normal (ty, -tx) (90 deg CW).
+    ## 3. Sample peak locations along every spine using stratified jittered slots at ~peak_spacing_m
+    ##    (n_peaks = max(1, round(L / peak_spacing_m)), jitter in +/- 0.25 * slot_width, clamped to [0, L]).
+    ##    Draw each peak height via _truncated_exponential(rng, scale=peak_height_decay_scale, upper=1.0),
+    ##    mapped linearly onto peak_height_range_m and scaled by uplift_strength * (generation_height_decay ** generation).
+    ## 4. Build dense along-spine profile samples (x, y, crest_uplift_m, unit_foreland_normal),
+    ##    computing saddle height at arc distance d between flanking peaks (d_L, H_L) and (d_R, H_R) as:
+    ##      H_crest(d) = max(H_L * exp(-saddle_decay_rate * |d - d_L|), H_R * exp(-saddle_decay_rate * |d - d_R|))
+    ## 5. Partition (height, width) into (y, x) tiles (single tile if tile_size is None)
+    ##    and filter spine samples per tile with a halo >= 2.0 * max(foreland_half_width_m, hinterland_half_width_m)
+    ## 6. Invoke pure-array @njit(parallel=True) leaf kernel over each tile (using n_workers threads):
+    ##      - For each spine contribution, compute signed lateral distance s = dot(pixel - sample, foreland_normal)
+    ##      - half_w = foreland_half_width_m if s >= 0 else hinterland_half_width_m; cutoff = 2.0 * half_w
+    ##      - Exponential cross-ridge decay with smoothstep tail to exact 0 at cutoff:
+    ##          w(s) = exp(-2.0 * |s| / half_w) * smoothstep_tail(|s|, 1.6 * half_w, cutoff)
+    ##      - Blend overlapping spine uplifts with pairwise polynomial smooth-max (k = 250.0 m)
+    ##      - Blend vergence as the uplift-weighted sum of unit (nx, ny), normalized to unit length
+    ##        ((0.0, 0.0) where total weight is 0)
+    ## 7. Return (uplift_m, vergence_x, vergence_y) as 2D float32 arrays
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    height, width = _validate_geology_grid(
+        grid_shape,
+        geology_xy_resolution,
+        geology_bbox,
+    )
+    _require_uplift_spine_schema(spines)
+    min_peak_m, max_peak_m = peak_height_range_m
+    if min_peak_m < 0.0 or max_peak_m <= min_peak_m:
+        raise ValueError("peak_height_range_m is invalid")
+    if peak_spacing_m <= 0.0:
+        raise ValueError("peak_spacing_m must be positive")
+    if peak_height_decay_scale <= 0.0 or peak_height_decay_scale > 1.0:
+        raise ValueError("peak_height_decay_scale must be in (0, 1]")
+    if generation_height_decay <= 0.0 or generation_height_decay > 1.0:
+        raise ValueError("generation_height_decay must be in (0, 1]")
+    if saddle_decay_rate < 0.0:
+        raise ValueError("saddle_decay_rate must be non-negative")
+    if foreland_half_width_m <= 0.0 or hinterland_half_width_m <= 0.0:
+        raise ValueError("foreland and hinterland half-widths must be positive")
+
+    _configure_numba(n_workers)
+    vergence_of = _assign_spine_vergence(spines, rng, vergence_column)
+    (
+        sample_x,
+        sample_y,
+        sample_crest,
+        sample_nx,
+        sample_ny,
+        sample_spine,
+        n_spines,
+    ) = _pack_uplift_profile_samples(
+        spines,
+        geology_xy_resolution,
+        rng,
+        peak_spacing_m,
+        peak_height_range_m,
+        peak_height_decay_scale,
+        generation_height_decay,
+        saddle_decay_rate,
+        vergence_of,
+    )
+
+    uplift_m = np.zeros((height, width), dtype=np.float32)
+    vergence_x = np.zeros((height, width), dtype=np.float32)
+    vergence_y = np.zeros((height, width), dtype=np.float32)
+    if sample_x.size == 0 or n_spines == 0:
+        return uplift_m, vergence_x, vergence_y
+
+    halo_m = _UPLIFT_HALO_FACTOR * max(
+        foreland_half_width_m,
+        hinterland_half_width_m,
+    )
+    origin_x, origin_y, bin_size_m, n_bins_x, n_bins_y = _sample_bin_layout(
+        geology_bbox,
+        halo_m,
+        halo_m,
+    )
+    minx, _miny, _maxx, maxy = geology_bbox
+    for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
+        tile_bounds = _tile_bounds_m(
+            geology_bbox,
+            geology_xy_resolution,
+            row0,
+            row1,
+            col0,
+            col1,
+        )
+        keep = _filter_samples_to_halo(sample_x, sample_y, tile_bounds, halo_m)
+        tile_x = sample_x[keep]
+        tile_y = sample_y[keep]
+        tile_crest = sample_crest[keep]
+        tile_nx = sample_nx[keep]
+        tile_ny = sample_ny[keep]
+        tile_spine = sample_spine[keep]
+        if tile_x.size == 0:
+            bin_offsets = np.zeros(n_bins_x * n_bins_y + 1, dtype=np.int32)
+            bin_indices = np.zeros(0, dtype=np.int32)
+        else:
+            bin_offsets, bin_indices = _build_sample_bins(
+                tile_x,
+                tile_y,
+                origin_x,
+                origin_y,
+                bin_size_m,
+                n_bins_x,
+                n_bins_y,
+            )
+        _uplift_tile_kernel(
+            row0,
+            col0,
+            row1 - row0,
+            col1 - col0,
+            float(minx),
+            float(maxy),
+            float(geology_xy_resolution),
+            tile_x,
+            tile_y,
+            tile_crest,
+            tile_nx,
+            tile_ny,
+            tile_spine,
+            n_spines,
+            bin_offsets,
+            bin_indices,
+            origin_x,
+            origin_y,
+            bin_size_m,
+            n_bins_x,
+            n_bins_y,
+            halo_m,
+            float(foreland_half_width_m),
+            float(hinterland_half_width_m),
+            _UPLIFT_SMOOTH_MAX_K_M,
+            uplift_m,
+            vergence_x,
+            vergence_y,
+        )
+    return uplift_m, vergence_x, vergence_y
+
+
+def _build_nappe_displacement_field(
+    spines: GeoDataFrame,
+    vergence_x: NDArray[np.float32],
+    vergence_y: NDArray[np.float32],
+    grid_shape: tuple[int, int],
+    geology_xy_resolution: int,
+    geology_bbox: tuple[float, float, float, float],
+    rng: np.random.Generator,
+    nappe_offset_m: float = 90_000.0,
+    nappe_belt_width_m: float = 220_000.0,
+    nappe_wavelength_m: float = 55_000.0,
+    nappe_amplitude_m: float = 450.0,
+    nappe_shortening_m: float = 15_000.0,
+    nappe_asymmetry: float = 0.35,
+    nappe_perlin_frequency: float = 2.5e-6,
+    nappe_perlin_warp_m: float = 45_000.0,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+    """
+    Build the thin-skinned foreland fold-and-thrust (nappe) displacement field.
+
+    Computes 2D horizontal and vertical displacement arrays
+    `(nappe_ux_m, nappe_uy_m, nappe_uz_m)` applied **only above the basal
+    décollement surface** (typically the `-1,000` m basement–sediment contact)
+    in the foreland zone running parallel to canonical collision axes
+    (`generation == 0`). All fields remain strictly 2D `float32`.
+
+    Signed foreland distance from the master axes is warped by low-frequency 2D
+    Perlin noise (`perlin_noise_2d`) so nappe fold fronts curve into organic
+    salients and recesses. Within the foreland belt
+    `[nappe_offset_m, nappe_offset_m + nappe_belt_width_m]`, the cover buckles
+    into asymmetric parallel anticlines (`nappe_wavelength_m`,
+    `nappe_asymmetry`) whose amplitude tapers smoothly to zero at both belt
+    margins, coupled with lateral foreland thrust shortening
+    (`nappe_shortening_m`). Because deformation occurs strictly above the
+    décollement, metamorphic basement stays undeformed underneath and the
+    sedimentary cover is preserved and thickened across the nappe hills.
+
+    IMPLEMENTATION ARCHITECTURE:
+        - Distance-to-master and fold evaluation delegate to a pure-array Numba
+          leaf kernel (`@njit(parallel=True)` with `prange` across `n_workers`
+          threads) over contiguous master-spine sample arrays and Perlin tile
+          values, keeping backend code isolated from GeoDataFrame prep.
+        - Supports optional `(y, x)` spatial tiling (`tile_size`) with halo
+          `nappe_offset_m + nappe_belt_width_m + nappe_perlin_warp_m`.
+
+    ARGS:
+        spines (GeoDataFrame): Epoch mountain spine network (uses
+            `generation == 0` master axes and their `uplift_strength`).
+        vergence_x (NDArray[np.float32]): 2D unit foreland-vergence x-component
+            of shape `(height, width)` from `_build_spine_uplift_field`.
+        vergence_y (NDArray[np.float32]): 2D unit foreland-vergence y-component
+            of shape `(height, width)` from `_build_spine_uplift_field`.
+        grid_shape (tuple[int, int]): Target `(height, width)` of the geology
+            raster in pixels.
+        geology_xy_resolution (int): Horizontal pixel size of the geology
+            raster in meters.
+        geology_bbox (tuple[float, float, float, float]): Geology raster extent
+            `(minx, miny, maxx, maxy)` in CRS meters.
+        rng (np.random.Generator): Seeded random generator for deterministic
+            Perlin phase and fold offsets.
+        nappe_offset_m (float): Distance in meters into the foreland from the
+            master axis where the nappe belt begins. Defaults to `90_000.0`.
+        nappe_belt_width_m (float): Width in meters of the foreland fold-and-
+            thrust belt. Defaults to `220_000.0`.
+        nappe_wavelength_m (float): Dominant spacing in meters between parallel
+            nappe anticline crests. Defaults to `55_000.0`.
+        nappe_amplitude_m (float): Peak vertical fold uplift in meters of the
+            nappe hills (scaled by master `uplift_strength` and envelope).
+            Defaults to `450.0`.
+        nappe_shortening_m (float): Maximum horizontal foreland overthrust
+            displacement in meters above the décollement. Defaults to
+            `15_000.0`.
+        nappe_asymmetry (float): Skew factor in `[0.0, 0.8]` steepening the
+            foreland-facing limb of each nappe anticline (`0.0` = symmetric
+            sine wave). Defaults to `0.35`.
+        nappe_perlin_frequency (float): Spatial frequency in cycles per meter
+            for warping nappe fronts into curved salients/recesses. Defaults to
+            `2.5e-6`.
+        nappe_perlin_warp_m (float): Maximum distance warp in meters applied to
+            foreland distance via Perlin noise. Defaults to `45_000.0`.
+        n_workers (int): Number of Numba CPU threads (`>= 1`) used by the leaf
+            kernel. Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked evaluation (`None` = single full-grid pass). Defaults
+            to `None`.
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+            `(nappe_ux_m, nappe_uy_m, nappe_uz_m)` arrays of shape
+            `(height, width)` giving total epoch horizontal and vertical nappe
+            displacements in meters above the décollement.
+
+    RAISES:
+        ValueError: If shapes mismatch, resolution/widths/wavelength are
+            non-positive, `nappe_amplitude_m < 0`, `nappe_shortening_m < 0`,
+            `nappe_asymmetry` is outside `[0.0, 0.8]`, `n_workers < 1`, or
+            `tile_size < 1` (when provided).
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate inputs, grid_shape, vergence array shapes, n_workers, tile_size, and nappe parameters
+    ## 2. Pack generation == 0 master spine samples (x, y, foreland_nx, foreland_ny, uplift_strength, phase_offset)
+    ##    into contiguous float32 NumPy arrays; draw perlin_seed from rng and phase_offset ~ Uniform(0, 2*pi)
+    ##    per master spine
+    ## 3. Partition (height, width) into (y, x) tiles (single tile if tile_size is None)
+    ##    and evaluate perlin_noise_2d per tile on tile coordinate grids
+    ## 4. Invoke pure-array @njit(parallel=True) leaf kernel (using n_workers threads) to compute:
+    ##      - signed foreland distance d_master(y, x) to nearest master axis and its uplift_strength / phase_offset
+    ##      - d_warped = d_master + (2 * perlin - 1) * nappe_perlin_warp_m
+    ##      - normalized belt position t = (d_warped - nappe_offset_m) / nappe_belt_width_m
+    ##      - raised-sine (Hann) belt envelope E(t) = sin(pi * t)**2 for 0 <= t <= 1 (0 outside / hinterland)
+    ##      - fold phase = (2 * pi / nappe_wavelength_m) * (d_warped - nappe_offset_m) + phase_offset
+    ##      - asymmetric wavy fold profile F(phase) = 0.5 * (1.0 + sin(phase + nappe_asymmetry * sin(phase)))
+    ##      - nappe_uz_m = uplift_strength * E * nappe_amplitude_m * F
+    ##      - nappe_ux_m = uplift_strength * E * nappe_shortening_m * vergence_x
+    ##      - nappe_uy_m = uplift_strength * E * nappe_shortening_m * vergence_y
+    ## 5. Return (nappe_ux_m, nappe_uy_m, nappe_uz_m) as 2D float32 arrays
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    height, width = _validate_geology_grid(
+        grid_shape,
+        geology_xy_resolution,
+        geology_bbox,
+    )
+    _require_uplift_spine_schema(spines)
+    if vergence_x.shape != (height, width) or vergence_y.shape != (height, width):
+        raise ValueError("vergence arrays must match grid_shape")
+    if nappe_offset_m < 0.0:
+        raise ValueError("nappe_offset_m must be non-negative")
+    if nappe_belt_width_m <= 0.0 or nappe_wavelength_m <= 0.0:
+        raise ValueError("nappe belt width and wavelength must be positive")
+    if nappe_amplitude_m < 0.0 or nappe_shortening_m < 0.0:
+        raise ValueError("nappe amplitude and shortening must be non-negative")
+    if nappe_asymmetry < 0.0 or nappe_asymmetry > 0.8:
+        raise ValueError("nappe_asymmetry must be in [0.0, 0.8]")
+    if nappe_perlin_frequency < 0.0 or nappe_perlin_warp_m < 0.0:
+        raise ValueError("nappe Perlin frequency and warp must be non-negative")
+
+    _configure_numba(n_workers)
+    nappe_ux_m = np.zeros((height, width), dtype=np.float32)
+    nappe_uy_m = np.zeros((height, width), dtype=np.float32)
+    nappe_uz_m = np.zeros((height, width), dtype=np.float32)
+
+    master_spines = spines[spines["generation"] == 0]
+    if master_spines.empty:
+        return nappe_ux_m, nappe_uy_m, nappe_uz_m
+
+    vergence_of = _infer_master_vergence_from_field(
+        spines,
+        vergence_x,
+        vergence_y,
+        geology_xy_resolution,
+        geology_bbox,
+    )
+    (
+        sample_x,
+        sample_y,
+        sample_nx,
+        sample_ny,
+        sample_strength,
+        sample_phase,
+    ) = _pack_master_nappe_samples(
+        spines,
+        geology_xy_resolution,
+        rng,
+        vergence_of,
+    )
+    perlin_seed = int(rng.integers(0, np.iinfo(np.int32).max))
+    if sample_x.size == 0:
+        return nappe_ux_m, nappe_uy_m, nappe_uz_m
+
+    halo_m = nappe_offset_m + nappe_belt_width_m + nappe_perlin_warp_m
+    search_cutoff_m = halo_m + float(geology_xy_resolution)
+    origin_x, origin_y, bin_size_m, n_bins_x, n_bins_y = _sample_bin_layout(
+        geology_bbox,
+        halo_m,
+        search_cutoff_m,
+    )
+    minx, _miny, _maxx, maxy = geology_bbox
+    for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
+        tile_bounds = _tile_bounds_m(
+            geology_bbox,
+            geology_xy_resolution,
+            row0,
+            row1,
+            col0,
+            col1,
+        )
+        keep = _filter_samples_to_halo(
+            sample_x,
+            sample_y,
+            tile_bounds,
+            halo_m,
+        )
+        tile_x = sample_x[keep]
+        tile_y = sample_y[keep]
+        tile_nx = sample_nx[keep]
+        tile_ny = sample_ny[keep]
+        tile_strength = sample_strength[keep]
+        tile_phase = sample_phase[keep]
+        if tile_x.size == 0:
+            bin_offsets = np.zeros(n_bins_x * n_bins_y + 1, dtype=np.int32)
+            bin_indices = np.zeros(0, dtype=np.int32)
+        else:
+            bin_offsets, bin_indices = _build_sample_bins(
+                tile_x,
+                tile_y,
+                origin_x,
+                origin_y,
+                bin_size_m,
+                n_bins_x,
+                n_bins_y,
+            )
+        grid_x, grid_y = _tile_coordinate_grid(
+            float(minx),
+            float(maxy),
+            float(geology_xy_resolution),
+            row0,
+            row1,
+            col0,
+            col1,
+        )
+        perlin_tile = perlin_noise_2d(
+            (grid_x * np.float32(nappe_perlin_frequency)).astype(np.float32),
+            (grid_y * np.float32(nappe_perlin_frequency)).astype(np.float32),
+            perlin_seed,
+        )
+        _nappe_tile_kernel(
+            row0,
+            col0,
+            row1 - row0,
+            col1 - col0,
+            float(minx),
+            float(maxy),
+            float(geology_xy_resolution),
+            tile_x,
+            tile_y,
+            tile_nx,
+            tile_ny,
+            tile_strength,
+            tile_phase,
+            bin_offsets,
+            bin_indices,
+            origin_x,
+            origin_y,
+            bin_size_m,
+            n_bins_x,
+            n_bins_y,
+            search_cutoff_m,
+            perlin_tile,
+            vergence_x,
+            vergence_y,
+            float(nappe_offset_m),
+            float(nappe_belt_width_m),
+            float(nappe_wavelength_m),
+            float(nappe_amplitude_m),
+            float(nappe_shortening_m),
+            float(nappe_asymmetry),
+            float(nappe_perlin_warp_m),
+            nappe_ux_m,
+            nappe_uy_m,
+            nappe_uz_m,
+        )
+    return nappe_ux_m, nappe_uy_m, nappe_uz_m
+
+
+def _advect_geology_step(
+    geology_volume: NDArray[np.uint8],
+    step_uplift_m: NDArray[np.float32],
+    vergence_x: NDArray[np.float32],
+    vergence_y: NDArray[np.float32],
+    step_nappe_ux_m: NDArray[np.float32],
+    step_nappe_uy_m: NDArray[np.float32],
+    step_nappe_uz_m: NDArray[np.float32],
+    geology_xy_resolution: int,
+    geology_z_resolution: int,
+    thrust_dip_deg: float = 35.0,
+    decollement_elevation_m: float = -1_000.0,
+    core_pierce_threshold_m: float = 2_500.0,
+    cover_thinning_factor: float = 0.35,
+    cumulative_uplift_m: NDArray[np.float32] | None = None,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> NDArray[np.uint8]:
+    """
+    Apply one incremental 3D semi-Lagrangian backward-advection tectonic step.
+
+    Warps the `(n_z, height, width)` `uint8` geology volume deterministically
+    by tracing each output voxel `(z, y, x)` backward along the combined
+    deep-seated thrust-ramp and thin-skinned nappe displacement field to sample
+    its source rock code from `geology_volume`:
+        - Deep-seated orogenic uplift moves voxels upward by `du_z` and
+          laterally toward the foreland by `du_z / tan(thrust_dip_deg)` along
+          `(vergence_x, vergence_y)`, creating dipping thrust ramps and
+          asymmetric mountain cores.
+        - Above `core_pierce_threshold_m` (tracked via `cumulative_uplift_m`),
+          an optional vertical velocity gradient (`cover_thinning_factor`) lets
+          deep metamorphic basement rise slightly faster than the brittle
+          sedimentary roof, thinning and piercing the cover at high-uplift
+          cores while preserving cover on low-uplift spurs.
+        - Strictly above `decollement_elevation_m` (`z_m > decollement_elevation_m`),
+          the thin-skinned nappe displacement `(step_nappe_ux_m, step_nappe_uy_m,
+          step_nappe_uz_m)` is added so foreland sedimentary cover folds and
+          overthrusts without disturbing the metamorphic basement below.
+
+    Boundary conditions guarantee zero voids and crisp categorical rock codes:
+    source coordinates with `z_src < 0` sample metamorphic basement (`2`),
+    `z_src >= n_z` sample air (`0`), and horizontal indices clamp to grid
+    edges.
+
+    IMPLEMENTATION ARCHITECTURE:
+        - Delegates the inner `(z, y, x)` pull-warp to a pure-array Numba leaf
+          kernel (`@njit(parallel=True)` with `prange` across `y` rows on
+          `n_workers` threads) taking only contiguous NumPy arrays and scalars.
+        - Never materializes 3D `float32` coordinate or displacement arrays:
+          all input fields are 2D `float32` and `z`-dependent terms are
+          computed on the fly inside the kernel so 15 GB production volumes
+          require only the input/output `uint8` buffers.
+        - Supports optional `(y, x)` spatial tiling (`tile_size`) with a
+          horizontal halo derived from max per-step horizontal displacement so
+          500 m production runs can later stream across host RAM or split
+          across multiple GPUs without rewriting the algorithm.
+
+    ARGS:
+        geology_volume (NDArray[np.uint8]): Current 3D geology array of shape
+            `(n_z, height, width)`.
+        step_uplift_m (NDArray[np.float32]): Vertical orogenic uplift increment
+            in meters for this step, shape `(height, width)`.
+        vergence_x (NDArray[np.float32]): Unit foreland-vergence x-component,
+            shape `(height, width)`.
+        vergence_y (NDArray[np.float32]): Unit foreland-vergence y-component,
+            shape `(height, width)`.
+        step_nappe_ux_m (NDArray[np.float32]): Foreland nappe x-displacement
+            increment in meters (above décollement), shape `(height, width)`.
+        step_nappe_uy_m (NDArray[np.float32]): Foreland nappe y-displacement
+            increment in meters (above décollement), shape `(height, width)`.
+        step_nappe_uz_m (NDArray[np.float32]): Foreland nappe vertical uplift
+            increment in meters (above décollement), shape `(height, width)`.
+        geology_xy_resolution (int): Horizontal pixel size in meters.
+        geology_z_resolution (int): Vertical slice thickness in meters.
+        thrust_dip_deg (float): Dip angle in `(5.0, 90.0]` degrees of the
+            orogenic thrust ramp (`90.0` = purely vertical uplift, lower values
+            produce stronger asymmetric foreland overhang). Defaults to `35.0`.
+        decollement_elevation_m (float): Elevation in meters relative to datum
+            of the basal nappe detachment surface (typically `-1_000.0`).
+            Defaults to `-1_000.0`.
+        core_pierce_threshold_m (float): Cumulative uplift in meters above
+            which differential basement extrusion begins thinning the overlying
+            cover. Defaults to `2_500.0`.
+        cover_thinning_factor (float): Strength in `[0.0, 1.0)` of vertical
+            cover thinning above `core_pierce_threshold_m` (`0.0` disables
+            tectonic cover thinning, relying purely on erosion/talus for
+            unroofing). Defaults to `0.35`.
+        cumulative_uplift_m (NDArray[np.float32] | None): Optional cumulative
+            orogenic uplift array of shape `(height, width)` reached so far
+            across prior steps (used to trigger `core_pierce_threshold_m`).
+            Defaults to `None` (uses `step_uplift_m`).
+        n_workers (int): Number of Numba CPU threads (`>= 1`) used by the leaf
+            kernel. Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked haloed advection (`None` = single full-grid pass).
+            Defaults to `None`.
+
+    RETURNS:
+        NDArray[np.uint8]: Newly advected 3D geology volume of shape
+            `(n_z, height, width)` with rock codes in `{0, 1, 2, 3, 4}`.
+
+    RAISES:
+        ValueError: If `geology_volume` is not 3D, 2D field shapes do not match
+            `(height, width)`, resolutions are `<= 0`, `thrust_dip_deg` is
+            outside `(5.0, 90.0]`, `cover_thinning_factor` is outside
+            `[0.0, 1.0)`, `n_workers < 1`, or `tile_size < 1` (when provided).
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate 3D volume shape, matching 2D field shapes, resolutions, n_workers, tile_size,
+    ##    and dip/thinning bounds
+    ## 2. Allocate output array out_vol = np.empty_like(geology_volume) (no 3D float32 arrays)
+    ## 3. Compute thrust horizontal coupling ratio = 1.0 / tan(radians(thrust_dip_deg)),
+    ##    1D slice base elevations z_m[k] = k * geology_z_resolution - _GEOLOGY_DATUM_OFFSET_M,
+    ##    and tile halo_px = ceil(max_horizontal_displacement_m / geology_xy_resolution) + 1
+    ## 4. Partition (height, width) into (y, x) tiles (single tile if tile_size is None)
+    ## 5. For each tile (with read halo on geology_volume), invoke pure-array @njit(parallel=True)
+    ##    leaf kernel (configured for n_workers threads, prange over tile rows y):
+    ##      - For each output voxel (k, y, x):
+    ##          - Base thrust displacement from 2D fields:
+    ##              du_z = step_uplift_m[y, x]
+    ##              du_x = du_z * thrust_ratio * vergence_x[y, x]
+    ##              du_y = du_z * thrust_ratio * vergence_y[y, x]
+    ##          - If cover_thinning_factor > 0 and cumulative_uplift[y, x] > core_pierce_threshold_m
+    ##            and z_m[k] > decollement_elevation_m:
+    ##              alpha = 1.0 - cover_thinning_factor * clip((z_m[k] - decollement_elevation_m) / 5_000.0, 0.0, 1.0)
+    ##              du_z = du_z * alpha   # basement rises at full speed while overlying cover lags and thins
+    ##          - If z_m[k] > decollement_elevation_m:
+    ##              add thin-skinned nappe displacement (step_nappe_ux_m, step_nappe_uy_m, step_nappe_uz_m)
+    ##          - Trace backward to source index (north-up raster: +du_x = east/+col, +du_y = north/-row):
+    ##              k_src = round(k - du_z / geology_z_resolution)
+    ##              y_src = clip(round(y + du_y / geology_xy_resolution), 0, height - 1)
+    ##              x_src = clip(round(x - du_x / geology_xy_resolution), 0, width - 1)
+    ##          - Sample with boundary conditions:
+    ##              if k_src < 0: out_vol[k, y, x] = _ROCK_METAMORPHIC (2)
+    ##              elif k_src >= n_z: out_vol[k, y, x] = _ROCK_AIR (0)
+    ##              else: out_vol[k, y, x] = geology_volume[k_src, y_src, x_src]
+    ## 6. Return out_vol
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    if geology_volume.ndim != 3:
+        raise ValueError("geology_volume must be 3D")
+    _n_z, height, width = geology_volume.shape
+    field_shape = (height, width)
+    fields = (
+        step_uplift_m,
+        vergence_x,
+        vergence_y,
+        step_nappe_ux_m,
+        step_nappe_uy_m,
+        step_nappe_uz_m,
+    )
+    if any(field.shape != field_shape for field in fields):
+        raise ValueError("2D field shapes must match geology_volume")
+    if cumulative_uplift_m is None:
+        cumulative = np.asarray(step_uplift_m, dtype=np.float32)
+    else:
+        if cumulative_uplift_m.shape != field_shape:
+            raise ValueError("cumulative_uplift_m must match geology_volume")
+        cumulative = np.asarray(cumulative_uplift_m, dtype=np.float32)
+    if geology_xy_resolution <= 0 or geology_z_resolution <= 0:
+        raise ValueError("geology resolutions must be positive")
+    if thrust_dip_deg <= 5.0 or thrust_dip_deg > 90.0:
+        raise ValueError("thrust_dip_deg must be in (5.0, 90.0]")
+    if cover_thinning_factor < 0.0 or cover_thinning_factor >= 1.0:
+        raise ValueError("cover_thinning_factor must be in [0.0, 1.0)")
+
+    _configure_numba(n_workers)
+    out_vol = np.empty_like(geology_volume)
+    thrust_ratio = 1.0 / math.tan(math.radians(thrust_dip_deg))
+    z_base_m = _slice_base_elevations(_n_z, geology_z_resolution)
+    max_thrust_m = float(np.max(np.abs(step_uplift_m))) * thrust_ratio
+    max_nappe_m = float(
+        np.max(np.hypot(step_nappe_ux_m, step_nappe_uy_m))
+    )
+    halo_px = (
+        math.ceil((max_thrust_m + max_nappe_m) / geology_xy_resolution) + 1
+    )
+    volume_in = np.ascontiguousarray(geology_volume, dtype=np.uint8)
+    for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
+        halo_row0 = max(0, row0 - halo_px)
+        halo_row1 = min(height, row1 + halo_px)
+        halo_col0 = max(0, col0 - halo_px)
+        halo_col1 = min(width, col1 + halo_px)
+        halo_volume = np.ascontiguousarray(
+            volume_in[:, halo_row0:halo_row1, halo_col0:halo_col1]
+        )
+        _advect_tile_kernel(
+            halo_volume,
+            out_vol,
+            np.ascontiguousarray(step_uplift_m, dtype=np.float32),
+            np.ascontiguousarray(vergence_x, dtype=np.float32),
+            np.ascontiguousarray(vergence_y, dtype=np.float32),
+            np.ascontiguousarray(step_nappe_ux_m, dtype=np.float32),
+            np.ascontiguousarray(step_nappe_uy_m, dtype=np.float32),
+            np.ascontiguousarray(step_nappe_uz_m, dtype=np.float32),
+            np.ascontiguousarray(cumulative, dtype=np.float32),
+            np.ascontiguousarray(z_base_m, dtype=np.float32),
+            row0,
+            row1,
+            col0,
+            col1,
+            halo_row0,
+            halo_col0,
+            height,
+            width,
+            float(geology_xy_resolution),
+            float(geology_z_resolution),
+            float(thrust_ratio),
+            float(decollement_elevation_m),
+            float(core_pierce_threshold_m),
+            float(cover_thinning_factor),
+            _COVER_THINNING_DEPTH_M,
+            _ROCK_AIR,
+            _ROCK_METAMORPHIC,
+        )
+    return np.asarray(out_vol, dtype=np.uint8)
+
+
+def _apply_talus_sloughing(
+    geology_volume: NDArray[np.uint8],
+    geology_xy_resolution: int,
+    geology_z_resolution: int,
+    critical_slope_deg: float = 32.0,
+    max_relaxation_passes: int = 3,
+    deposit_regolith: bool = True,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> NDArray[np.uint8]:
+    """
+    Relax over-steepened mountain flanks via critical-slope talus sloughing.
+
+    Complements tectonic advection by stripping unstable top voxel(s) wherever
+    local surface slope exceeds `critical_slope_deg` and optionally depositing
+    slumped debris downslope as regolith (`4`). Steep high-uplift cores shed
+    their sedimentary cap down onto adjacent foothills—reinforcing natural
+    basement exposure on steep summits—while gentle low-uplift spurs and wavy
+    nappes remain below the critical angle and retain their original surface
+    cover intact.
+
+    IMPLEMENTATION ARCHITECTURE:
+        - Extracts a 2D `int16` surface-top index map `top_k` (never allocates
+          3D float arrays) via a pure-array Numba leaf kernel (`@njit(parallel=True)`
+          with `prange` on `n_workers` threads).
+        - Runs deterministic double-buffered cellular relaxation sweeps in a
+          pure-array leaf kernel (halo width `max_relaxation_passes` when
+          `tile_size` is set) so future GPU/ROCm substitution is isolated to
+          the leaf kernel.
+
+    ARGS:
+        geology_volume (NDArray[np.uint8]): 3D geology array of shape
+            `(n_z, height, width)`.
+        geology_xy_resolution (int): Horizontal pixel size in meters.
+        geology_z_resolution (int): Vertical slice thickness in meters.
+        critical_slope_deg (float): Angle of repose / critical failure slope in
+            `(0.0, 90.0)` degrees above which surface voxels slough downhill.
+            Defaults to `32.0`.
+        max_relaxation_passes (int): Maximum cellular relaxation sweeps per
+            tectonic step (`>= 0`). `0` disables sloughing. Defaults to `3`.
+        deposit_regolith (bool): If `True`, slumped voxels are deposited on the
+            steepest downslope neighbor as regolith (`4`); if `False`, stripped
+            material is removed cleanly (mass-wasting export). Defaults to
+            `True`.
+        n_workers (int): Number of Numba CPU threads (`>= 1`) used by the leaf
+            kernels. Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked haloed relaxation (`None` = single full-grid pass).
+            Defaults to `None`.
+
+    RETURNS:
+        NDArray[np.uint8]: Updated 3D `uint8` geology volume of shape
+            `(n_z, height, width)`.
+
+    RAISES:
+        ValueError: If `geology_volume` is not 3D, resolutions are `<= 0`,
+            `critical_slope_deg` is outside `(0.0, 90.0)`,
+            `max_relaxation_passes < 0`, `n_workers < 1`, or `tile_size < 1`
+            (when provided).
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate volume dimensions, resolutions, critical_slope_deg, max_relaxation_passes,
+    ##    n_workers, and tile_size
+    ## 2. If max_relaxation_passes == 0: return geology_volume.copy()
+    ## 3. Compute max_dz_slices = floor((geology_xy_resolution * tan(radians(critical_slope_deg))) / geology_z_resolution)
+    ## 4. Extract 2D int16 surface-top z-index map top_k[y, x] via pure-array @njit(parallel=True) kernel
+    ##    (highest k with geology_volume[k, y, x] != 0, or -1 for all-air columns)
+    ## 5. Partition into (y, x) tiles with halo = max_relaxation_passes (single tile if tile_size is None)
+    ## 6. For _pass in range(max_relaxation_passes):
+    ##      - Run pure-array leaf kernel (n_workers threads) to find columns (y, x) whose height
+    ##        difference to their lowest 8-connected neighbor exceeds max_dz_slices
+    ##      - Strip top voxel(s) (set to _ROCK_AIR = 0) and decrement top_k[y, x]
+    ##      - If deposit_regolith: place _ROCK_REGOLITH (4) atop the steepest downslope neighbor
+    ##        (capped below n_z) and increment its top_k
+    ##      - Stop early if no column exceeded critical_slope_deg
+    ## 7. Return updated geology volume
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    if geology_volume.ndim != 3:
+        raise ValueError("geology_volume must be 3D")
+    if geology_xy_resolution <= 0 or geology_z_resolution <= 0:
+        raise ValueError("geology resolutions must be positive")
+    if critical_slope_deg <= 0.0 or critical_slope_deg >= 90.0:
+        raise ValueError("critical_slope_deg must be in (0.0, 90.0)")
+    if max_relaxation_passes < 0:
+        raise ValueError("max_relaxation_passes must be >= 0")
+    if max_relaxation_passes == 0:
+        return geology_volume.copy()
+
+    _configure_numba(n_workers)
+    updated = np.ascontiguousarray(geology_volume.copy(), dtype=np.uint8)
+    _n_z, height, width = updated.shape
+    max_dz_slices = math.floor(
+        (
+            geology_xy_resolution
+            * math.tan(math.radians(critical_slope_deg))
+        )
+        / geology_z_resolution
+    )
+    top_k = np.empty((height, width), dtype=np.int16)
+    _extract_top_k_kernel(updated, top_k, _ROCK_AIR)
+    unstable = np.zeros((height, width), dtype=np.uint8)
+    dest_row = np.full((height, width), -1, dtype=np.int32)
+    dest_col = np.full((height, width), -1, dtype=np.int32)
+    halo = max_relaxation_passes
+    for _pass in range(max_relaxation_passes):
+        unstable.fill(0)
+        dest_row.fill(-1)
+        dest_col.fill(-1)
+        for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
+            mark_row0 = max(0, row0 - halo)
+            mark_row1 = min(height, row1 + halo)
+            mark_col0 = max(0, col0 - halo)
+            mark_col1 = min(width, col1 + halo)
+            _talus_mark_kernel(
+                top_k,
+                unstable,
+                dest_row,
+                dest_col,
+                max_dz_slices,
+                mark_row0,
+                mark_row1,
+                mark_col0,
+                mark_col1,
+            )
+        if int(np.count_nonzero(unstable)) == 0:
+            break
+        _talus_apply_kernel(
+            updated,
+            top_k,
+            unstable,
+            dest_row,
+            dest_col,
+            0,
+            height,
+            0,
+            width,
+            1 if deposit_regolith else 0,
+            _ROCK_AIR,
+            _ROCK_REGOLITH,
+        )
+    return updated
+
+
+def elevate_geology(
+    geology_input_raster_path: str | Path,
+    geology_output_raster_path: str | Path,
+    spine_gpkg_path: str | Path,
+    spine_layer_name: str,
+    spine_epoch: int,
+    geology_xy_resolution: int,
+    geology_z_resolution: int,
+    geology_bbox: tuple[float, float, float, float],
+    seed: int,
+    n_steps: int = 8,
+    peak_spacing_m: float = 80_000.0,
+    peak_height_range_m: tuple[float, float] = (1_500.0, 6_500.0),
+    peak_height_decay_scale: float = 0.35,
+    generation_height_decay: float = 0.65,
+    saddle_decay_rate: float = 0.000015,
+    foreland_half_width_m: float = 65_000.0,
+    hinterland_half_width_m: float = 120_000.0,
+    vergence_column: str | None = None,
+    thrust_dip_deg: float = 35.0,
+    decollement_elevation_m: float = -1_000.0,
+    core_pierce_threshold_m: float = 2_500.0,
+    cover_thinning_factor: float = 0.35,
+    nappe_offset_m: float = 90_000.0,
+    nappe_belt_width_m: float = 220_000.0,
+    nappe_wavelength_m: float = 55_000.0,
+    nappe_amplitude_m: float = 450.0,
+    nappe_shortening_m: float = 15_000.0,
+    nappe_asymmetry: float = 0.35,
+    nappe_perlin_frequency: float = 2.5e-6,
+    nappe_perlin_warp_m: float = 45_000.0,
+    critical_slope_deg: float = 32.0,
+    talus_relaxation_passes: int = 3,
+    deposit_regolith: bool = True,
+    erosion_step_fn: Callable[[NDArray[np.uint8], int, int], NDArray[np.uint8]]
+    | None = None,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> None:
+    """
+    Elevate the 3D geology volume for one orogenic epoch with nappes and erosion hooks.
+
+    Orchestrates incremental 3D kinematic tectonic uplift and thin-skinned
+    foreland nappe folding over `n_steps` increments so prospective erosion
+    processes can run interleaved with uplift:
+        1. Read the input 3D `uint8` geology GeoTIFF and the epoch's mountain
+           spine network (`spine_layer_name`, filtered to `spine_epoch`).
+        2. Build the continuous asymmetric 2D orogenic uplift field and
+           foreland vergence vectors (`_build_spine_uplift_field`).
+        3. Build the 2D thin-skinned foreland nappe displacement field active
+           above `decollement_elevation_m` (`_build_nappe_displacement_field`).
+        4. Divide total epoch displacements across `n_steps` increments (with
+           sub-slice remainder tracking so small increments do not vanish under
+           integer z-slice rounding) and iterate:
+               a. Apply one 3D backward-advection step (`_advect_geology_step`).
+               b. Apply critical-slope talus sloughing (`_apply_talus_sloughing`).
+               c. If `erosion_step_fn` is provided, invoke
+                  `erosion_step_fn(geology_volume, step_index, n_steps)` so
+                  fluvial/hillslope unroofing evolves concurrently with uplift.
+        5. Write the updated 3D `uint8` geology GeoTIFF (preserving CRS and
+           transform) to `geology_output_raster_path`.
+
+    EXECUTION & SCALING ARCHITECTURE:
+        - Uses pure-array Numba `@njit(parallel=True)` leaf kernels running
+          across `n_workers` CPU threads (e.g., `6` on a laptop, up to `30` on
+          a workstation), keeping kernel boundaries clean for any future
+          ROCm/GPU swap.
+        - Keeps all displacement/uplift fields strictly 2D `float32` (never
+          allocates 3D float arrays) so 500 m (~15 GB `uint8`) production grids
+          stay memory-safe.
+        - Supports optional `(y, x)` spatial tiling with halo (`tile_size`;
+          `None` = single pass on downscaled dev grids, or e.g. `1024`–`2048`
+          for 15 GB production / multi-GPU runs).
+
+    ARGS:
+        geology_input_raster_path (str | Path): Path to the input 3D `uint8`
+            geology GeoTIFF raster.
+        geology_output_raster_path (str | Path): Path where the uplifted 3D
+            `uint8` geology GeoTIFF raster will be saved.
+        spine_gpkg_path (str | Path): Path to the GeoPackage containing the
+            generated multi-generation mountain spines.
+        spine_layer_name (str): Layer name inside `spine_gpkg_path` to read.
+        spine_epoch (int): Tectonic epoch filter (`uplift_epoch == spine_epoch`).
+        geology_xy_resolution (int): Horizontal pixel size in meters.
+        geology_z_resolution (int): Vertical slice thickness in meters.
+        geology_bbox (tuple[float, float, float, float]): Geology raster extent
+            `(minx, miny, maxx, maxy)` in CRS meters.
+        seed (int): Random seed for deterministic peak heights, vergence
+            defaults, and nappe Perlin warping.
+        n_steps (int): Number of incremental uplift steps (`>= 1`) over which
+            the epoch's total displacement is applied and interleaved with
+            talus/erosion. Defaults to `8`.
+        peak_spacing_m (float): Nominal along-spine spacing in meters between
+            peaks. Defaults to `80_000.0`.
+        peak_height_range_m (tuple[float, float]): `(min_m, max_m)` base master
+            peak uplift range before `uplift_strength` scaling. Defaults to
+            `(1_500.0, 6_500.0)`.
+        peak_height_decay_scale (float): Exponential decay scale on `[0, 1]`
+            controlling rarity of maximum peaks. Defaults to `0.35`.
+        generation_height_decay (float): Multiplicative peak-height decay per
+            branch generation. Defaults to `0.65`.
+        saddle_decay_rate (float): Along-spine exponential decay rate (per
+            meter) forming cols/saddles between peaks. Defaults to `0.000015`.
+        foreland_half_width_m (float): Cross-ridge decay half-width in meters
+            on the steeper foreland side. Defaults to `65_000.0`.
+        hinterland_half_width_m (float): Cross-ridge decay half-width in meters
+            on the broader hinterland side. Defaults to `120_000.0`.
+        vergence_column (str | None): Optional column in the spine layer giving
+            explicit foreland side (`+1` / `-1`) per master spine. Defaults to
+            `None`.
+        thrust_dip_deg (float): Dip angle in `(5.0, 90.0]` degrees of the
+            orogenic thrust ramp. Defaults to `35.0`.
+        decollement_elevation_m (float): Elevation in meters relative to datum
+            of the basal nappe detachment plane. Defaults to `-1_000.0`.
+        core_pierce_threshold_m (float): Cumulative uplift in meters above
+            which tectonic cover thinning begins. Defaults to `2_500.0`.
+        cover_thinning_factor (float): Vertical cover-thinning strength in
+            `[0.0, 1.0)` above `core_pierce_threshold_m`. Defaults to `0.35`.
+        nappe_offset_m (float): Foreland offset in meters from master axes
+            where the nappe belt begins. Defaults to `90_000.0`.
+        nappe_belt_width_m (float): Width in meters of the foreland nappe belt.
+            Defaults to `220_000.0`.
+        nappe_wavelength_m (float): Dominant spacing in meters between parallel
+            nappe anticline crests. Defaults to `55_000.0`.
+        nappe_amplitude_m (float): Peak vertical fold amplitude in meters of
+            the foreland nappes. Defaults to `450.0`.
+        nappe_shortening_m (float): Horizontal foreland overthrust shortening in
+            meters above the décollement. Defaults to `15_000.0`.
+        nappe_asymmetry (float): Foreland fold skew in `[0.0, 0.8]`. Defaults
+            to `0.35`.
+        nappe_perlin_frequency (float): Spatial frequency in cycles per meter
+            warping nappe fronts into salients/recesses. Defaults to `2.5e-6`.
+        nappe_perlin_warp_m (float): Maximum foreland distance warp in meters.
+            Defaults to `45_000.0`.
+        critical_slope_deg (float): Angle of repose in `(0.0, 90.0)` degrees
+            triggering talus sloughing. Defaults to `32.0`.
+        talus_relaxation_passes (int): Number of talus relaxation sweeps per
+            step (`0` disables sloughing). Defaults to `3`.
+        deposit_regolith (bool): Whether sloughed cover deposits downslope as
+            regolith (`4`). Defaults to `True`.
+        erosion_step_fn (Callable[[NDArray[np.uint8], int, int], NDArray[np.uint8]] | None):
+            Optional hook `(geology_volume, step_index, n_steps) ->
+            geology_volume` called after each tectonic step to interleave
+            prospective fluvial or glacial erosion with uplift. Defaults to
+            `None`.
+        n_workers (int): Number of Numba CPU threads (`>= 1`) passed to all
+            leaf kernels (e.g., `6` on laptop, up to `30` in production).
+            Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for chunked haloed execution (`None` = single pass). Defaults to
+            `None`.
+
+    RETURNS:
+        None: Saves the updated 3D `uint8` geology GeoTIFF to
+            `geology_output_raster_path`.
+
+    RAISES:
+        FileNotFoundError: If `geology_input_raster_path` or `spine_gpkg_path`
+            does not exist.
+        ValueError: If `n_steps < 1`, `n_workers < 1`, `tile_size < 1` (when
+            provided), `spine_layer_name` is missing or empty, the geology
+            raster metadata mismatches `geology_xy_resolution` /
+            `geology_bbox`, or any uplift/nappe/sloughing parameter fails
+            validation.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate paths, n_steps >= 1, n_workers >= 1, tile_size, and wrapper arguments;
+    ##    configure numba.set_num_threads(n_workers) and initialize rng = np.random.default_rng(seed)
+    ## 2. Read 3D uint8 geology_volume (n_z, height, width), crs, and transform via rasterio
+    ## 3. Load and epoch-filter spine network from spine_gpkg_path (layer=spine_layer_name, uplift_epoch==spine_epoch),
+    ##    reprojecting to the geology CRS if needed
+    ## 4. Build total epoch 2D float32 displacement fields (never 3D float arrays):
+    ##      uplift_m, vergence_x, vergence_y = _build_spine_uplift_field(..., n_workers=n_workers, tile_size=tile_size)
+    ##      nappe_ux_m, nappe_uy_m, nappe_uz_m = _build_nappe_displacement_field(..., n_workers=n_workers, tile_size=tile_size)
+    ## 5. Initialize cumulative_uplift_m and 2D float32 sub-slice residual accumulators:
+    ##      inc_uz = uplift_m / n_steps
+    ##      inc_nappe = (nappe_ux_m / n_steps, nappe_uy_m / n_steps, nappe_uz_m / n_steps)
+    ##      rem_uz, rem_nappe_ux, rem_nappe_uy, rem_nappe_uz = zeros((height, width), float32)
+    ## 6. For step_index in range(n_steps):
+    ##      - Accumulate residuals: rem_uz += inc_uz; rem_nappe_* += inc_nappe_*
+    ##      - Snap applied displacements to integer voxel multiples:
+    ##          step_uplift = rint(rem_uz / geology_z_resolution) * geology_z_resolution
+    ##          step_nappe_uz = rint(rem_nappe_uz / geology_z_resolution) * geology_z_resolution
+    ##          step_nappe_ux = rint(rem_nappe_ux / geology_xy_resolution) * geology_xy_resolution
+    ##          step_nappe_uy = rint(rem_nappe_uy / geology_xy_resolution) * geology_xy_resolution
+    ##      - Subtract applied multiples from residuals (rem_* -= step_*)
+    ##      - cumulative_uplift_m += step_uplift
+    ##      - geology_volume = _advect_geology_step(
+    ##            geology_volume, step_uplift, vergence_x, vergence_y,
+    ##            step_nappe_ux, step_nappe_uy, step_nappe_uz,
+    ##            geology_xy_resolution, geology_z_resolution,
+    ##            thrust_dip_deg=thrust_dip_deg,
+    ##            decollement_elevation_m=decollement_elevation_m,
+    ##            core_pierce_threshold_m=core_pierce_threshold_m,
+    ##            cover_thinning_factor=cover_thinning_factor,
+    ##            cumulative_uplift_m=cumulative_uplift_m,
+    ##            n_workers=n_workers,
+    ##            tile_size=tile_size,
+    ##        )
+    ##      - geology_volume = _apply_talus_sloughing(
+    ##            geology_volume, geology_xy_resolution, geology_z_resolution,
+    ##            critical_slope_deg=critical_slope_deg,
+    ##            max_relaxation_passes=talus_relaxation_passes,
+    ##            deposit_regolith=deposit_regolith,
+    ##            n_workers=n_workers,
+    ##            tile_size=tile_size,
+    ##        )
+    ##      - If erosion_step_fn is not None:
+    ##            geology_volume = erosion_step_fn(geology_volume, step_index, n_steps)
+    ## 7. Ensure output directory exists and write geology_volume as multi-band uint8 GeoTIFF
+    ##    to geology_output_raster_path preserving CRS and affine transform
+    geology_input_path = Path(geology_input_raster_path)
+    spine_path = Path(spine_gpkg_path)
+    if not geology_input_path.exists():
+        raise FileNotFoundError(
+            f"Geology raster does not exist: {geology_input_path}"
+        )
+    if not spine_path.exists():
+        raise FileNotFoundError(f"Spine GeoPackage does not exist: {spine_path}")
+    if n_steps < 1:
+        raise ValueError("n_steps must be >= 1")
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    if spine_layer_name == "":
+        raise ValueError("spine_layer_name must be non-empty")
+    if geology_xy_resolution <= 0 or geology_z_resolution <= 0:
+        raise ValueError("geology resolutions must be positive")
+
+    _configure_numba(n_workers)
+    rng = np.random.default_rng(seed)
+    geology_volume, geology_crs, geology_transform = _read_geology_volume(
+        geology_input_path,
+        geology_xy_resolution,
+        geology_z_resolution,
+        geology_bbox,
+    )
+    spines = _load_uplift_spines(
+        spine_path,
+        spine_layer_name,
+        spine_epoch,
+        geology_crs,
+    )
+    grid_shape = (int(geology_volume.shape[1]), int(geology_volume.shape[2]))
+    uplift_m, vergence_x, vergence_y = _build_spine_uplift_field(
+        spines,
+        grid_shape,
+        geology_xy_resolution,
+        geology_bbox,
+        rng,
+        peak_spacing_m=peak_spacing_m,
+        peak_height_range_m=peak_height_range_m,
+        peak_height_decay_scale=peak_height_decay_scale,
+        generation_height_decay=generation_height_decay,
+        saddle_decay_rate=saddle_decay_rate,
+        foreland_half_width_m=foreland_half_width_m,
+        hinterland_half_width_m=hinterland_half_width_m,
+        vergence_column=vergence_column,
+        n_workers=n_workers,
+        tile_size=tile_size,
+    )
+    nappe_ux_m, nappe_uy_m, nappe_uz_m = _build_nappe_displacement_field(
+        spines,
+        vergence_x,
+        vergence_y,
+        grid_shape,
+        geology_xy_resolution,
+        geology_bbox,
+        rng,
+        nappe_offset_m=nappe_offset_m,
+        nappe_belt_width_m=nappe_belt_width_m,
+        nappe_wavelength_m=nappe_wavelength_m,
+        nappe_amplitude_m=nappe_amplitude_m,
+        nappe_shortening_m=nappe_shortening_m,
+        nappe_asymmetry=nappe_asymmetry,
+        nappe_perlin_frequency=nappe_perlin_frequency,
+        nappe_perlin_warp_m=nappe_perlin_warp_m,
+        n_workers=n_workers,
+        tile_size=tile_size,
+    )
+
+    height, width = grid_shape
+    inc_uz = (uplift_m / np.float32(n_steps)).astype(np.float32)
+    inc_nappe_ux = (nappe_ux_m / np.float32(n_steps)).astype(np.float32)
+    inc_nappe_uy = (nappe_uy_m / np.float32(n_steps)).astype(np.float32)
+    inc_nappe_uz = (nappe_uz_m / np.float32(n_steps)).astype(np.float32)
+    rem_uz = np.zeros((height, width), dtype=np.float32)
+    rem_nappe_ux = np.zeros((height, width), dtype=np.float32)
+    rem_nappe_uy = np.zeros((height, width), dtype=np.float32)
+    rem_nappe_uz = np.zeros((height, width), dtype=np.float32)
+    cumulative_uplift_m = np.zeros((height, width), dtype=np.float32)
+    z_res = np.float32(geology_z_resolution)
+    xy_res = np.float32(geology_xy_resolution)
+
+    for step_index in range(n_steps):
+        rem_uz = (rem_uz + inc_uz).astype(np.float32)
+        rem_nappe_ux = (rem_nappe_ux + inc_nappe_ux).astype(np.float32)
+        rem_nappe_uy = (rem_nappe_uy + inc_nappe_uy).astype(np.float32)
+        rem_nappe_uz = (rem_nappe_uz + inc_nappe_uz).astype(np.float32)
+        step_uplift = (
+            np.rint(rem_uz / z_res).astype(np.float32) * z_res
+        )
+        step_nappe_uz = (
+            np.rint(rem_nappe_uz / z_res).astype(np.float32) * z_res
+        )
+        step_nappe_ux = (
+            np.rint(rem_nappe_ux / xy_res).astype(np.float32) * xy_res
+        )
+        step_nappe_uy = (
+            np.rint(rem_nappe_uy / xy_res).astype(np.float32) * xy_res
+        )
+        rem_uz = (rem_uz - step_uplift).astype(np.float32)
+        rem_nappe_ux = (rem_nappe_ux - step_nappe_ux).astype(np.float32)
+        rem_nappe_uy = (rem_nappe_uy - step_nappe_uy).astype(np.float32)
+        rem_nappe_uz = (rem_nappe_uz - step_nappe_uz).astype(np.float32)
+        cumulative_uplift_m = (cumulative_uplift_m + step_uplift).astype(
+            np.float32
+        )
+        geology_volume = _advect_geology_step(
+            geology_volume,
+            step_uplift,
+            vergence_x,
+            vergence_y,
+            step_nappe_ux,
+            step_nappe_uy,
+            step_nappe_uz,
+            geology_xy_resolution,
+            geology_z_resolution,
+            thrust_dip_deg=thrust_dip_deg,
+            decollement_elevation_m=decollement_elevation_m,
+            core_pierce_threshold_m=core_pierce_threshold_m,
+            cover_thinning_factor=cover_thinning_factor,
+            cumulative_uplift_m=cumulative_uplift_m,
+            n_workers=n_workers,
+            tile_size=tile_size,
+        )
+        geology_volume = _apply_talus_sloughing(
+            geology_volume,
+            geology_xy_resolution,
+            geology_z_resolution,
+            critical_slope_deg=critical_slope_deg,
+            max_relaxation_passes=talus_relaxation_passes,
+            deposit_regolith=deposit_regolith,
+            n_workers=n_workers,
+            tile_size=tile_size,
+        )
+        if erosion_step_fn is not None:
+            geology_volume = erosion_step_fn(
+                geology_volume,
+                step_index,
+                n_steps,
+            )
+
+    _write_geology_volume(
+        geology_output_raster_path,
+        geology_volume,
+        geology_crs,
+        geology_transform,
+    )
+
+
+######################################################################################################
+##### UPDATE TOPOGRAPHY
+######################################################################################################
+
+_TOPO_RESAMPLING_METHODS = frozenset({"bilinear", "cubic", "lanczos"})
+_TOPO_RESAMPLING_ENUM = {
+    "bilinear": Resampling.bilinear,
+    "cubic": Resampling.cubic,
+    "lanczos": Resampling.lanczos,
+}
+_DEFAULT_ROCK_ROUGHNESS_WEIGHTS: dict[int, float] = {
+    _ROCK_AIR: 0.0,
+    _ROCK_SEDIMENTARY: 0.45,
+    _ROCK_METAMORPHIC: 1.0,
+    _ROCK_VOLCANIC: 0.85,
+    _ROCK_REGOLITH: 0.20,
+}
+
+
+def _north_up_square_pixels(transform: object) -> bool:
+    affine = cast(rasterio.Affine, transform)
+    return (
+        float(affine.a) > 0.0
+        and float(affine.e) == -float(affine.a)
+        and float(affine.b) == 0.0
+        and float(affine.d) == 0.0
+    )
+
+
+def _coarse_local_minmax(
+    values: NDArray[np.float32],
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    padded = np.pad(values, 1, mode="edge")
+    windows = [
+        padded[0:-2, 0:-2],
+        padded[0:-2, 1:-1],
+        padded[0:-2, 2:],
+        padded[1:-1, 0:-2],
+        padded[1:-1, 1:-1],
+        padded[1:-1, 2:],
+        padded[2:, 0:-2],
+        padded[2:, 1:-1],
+        padded[2:, 2:],
+    ]
+    stacked = np.stack(windows, axis=0)
+    local_min = np.min(stacked, axis=0).astype(np.float32)
+    local_max = np.max(stacked, axis=0).astype(np.float32)
+    return local_min, local_max
+
+
+def _extract_geology_surface(
+    geology_raster_path: str | Path,
+    geology_z_resolution: int,
+) -> tuple[NDArray[np.float32], NDArray[np.uint8], CRS, object, int]:
+    """
+    Extract 2D surface elevation and surface rock type from a 3D geology GeoTIFF.
+
+    Scans the multi-band `uint8` geology raster top-down (from the highest band
+    `n_z` down to band `1`) one band at a time so peak memory stays strictly 2D
+    even on 15 GB production rasters (never loads the full 3D volume or
+    allocates a 3D boolean mask).
+
+    For each `(y, x)` column, `top_k` is the highest 0-based z-slice index
+    where the rock code is non-air (`!= 0`):
+        - Occupied column (`top_k >= 0`):
+              surface_elevation_m[y, x] = (top_k + 1) * geology_z_resolution
+                                          - _GEOLOGY_DATUM_OFFSET_M
+              surface_rock[y, x] = rock_code_at_top_k
+        - All-air column (no non-air voxel):
+              surface_elevation_m[y, x] = -float(_GEOLOGY_DATUM_OFFSET_M)
+              surface_rock[y, x] = 0 (_ROCK_AIR)
+
+    Using the top face `(top_k + 1) * z_res - datum_offset` consistently on
+    both baseline and updated geology rasters cancels constant vertical offsets
+    in `delta = updated - baseline`.
+
+    ARGS:
+        geology_raster_path (str | Path): Path to a multi-band `uint8` 3D
+            geology GeoTIFF raster (bands ordered bottom-to-top, band 1 =
+            `-5,000` m below datum).
+        geology_z_resolution (int): Vertical slice thickness in meters (`> 0`).
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.uint8], CRS, object, int]:
+            `(surface_elevation_m, surface_rock, crs, transform, band_count)`
+            where `surface_elevation_m` and `surface_rock` have shape
+            `(height, width)`.
+
+    RAISES:
+        FileNotFoundError: If `geology_raster_path` does not exist.
+        ValueError: If `geology_z_resolution <= 0`, the raster has zero bands,
+            or the raster CRS is missing.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate geology_raster_path exists and geology_z_resolution > 0
+    ## 2. Open geology_raster_path with rasterio:
+    ##      - Validate dataset.count >= 1 and dataset.crs is not None
+    ##      - Extract height, width, band_count = dataset.count, crs = CRS.from_user_input(dataset.crs),
+    ##        transform = dataset.transform
+    ##      - Initialize top_k = np.full((height, width), -1, dtype=np.int16)
+    ##      - Initialize surface_rock = np.zeros((height, width), dtype=np.uint8)
+    ##      - Scan bands top-down: for band_idx in range(band_count, 0, -1):
+    ##          - band = dataset.read(band_idx)   # 2D uint8 (memory-safe at 500 m)
+    ##          - newly_hit = (top_k < 0) & (band != _ROCK_AIR)
+    ##          - top_k[newly_hit] = band_idx - 1
+    ##          - surface_rock[newly_hit] = band[newly_hit]
+    ##          - If np.all(top_k >= 0): break early
+    ## 3. Compute surface_elevation_m (float32):
+    ##      - Where top_k >= 0: (top_k.astype(float32) + 1.0) * geology_z_resolution - _GEOLOGY_DATUM_OFFSET_M
+    ##      - Where top_k < 0: -float(_GEOLOGY_DATUM_OFFSET_M)
+    ## 4. Return (surface_elevation_m, surface_rock, crs, transform, band_count)
+    raster_path = Path(geology_raster_path)
+    if not raster_path.exists():
+        raise FileNotFoundError(f"Geology raster does not exist: {raster_path}")
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+
+    with rasterio.open(raster_path) as dataset:
+        if dataset.count < 1:
+            raise ValueError("geology raster has zero bands")
+        if dataset.crs is None:
+            raise ValueError("geology raster CRS is missing")
+        height = int(dataset.height)
+        width = int(dataset.width)
+        band_count = int(dataset.count)
+        crs = CRS.from_user_input(dataset.crs)
+        transform = dataset.transform
+        top_k = np.full((height, width), -1, dtype=np.int16)
+        surface_rock = np.zeros((height, width), dtype=np.uint8)
+        for band_idx in range(band_count, 0, -1):
+            band = np.asarray(dataset.read(band_idx), dtype=np.uint8)
+            newly_hit = (top_k < 0) & (band != _ROCK_AIR)
+            top_k[newly_hit] = np.int16(band_idx - 1)
+            surface_rock[newly_hit] = band[newly_hit]
+            if bool(np.all(top_k >= 0)):
+                break
+
+    surface_elevation_m = np.full(
+        (height, width),
+        -np.float32(_GEOLOGY_DATUM_OFFSET_M),
+        dtype=np.float32,
+    )
+    occupied = top_k >= 0
+    surface_elevation_m[occupied] = (
+        (top_k[occupied].astype(np.float32) + np.float32(1.0))
+        * np.float32(geology_z_resolution)
+        - np.float32(_GEOLOGY_DATUM_OFFSET_M)
+    )
+    return surface_elevation_m, surface_rock, crs, transform, band_count
+
+
+def _upsample_geology_delta(
+    delta_coarse_m: NDArray[np.float32],
+    surface_rock_coarse: NDArray[np.uint8],
+    src_crs: CRS,
+    src_transform: object,
+    dst_shape: tuple[int, int],
+    dst_crs: CRS,
+    dst_transform: object,
+    resampling_method: Literal["bilinear", "cubic", "lanczos"] = "cubic",
+    clamp_overshoot: bool = True,
+) -> tuple[NDArray[np.float32], NDArray[np.uint8]]:
+    """
+    Upsample the coarse geology elevation delta and surface rock map to the topography grid.
+
+    Reprojects `delta_coarse_m` (`updated_elev - baseline_elev`) onto the
+    higher-resolution topography grid `(dst_height, dst_width)` using
+    `rasterio.warp.reproject` with `resampling_method`, and reprojects
+    `surface_rock_coarse` using `Resampling.nearest` so categorical rock codes
+    stay exact integers in `{0, 1, 2, 3, 4}`. Destination arrays are
+    zero-initialized, so topography pixels outside the geology footprint keep
+    reproject fill `delta = 0.0` and rock `0`; those pixels leave the base
+    topography unchanged.
+
+    When `clamp_overshoot=True` (recommended for `"cubic"` and `"lanczos"`),
+    prevents Gibbs ringing and fake negative moats around uplifted ranges
+    without introducing blocky edges:
+        1. Compute the 3x3 local neighborhood minimum (`coarse_local_min`) and
+           maximum (`coarse_local_max`) of `delta_coarse_m` on the coarse grid
+           (edge-padded via `np.pad(..., mode="edge")` and sliding 3x3 slices,
+           requiring no external dependencies).
+        2. Reproject both `coarse_local_min` and `coarse_local_max` to
+           `dst_shape` with `Resampling.nearest`.
+        3. Clip `delta_upsampled = np.clip(delta_upsampled, local_min_up,
+           local_max_up)`.
+
+    This guarantees:
+        - Everywhere the coarse 3x3 neighborhood is `0` (untouched ocean floor
+          / lowlands), `delta_upsampled` is bit-for-bit `0.0`.
+        - Purely positive uplift never rings below `0.0`, while genuine
+          negative erosion deltas (`< 0.0`) are preserved intact.
+
+    ARGS:
+        delta_coarse_m (NDArray[np.float32]): 2D coarse elevation change
+            `updated_elev_m - baseline_elev_m` in meters.
+        surface_rock_coarse (NDArray[np.uint8]): 2D coarse surface rock codes
+            matching `delta_coarse_m.shape`.
+        src_crs (CRS): CRS of the coarse geology grid.
+        src_transform (object): Affine transform of the coarse geology grid.
+        dst_shape (tuple[int, int]): Target `(height, width)` of the topography
+            grid.
+        dst_crs (CRS): CRS of the target topography grid.
+        dst_transform (object): Affine transform of the target topography grid.
+        resampling_method (Literal["bilinear", "cubic", "lanczos"]):
+            Interpolation kernel used to upsample `delta_coarse_m`. Defaults to
+            `"cubic"`.
+        clamp_overshoot (bool): Whether to clamp `delta_upsampled` to the
+            nearest-upsampled 3x3 coarse local `[min, max]` bracket. Defaults
+            to `True`.
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.uint8]]:
+            `(delta_upsampled_m, surface_rock_upsampled)` arrays of shape
+            `dst_shape`.
+
+    RAISES:
+        ValueError: If input arrays are not 2D, shapes mismatch, `dst_shape`
+            has non-positive dimensions, or `resampling_method` is invalid.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate 2D shapes match, dst_shape dimensions > 0, and resampling_method in _TOPO_RESAMPLING_METHODS
+    ## 2. Map resampling_method -> rasterio.warp.Resampling (bilinear / cubic / lanczos)
+    ## 3. Allocate delta_upsampled = np.zeros(dst_shape, dtype=np.float32) and reproject delta_coarse_m
+    ##    with src_nodata=None, dst_nodata=None, resampling=resampling_enum.
+    ##    Pixels outside the geology footprint keep the zero fill (delta = 0.0).
+    ## 4. If clamp_overshoot:
+    ##      - Pad delta_coarse_m by 1 px (mode="edge") and compute 3x3 window min & max
+    ##        (coarse_local_min, coarse_local_max) via vectorized 9-offset NumPy slicing
+    ##      - Reproject coarse_local_min and coarse_local_max to dst_shape with Resampling.nearest
+    ##      - delta_upsampled = np.clip(delta_upsampled, local_min_up, local_max_up).astype(np.float32)
+    ## 5. Allocate surface_rock_upsampled = np.zeros(dst_shape, dtype=np.uint8) and reproject
+    ##    surface_rock_coarse to dst_shape with Resampling.nearest.
+    ##    Pixels outside the geology footprint keep the zero fill (rock = 0).
+    ## 6. Return (delta_upsampled, surface_rock_upsampled)
+    if delta_coarse_m.ndim != 2 or surface_rock_coarse.ndim != 2:
+        raise ValueError("delta and surface rock arrays must be 2D")
+    if delta_coarse_m.shape != surface_rock_coarse.shape:
+        raise ValueError("delta and surface rock shapes must match")
+    if len(dst_shape) != 2 or dst_shape[0] <= 0 or dst_shape[1] <= 0:
+        raise ValueError("dst_shape dimensions must be positive")
+    if resampling_method not in _TOPO_RESAMPLING_METHODS:
+        raise ValueError(f"invalid resampling_method: {resampling_method}")
+
+    resampling_enum = _TOPO_RESAMPLING_ENUM[resampling_method]
+    delta_upsampled = np.zeros(dst_shape, dtype=np.float32)
+    reproject(
+        source=np.asarray(delta_coarse_m, dtype=np.float32),
+        destination=delta_upsampled,
+        src_transform=src_transform,
+        src_crs=src_crs,
+        dst_transform=dst_transform,
+        dst_crs=dst_crs,
+        src_nodata=None,
+        dst_nodata=None,
+        resampling=resampling_enum,
+    )
+    if clamp_overshoot:
+        coarse_local_min, coarse_local_max = _coarse_local_minmax(
+            np.asarray(delta_coarse_m, dtype=np.float32)
+        )
+        local_min_up = np.zeros(dst_shape, dtype=np.float32)
+        local_max_up = np.zeros(dst_shape, dtype=np.float32)
+        reproject(
+            source=coarse_local_min,
+            destination=local_min_up,
+            src_transform=src_transform,
+            src_crs=src_crs,
+            dst_transform=dst_transform,
+            dst_crs=dst_crs,
+            src_nodata=None,
+            dst_nodata=None,
+            resampling=Resampling.nearest,
+        )
+        reproject(
+            source=coarse_local_max,
+            destination=local_max_up,
+            src_transform=src_transform,
+            src_crs=src_crs,
+            dst_transform=dst_transform,
+            dst_crs=dst_crs,
+            src_nodata=None,
+            dst_nodata=None,
+            resampling=Resampling.nearest,
+        )
+        delta_upsampled = np.clip(
+            delta_upsampled,
+            local_min_up,
+            local_max_up,
+        ).astype(np.float32)
+
+    surface_rock_upsampled = np.zeros(dst_shape, dtype=np.uint8)
+    reproject(
+        source=np.asarray(surface_rock_coarse, dtype=np.uint8),
+        destination=surface_rock_upsampled,
+        src_transform=src_transform,
+        src_crs=src_crs,
+        dst_transform=dst_transform,
+        dst_crs=dst_crs,
+        src_nodata=None,
+        dst_nodata=None,
+        resampling=Resampling.nearest,
+    )
+    return delta_upsampled, surface_rock_upsampled
+
+
+def _synthesize_rock_micro_relief(
+    delta_upsampled_m: NDArray[np.float32],
+    surface_rock_upsampled: NDArray[np.uint8],
+    topo_transform: object,
+    seed: int,
+    amplitude_m: float = 180.0,
+    gate_delta_m: float = 250.0,
+    frequency: float = 4.0e-5,
+    octaves: int = 4,
+    lacunarity: float = 2.0,
+    gain: float = 0.5,
+    sharpness: float = 2.0,
+    rock_roughness_weights: Mapping[int, float] | None = None,
+    n_workers: int = 1,
+    tile_size: int = 512,
+) -> NDArray[np.float32]:
+    """
+    Synthesize high-frequency, rock-weighted micro-relief gated by geology change.
+
+    Adds fine sub-geology-pixel alpine cragginess exclusively where the geology
+    changed (`|delta_upsampled_m| > 0`), preserving 100% of untouched ocean
+    floor detail (`micro_relief == 0.0` wherever `delta_upsampled_m == 0.0`).
+
+    Formula per pixel `(y, x)`:
+        gate(y, x) = _smoothstep(0.0, gate_delta_m, abs(delta_upsampled_m[y, x]))
+        w_rock(y, x) = roughness_lut[surface_rock_upsampled[y, x]]
+        ridged(y, x) = ridged_multifractal(
+            grid_x, grid_y, seed,
+            frequency=frequency, octaves=octaves,
+            lacunarity=lacunarity, gain=gain, sharpness=sharpness,
+        )
+        micro_relief(y, x) = amplitude_m * gate * w_rock * (2.0 * ridged - 1.0)
+
+    Because `ridged_multifractal` is analytically bounded on `[0.0, 1.0]` and
+    coordinate-pure, `(2.0 * ridged - 1.0)` is centered on `[-1.0, 1.0]` so
+    mean mountain elevation does not drift systematically upward, and tiled
+    evaluation via `_tile_coordinate_grid` + `ThreadPoolExecutor(n_workers)` is
+    bit-for-bit tile-invariant and memory-safe.
+
+    Default rock roughness weights (`_DEFAULT_ROCK_ROUGHNESS_WEIGHTS`):
+        - `0` (Air): `0.0`
+        - `1` (Sedimentary): `0.45` (softer rolling hills & nappes)
+        - `2` (Metamorphic): `1.0` (craggy exposed crystalline cores)
+        - `3` (Volcanic): `0.85` (sharp volcanic terrain)
+        - `4` (Regolith): `0.20` (smooth talus aprons)
+
+    ARGS:
+        delta_upsampled_m (NDArray[np.float32]): 2D upsampled elevation change
+            in meters on the topography grid.
+        surface_rock_upsampled (NDArray[np.uint8]): 2D upsampled surface rock
+            codes matching `delta_upsampled_m.shape`.
+        topo_transform (object): North-up affine transform of the target
+            topography grid (`minx = transform.c`, `maxy = transform.f`,
+            `resolution = transform.a`). North-up square pixels are checked
+            with exact equality: `transform.a > 0`, `transform.e == -transform.a`,
+            `transform.b == 0`, and `transform.d == 0`.
+        seed (int): Random seed for deterministic `ridged_multifractal` noise.
+        amplitude_m (float): Maximum vertical micro-relief half-amplitude in
+            meters (`>= 0.0`). `0.0` disables micro-relief and returns zeros.
+            Defaults to `180.0`.
+        gate_delta_m (float): Elevation change threshold in meters (`> 0.0`) at
+            which the smoothstep gate reaches full amplitude `1.0`. Defaults to
+            `250.0`.
+        frequency (float): Base spatial frequency in cycles per meter (`> 0.0`)
+            for `ridged_multifractal` (default `4.0e-5` ≈ 25 km wavelength).
+            Defaults to `4.0e-5`.
+        octaves (int): Number of ridged multifractal octaves (`>= 1`). Defaults
+            to `4`.
+        lacunarity (float): Frequency multiplier per octave (`> 0.0`). Defaults
+            to `2.0`.
+        gain (float): Feedback crest weight per octave (`> 0.0`). Defaults to
+            `0.5`.
+        sharpness (float): Ridge crest sharpness exponent (`> 0.0`). Defaults
+            to `2.0`.
+        rock_roughness_weights (Mapping[int, float] | None): Optional mapping
+            from rock code (`0`–`4`) to non-negative roughness multiplier.
+            Missing codes default to `_DEFAULT_ROCK_ROUGHNESS_WEIGHTS`.
+            Defaults to `None`.
+        n_workers (int): Worker threads (`>= 1`) for tiled `ThreadPoolExecutor`
+            evaluation (`1` = sequential). Defaults to `1`.
+        tile_size (int): Tile edge length in pixels (`>= 1`). Defaults to
+            `512`.
+
+    RETURNS:
+        NDArray[np.float32]: Signed 2D micro-relief adjustment in meters of
+            shape `delta_upsampled_m.shape` (exact `0.0` where
+            `delta_upsampled_m == 0.0` or `amplitude_m == 0.0`).
+
+    RAISES:
+        ValueError: If array shapes mismatch or are not 2D, `amplitude_m < 0`,
+            `gate_delta_m <= 0`, noise/tiling parameters are invalid,
+            `topo_transform` is not north-up square pixels under the exact
+            test `a > 0`, `e == -a`, `b == 0`, `d == 0`, or
+            `rock_roughness_weights` has unknown rock codes or negative values.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate 2D shapes match, amplitude_m >= 0, gate_delta_m > 0, frequency > 0,
+    ##    octaves >= 1, lacunarity > 0, gain > 0, sharpness > 0, n_workers >= 1, tile_size >= 1
+    ## 2. Validate topo_transform is north-up with square pixels using exact equality:
+    ##    a > 0, e == -a, b == 0, d == 0
+    ## 3. Build 5-element float32 lookup table roughness_lut from _DEFAULT_ROCK_ROUGHNESS_WEIGHTS
+    ##    merged with rock_roughness_weights (validate keys in _VALID_ROCK_TYPES and values >= 0.0)
+    ## 4. If amplitude_m == 0.0: return np.zeros(delta_upsampled_m.shape, dtype=np.float32)
+    ## 5. Partition (height, width) into tile_size x tile_size tiles (clipped at raster edges)
+    ## 6. For each tile (row0, row1, col0, col1) — skipping tiles where all abs(delta) == 0.0:
+    ##      - grid_x, grid_y = _tile_coordinate_grid(minx, maxy, resolution, row0, row1, col0, col1)
+    ##      - ridged = ridged_multifractal(grid_x, grid_y, seed, frequency=frequency, octaves=octaves,
+    ##                                     lacunarity=lacunarity, gain=gain, sharpness=sharpness)
+    ##      - gate = _smoothstep(0.0, gate_delta_m, np.abs(delta_tile))
+    ##      - w_rock = roughness_lut[np.clip(rock_tile, 0, 4)]
+    ##      - tile_relief = np.float32(amplitude_m) * gate * w_rock * (np.float32(2.0) * ridged - np.float32(1.0))
+    ## 7. Execute tiles sequentially (n_workers == 1) or via ThreadPoolExecutor(max_workers=n_workers),
+    ##    stitch into relief (float32), and return relief
+    if delta_upsampled_m.ndim != 2 or surface_rock_upsampled.ndim != 2:
+        raise ValueError("delta and surface rock arrays must be 2D")
+    if delta_upsampled_m.shape != surface_rock_upsampled.shape:
+        raise ValueError("delta and surface rock shapes must match")
+    if amplitude_m < 0.0:
+        raise ValueError("amplitude_m must be >= 0")
+    if gate_delta_m <= 0.0:
+        raise ValueError("gate_delta_m must be > 0")
+    if frequency <= 0.0:
+        raise ValueError("frequency must be > 0")
+    if octaves < 1:
+        raise ValueError("octaves must be >= 1")
+    if lacunarity <= 0.0:
+        raise ValueError("lacunarity must be > 0")
+    if gain <= 0.0:
+        raise ValueError("gain must be > 0")
+    if sharpness <= 0.0:
+        raise ValueError("sharpness must be > 0")
+    if n_workers < 1:
+        raise ValueError("n_workers must be >= 1")
+    if tile_size < 1:
+        raise ValueError("tile_size must be >= 1")
+    if not _north_up_square_pixels(topo_transform):
+        raise ValueError("topo_transform must be north-up square pixels")
+
+    roughness_lut = np.zeros(5, dtype=np.float32)
+    merged_weights = dict(_DEFAULT_ROCK_ROUGHNESS_WEIGHTS)
+    if rock_roughness_weights is not None:
+        for rock_code, weight in rock_roughness_weights.items():
+            if int(rock_code) not in _VALID_ROCK_TYPES:
+                raise ValueError(f"unknown rock code: {rock_code}")
+            if float(weight) < 0.0:
+                raise ValueError("rock roughness weights must be non-negative")
+            merged_weights[int(rock_code)] = float(weight)
+    for rock_code, weight in merged_weights.items():
+        roughness_lut[int(rock_code)] = np.float32(weight)
+
+    relief = np.zeros(delta_upsampled_m.shape, dtype=np.float32)
+    if amplitude_m == 0.0:
+        return relief
+
+    affine = cast(rasterio.Affine, topo_transform)
+    minx = float(affine.c)
+    maxy = float(affine.f)
+    resolution = float(affine.a)
+    height, width = delta_upsampled_m.shape
+    tiles = _iter_xy_tiles(height, width, tile_size)
+
+    def _evaluate_tile(
+        tile: tuple[int, int, int, int],
+    ) -> tuple[int, int, int, int, NDArray[np.float32]]:
+        row0, row1, col0, col1 = tile
+        delta_tile = np.asarray(
+            delta_upsampled_m[row0:row1, col0:col1],
+            dtype=np.float32,
+        )
+        if bool(np.all(np.abs(delta_tile) == np.float32(0.0))):
+            return (
+                row0,
+                row1,
+                col0,
+                col1,
+                np.zeros(delta_tile.shape, dtype=np.float32),
+            )
+        rock_tile = np.asarray(
+            surface_rock_upsampled[row0:row1, col0:col1],
+            dtype=np.uint8,
+        )
+        grid_x, grid_y = _tile_coordinate_grid(
+            minx,
+            maxy,
+            resolution,
+            row0,
+            row1,
+            col0,
+            col1,
+        )
+        ridged = ridged_multifractal(
+            grid_x,
+            grid_y,
+            seed,
+            frequency=frequency,
+            octaves=octaves,
+            lacunarity=lacunarity,
+            gain=gain,
+            sharpness=sharpness,
+        )
+        gate = _smoothstep(0.0, gate_delta_m, np.abs(delta_tile))
+        w_rock = roughness_lut[np.clip(rock_tile, 0, 4)]
+        tile_relief = (
+            np.float32(amplitude_m)
+            * gate
+            * w_rock
+            * (np.float32(2.0) * ridged - np.float32(1.0))
+        ).astype(np.float32)
+        tile_relief[delta_tile == np.float32(0.0)] = np.float32(0.0)
+        return row0, row1, col0, col1, tile_relief
+
+    if n_workers == 1:
+        tile_results = [_evaluate_tile(tile) for tile in tiles]
+    else:
+        with ThreadPoolExecutor(max_workers=n_workers) as executor:
+            tile_results = list(executor.map(_evaluate_tile, tiles))
+
+    for row0, row1, col0, col1, tile_relief in tile_results:
+        relief[row0:row1, col0:col1] = tile_relief
+    return relief
+
+
+def update_topography(
+    base_topography_raster_path: str | Path,
+    baseline_geology_raster_path: str | Path,
+    updated_geology_raster_path: str | Path,
+    output_topography_raster_path: str | Path,
+    geology_z_resolution: int,
+    seed: int,
+    resampling_method: Literal["bilinear", "cubic", "lanczos"] = "cubic",
+    clamp_overshoot: bool = True,
+    micro_relief_amplitude_m: float = 180.0,
+    micro_relief_gate_delta_m: float = 250.0,
+    micro_relief_frequency: float = 4.0e-5,
+    micro_relief_octaves: int = 4,
+    micro_relief_lacunarity: float = 2.0,
+    micro_relief_gain: float = 0.5,
+    micro_relief_sharpness: float = 2.0,
+    rock_roughness_weights: Mapping[int, float] | None = None,
+    n_workers: int = 1,
+    tile_size: int = 512,
+) -> None:
+    """
+    Back-extract topography from an updated 3D geology raster and fuse with base topography.
+
+    Combines delta-reconstruction (Approach 1) with optional rock-weighted
+    micro-relief synthesis (Approach 2) so that:
+        - Untouched regions (`updated_geology == baseline_geology`) preserve
+          100% of the fine-resolution `base_topography_raster_path` detail
+          (e.g., `ocean_floor.tif` or a previous epoch's topography) with zero
+          blurring, zero seams, and zero `100 m` vertical quantization steps.
+        - Uplifted or eroded regions receive smooth, overshoot-clamped elevation
+          changes `delta = updated_surface - baseline_surface` upsampled from
+          the geology grid, plus optional high-frequency `ridged_multifractal`
+          micro-relief gated by `|delta|` and weighted by surface rock type
+          (craggy on exposed metamorphic/volcanic cores, softer on sedimentary
+          foothills/nappes, smooth on regolith aprons).
+
+    Multi-epoch compatible: pass `(ocean_floor.tif, base_geology.tif,
+    geology_epoch_1.tif)` for Epoch 1, and `(topography_epoch_1.tif,
+    geology_epoch_1.tif, geology_epoch_2.tif)` for Epoch 2.
+
+    WORKFLOW:
+        1. Extract 2D baseline surface elevation from
+           `baseline_geology_raster_path` and updated surface elevation +
+           surface rock type from `updated_geology_raster_path`
+           (`_extract_geology_surface`), verifying identical shape, band count,
+           CRS, and affine transform between the two geology rasters.
+           CRS match uses `pyproj.CRS` equality; transform match uses
+           rasterio `Affine` equality.
+        2. Read `base_topography_raster_path` (`int16` band 1, CRS, transform,
+           optional `nodata` mask). The topography transform must be north-up
+           square pixels under the exact test `a > 0`, `e == -a`, `b == 0`,
+           `d == 0`.
+        3. Compute `delta_coarse_m = updated_elev_m - baseline_elev_m` and
+           upsample both `delta_coarse_m` (with optional 3x3 local-bracket
+           overshoot clamping) and `surface_rock` onto the topography grid
+           (`_upsample_geology_delta`). Topography pixels outside the geology
+           footprint keep reproject fill `delta = 0.0` and rock `0`, so the
+           base topography there stays unchanged.
+        4. Synthesize gated rock-weighted micro-relief
+           (`_synthesize_rock_micro_relief`; skipped/zero when
+           `micro_relief_amplitude_m == 0.0`).
+        5. Combine `combined = base_topo.astype(float32) + delta_upsampled +
+           micro_relief`, clip to `int16` range `[-32768.0, 32767.0]`, round
+           with `np.rint`, cast to `int16` (preserving any original `nodata`
+           pixels untouched), and write single-band `int16` GeoTIFF to
+           `output_topography_raster_path`.
+
+    ARGS:
+        base_topography_raster_path (str | Path): Path to the high-resolution
+            `int16` base topography GeoTIFF (e.g., `ocean_floor.tif` or prior
+            epoch topography).
+        baseline_geology_raster_path (str | Path): Path to the 3D `uint8`
+            geology GeoTIFF corresponding to `base_topography_raster_path`
+            before the epoch's uplift/erosion.
+        updated_geology_raster_path (str | Path): Path to the 3D `uint8`
+            geology GeoTIFF after the epoch's uplift/erosion.
+        output_topography_raster_path (str | Path): Output path for the updated
+            high-resolution `int16` topography GeoTIFF.
+        geology_z_resolution (int): Vertical slice thickness of the geology
+            rasters in meters (`> 0`).
+        seed (int): Random seed for deterministic micro-relief noise synthesis.
+        resampling_method (Literal["bilinear", "cubic", "lanczos"]):
+            Interpolation kernel used to upsample the coarse geology elevation
+            delta onto the topography grid. Defaults to `"cubic"`.
+        clamp_overshoot (bool): Whether to clamp upsampled delta values to the
+            local 3x3 coarse `[min, max]` bracket to prevent ringing/moats.
+            Defaults to `True`.
+        micro_relief_amplitude_m (float): Peak vertical half-amplitude in
+            meters of rock-weighted micro-relief (`0.0` = pure delta
+            reconstruction, Approach 1 only). Defaults to `180.0`.
+        micro_relief_gate_delta_m (float): `|delta|` threshold in meters at
+            which the micro-relief smoothstep gate reaches `1.0`. Defaults to
+            `250.0`.
+        micro_relief_frequency (float): Base spatial frequency in cycles per
+            meter for `ridged_multifractal` micro-relief. Defaults to `4.0e-5`.
+        micro_relief_octaves (int): Number of octaves for micro-relief noise.
+            Defaults to `4`.
+        micro_relief_lacunarity (float): Frequency multiplier per micro-relief
+            octave. Defaults to `2.0`.
+        micro_relief_gain (float): Feedback crest weight per micro-relief
+            octave. Defaults to `0.5`.
+        micro_relief_sharpness (float): Crest sharpness exponent for
+            micro-relief ridges. Defaults to `2.0`.
+        rock_roughness_weights (Mapping[int, float] | None): Optional overrides
+            for per-rock roughness multipliers (`0`–`4`). Defaults to `None`
+            (`_DEFAULT_ROCK_ROUGHNESS_WEIGHTS`).
+        n_workers (int): Worker threads (`>= 1`) for tiled micro-relief
+            evaluation. Defaults to `1`.
+        tile_size (int): Tile edge length in pixels (`>= 1`) for tiled
+            micro-relief evaluation. Defaults to `512`.
+
+    RETURNS:
+        None: Writes the updated single-band `int16` GeoTIFF to
+            `output_topography_raster_path`, preserving the base topography's
+            extent, resolution, CRS, transform, and `nodata`.
+
+    RAISES:
+        FileNotFoundError: If any of the three input raster paths does not
+            exist.
+        ValueError: If `baseline_geology_raster_path` and
+            `updated_geology_raster_path` differ in shape, band count, CRS, or
+            transform (`pyproj.CRS` equality and rasterio `Affine` equality);
+            if `base_topography_raster_path` lacks a CRS or a north-up
+            square-pixel transform (`a > 0`, `e == -a`, `b == 0`, `d == 0`);
+            or if any upsampling/micro-relief parameter fails validation.
+
+    TESTS:
+        - None (visual test by the user)
+    """
+    ## 1. Validate all three input paths exist and geology_z_resolution > 0
+    ## 2. Extract baseline and updated coarse geology surfaces (top-down band scan, 2D peak RAM):
+    ##      base_elev_m, _base_rock, base_crs, base_transform, base_bands = _extract_geology_surface(
+    ##          baseline_geology_raster_path, geology_z_resolution
+    ##      )
+    ##      upd_elev_m, upd_rock, upd_crs, upd_transform, upd_bands = _extract_geology_surface(
+    ##          updated_geology_raster_path, geology_z_resolution
+    ##      )
+    ## 3. Verify baseline and updated geology match in shape, band count, CRS, and affine transform
+    ##    (CRS via pyproj.CRS equality; transform via rasterio Affine equality; else raise ValueError)
+    ## 4. Read base_topography_raster_path (band 1, height, width, crs, transform, nodata):
+    ##      - Validate topo CRS is present and transform is north-up square pixels
+    ##        using exact equality: a > 0, e == -a, b == 0, d == 0
+    ##      - Record nodata_mask = (base_topo == nodata) if nodata is not None else None
+    ## 5. Compute delta_coarse_m = (upd_elev_m - base_elev_m).astype(np.float32)
+    ## 6. Upsample delta and surface rock to topography grid:
+    ##      delta_up_m, rock_up = _upsample_geology_delta(
+    ##          delta_coarse_m, upd_rock, upd_crs, upd_transform,
+    ##          (topo_height, topo_width), topo_crs, topo_transform,
+    ##          resampling_method=resampling_method,
+    ##          clamp_overshoot=clamp_overshoot,
+    ##      )
+    ## 7. Synthesize gated rock-weighted micro-relief:
+    ##      micro_relief_m = _synthesize_rock_micro_relief(
+    ##          delta_up_m, rock_up, topo_transform, seed,
+    ##          amplitude_m=micro_relief_amplitude_m,
+    ##          gate_delta_m=micro_relief_gate_delta_m,
+    ##          frequency=micro_relief_frequency,
+    ##          octaves=micro_relief_octaves,
+    ##          lacunarity=micro_relief_lacunarity,
+    ##          gain=micro_relief_gain,
+    ##          sharpness=micro_relief_sharpness,
+    ##          rock_roughness_weights=rock_roughness_weights,
+    ##          n_workers=n_workers,
+    ##          tile_size=tile_size,
+    ##      )
+    ## 8. Fuse and quantize to int16:
+    ##      combined = base_topo.astype(np.float32) + delta_up_m + micro_relief_m
+    ##      out_raster = np.rint(np.clip(combined, -32768.0, 32767.0)).astype(np.int16)
+    ##      If nodata_mask is not None: out_raster[nodata_mask] = nodata
+    ## 9. Ensure output directory exists and write single-band int16 GeoTIFF to
+    ##    output_topography_raster_path preserving topo CRS, transform, and nodata
+    base_topo_path = Path(base_topography_raster_path)
+    baseline_geology_path = Path(baseline_geology_raster_path)
+    updated_geology_path = Path(updated_geology_raster_path)
+    if not base_topo_path.exists():
+        raise FileNotFoundError(
+            f"Base topography raster does not exist: {base_topo_path}"
+        )
+    if not baseline_geology_path.exists():
+        raise FileNotFoundError(
+            f"Baseline geology raster does not exist: {baseline_geology_path}"
+        )
+    if not updated_geology_path.exists():
+        raise FileNotFoundError(
+            f"Updated geology raster does not exist: {updated_geology_path}"
+        )
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+
+    (
+        base_elev_m,
+        _base_rock,
+        base_crs,
+        base_transform,
+        base_bands,
+    ) = _extract_geology_surface(
+        baseline_geology_path,
+        geology_z_resolution,
+    )
+    (
+        upd_elev_m,
+        upd_rock,
+        upd_crs,
+        upd_transform,
+        upd_bands,
+    ) = _extract_geology_surface(
+        updated_geology_path,
+        geology_z_resolution,
+    )
+    if (
+        base_elev_m.shape != upd_elev_m.shape
+        or base_bands != upd_bands
+        or base_crs != upd_crs
+        or base_transform != upd_transform
+    ):
+        raise ValueError(
+            "baseline and updated geology rasters must match in shape, "
+            "band count, CRS, and transform"
+        )
+
+    with rasterio.open(base_topo_path) as dataset:
+        if dataset.crs is None:
+            raise ValueError("base topography CRS is missing")
+        if not _north_up_square_pixels(dataset.transform):
+            raise ValueError(
+                "base topography transform must be north-up square pixels"
+            )
+        base_topo = np.asarray(dataset.read(1))
+        topo_height = int(dataset.height)
+        topo_width = int(dataset.width)
+        topo_crs = CRS.from_user_input(dataset.crs)
+        topo_transform = dataset.transform
+        nodata = dataset.nodata
+    nodata_mask = None if nodata is None else base_topo == nodata
+
+    delta_coarse_m = (upd_elev_m - base_elev_m).astype(np.float32)
+    delta_up_m, rock_up = _upsample_geology_delta(
+        delta_coarse_m,
+        upd_rock,
+        upd_crs,
+        upd_transform,
+        (topo_height, topo_width),
+        topo_crs,
+        topo_transform,
+        resampling_method=resampling_method,
+        clamp_overshoot=clamp_overshoot,
+    )
+    micro_relief_m = _synthesize_rock_micro_relief(
+        delta_up_m,
+        rock_up,
+        topo_transform,
+        seed,
+        amplitude_m=micro_relief_amplitude_m,
+        gate_delta_m=micro_relief_gate_delta_m,
+        frequency=micro_relief_frequency,
+        octaves=micro_relief_octaves,
+        lacunarity=micro_relief_lacunarity,
+        gain=micro_relief_gain,
+        sharpness=micro_relief_sharpness,
+        rock_roughness_weights=rock_roughness_weights,
+        n_workers=n_workers,
+        tile_size=tile_size,
+    )
+    combined = (
+        base_topo.astype(np.float32) + delta_up_m + micro_relief_m
+    ).astype(np.float32)
+    out_raster = np.rint(np.clip(combined, -32768.0, 32767.0)).astype(np.int16)
+    if nodata_mask is not None:
+        out_raster[nodata_mask] = np.int16(nodata)
+
+    output_path = Path(output_topography_raster_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    write_kwargs: dict[str, object] = {
+        "driver": "GTiff",
+        "height": topo_height,
+        "width": topo_width,
+        "count": 1,
+        "dtype": "int16",
+        "crs": topo_crs.to_wkt(),
+        "transform": topo_transform,
+    }
+    if nodata is not None:
+        write_kwargs["nodata"] = nodata
+    with rasterio.open(output_path, "w", **write_kwargs) as dataset:
+        dataset.write(out_raster, 1)
