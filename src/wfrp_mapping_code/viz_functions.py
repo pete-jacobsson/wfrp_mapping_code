@@ -89,6 +89,8 @@ def _load_vector_masks(
             gdf = gpd.read_file(path)
         else:
             gdf = gpd.read_file(path, layer=layer)
+        if "Type" in gdf.columns:
+            gdf = gdf[gdf["Type"] == "ocean"]
 
         if mask_names is not None:
             label = mask_names[index]

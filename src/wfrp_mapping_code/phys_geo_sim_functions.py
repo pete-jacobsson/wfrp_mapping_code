@@ -3674,6 +3674,8 @@ def draw_mountain_spines(
                 if layer is None
                 else gpd.read_file(path, layer=layer)
             )
+            if "Type" in mask_gdf.columns:
+                mask_gdf = mask_gdf[mask_gdf["Type"] == "ocean"]
             if spines.crs is not None and mask_gdf.crs != spines.crs:
                 mask_gdf = mask_gdf.to_crs(spines.crs)
             exclusion_mask_geoms.extend(
@@ -7564,8 +7566,7 @@ def _read_float32_raster(
         band = np.asarray(dataset.read(1), dtype=np.float32)
         crs = CRS.from_user_input(dataset.crs)
         transform = dataset.transform
-        dtype_name = str(dataset.dtypes[0])
-    if dtype_name != "float32":
+    if band.dtype != np.float32:
         raise ValueError("surface raster must be float32")
     return band, crs, transform
 
@@ -7632,10 +7633,9 @@ def _rasterize_ocean_sink_mask(
     )
     if mask_gdf.crs is not None and mask_gdf.crs != geology_crs:
         mask_gdf = mask_gdf.to_crs(geology_crs)
-    if ocean_mask_name is not None:
-        if "name" not in mask_gdf.columns:
-            raise ValueError("ocean mask is missing column 'name'")
-        mask_gdf = mask_gdf[mask_gdf["name"] == ocean_mask_name]
+    if "Type" not in mask_gdf.columns:
+        raise ValueError("ocean mask is missing column 'Type'")
+    mask_gdf = mask_gdf[mask_gdf["Type"] == "ocean"]
     shapes = [
         (geom, 1)
         for geom in mask_gdf.geometry
@@ -7785,7 +7785,7 @@ def elevate_geology(
         4. Initialize the continuous 2D `float32` `surface_m` elevation grid
            (from `input_surface_raster_path` resampled by area-average, or from
            the input geology volume) and fixed-coastline `sink_mask` (from
-           `ocean_mask_path` filtered by `"name" == ocean_mask_name`, pinned at
+           `ocean_mask_path` filtered by `"Type" == "ocean"`, pinned at
            `z <= 0.0`).
         5. Divide total epoch displacements across `n_steps` increments (with
            sub-slice remainder tracking so small increments do not vanish under
@@ -7949,10 +7949,10 @@ def elevate_geology(
             drainage. Defaults to `None`.
         ocean_mask_layer (str | None): [Planned] Optional layer name inside
             `ocean_mask_path`. Defaults to `None`.
-        ocean_mask_name (str | None): [Planned] Optional feature name filter
-            matching column `"name"` in `ocean_mask_layer` (e.g., `"Ocean"` in
-            `water_bodies`). Ocean polygon cells stay permanently pinned at
-            `z <= 0.0` (fixed coastline). Defaults to `None`.
+        ocean_mask_name (str | None): [Planned] Unused. Ocean features are
+            selected from `ocean_mask_layer` where column `"Type" == "ocean"`
+            (e.g., `water_bodies`). Ocean polygon cells stay permanently
+            pinned at `z <= 0.0` (fixed coastline). Defaults to `None`.
         output_surface_raster_path (str | Path | None): [Planned] Optional path
             to write the continuous `float32` `surface_m` raster for
             `update_topography` (eliminates 100 m voxel terracing). Defaults to
@@ -8019,7 +8019,7 @@ def elevate_geology(
     ## 4b. Initialize continuous 2D float32 surface_m and fixed boolean sink_mask (when erosion or output_surface enabled):
     ##      - If input_surface_raster_path is provided: reproject (Resampling.average) onto geology grid -> surface_m
     ##        else: extract surface_m from geology_volume top-most non-air slice ((top_k + 1) * z_res - 5000)
-    ##      - If ocean_mask_path is provided: filter layer by column "name" == ocean_mask_name (when provided),
+    ##      - If ocean_mask_path is provided: filter layer by column "Type" == "ocean",
     ##        rasterize onto geology grid -> ocean_polygon_mask; sink_mask = ocean_polygon_mask
     ##        else: sink_mask = (surface_m <= 0.0)
     ##      - Fixed coastline policy: ocean sink_mask cells remain permanently pinned at min(surface_m, 0.0)
@@ -9118,12 +9118,6 @@ def update_topography(
         baseline_surface_raster_path is not None
         and updated_surface_raster_path is not None
     ):
-        base_elev_m, base_surf_crs, base_surf_transform = _read_float32_raster(
-            baseline_surface_raster_path
-        )
-        upd_elev_m, upd_surf_crs, upd_surf_transform = _read_float32_raster(
-            updated_surface_raster_path
-        )
         (
             _upd_voxel_elev,
             upd_rock,
@@ -9142,18 +9136,6 @@ def update_topography(
             base_bands = int(baseline_ds.count)
             base_shape = (int(baseline_ds.height), int(baseline_ds.width))
         if (
-            base_elev_m.shape != upd_elev_m.shape
-            or base_elev_m.shape != upd_rock.shape
-            or base_surf_crs != upd_crs
-            or upd_surf_crs != upd_crs
-            or base_surf_transform != upd_transform
-            or upd_surf_transform != upd_transform
-        ):
-            raise ValueError(
-                "surface rasters must match updated geology shape, CRS, "
-                "and transform"
-            )
-        if (
             base_shape != upd_rock.shape
             or base_bands != upd_bands
             or base_crs != upd_crs
@@ -9162,6 +9144,29 @@ def update_topography(
             raise ValueError(
                 "baseline and updated geology rasters must match in shape, "
                 "band count, CRS, and transform"
+            )
+        geology_shape = (int(upd_rock.shape[0]), int(upd_rock.shape[1]))
+        base_elev_m = _resample_surface_to_geology(
+            baseline_surface_raster_path,
+            upd_crs,
+            upd_transform,
+            geology_shape,
+        )
+        upd_elev_m = _resample_surface_to_geology(
+            updated_surface_raster_path,
+            upd_crs,
+            upd_transform,
+            geology_shape,
+        )
+        if (
+            base_elev_m.shape != geology_shape
+            or upd_elev_m.shape != geology_shape
+            or base_elev_m.dtype != np.float32
+            or upd_elev_m.dtype != np.float32
+        ):
+            raise ValueError(
+                "surface rasters must match updated geology shape, CRS, "
+                "and transform"
             )
     else:
         (
