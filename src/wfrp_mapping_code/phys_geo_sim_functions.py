@@ -49,8 +49,9 @@ _SEAMOUNT_METHODS = frozenset({"billow", "worley"})
 _PROVINCE_ARC_MERGE_DIST_M = 25_000.0
 
 
-def _log_sim(stage: str, message: str) -> None:
-    print(f"[{stage}] {message}", flush=True)
+def _log_sim(stage: str, message: str, verbose: bool = True) -> None:
+    if verbose:
+        print(f"[{stage}] {message}", flush=True)
 
 
 def _check_xy_shape(
@@ -3313,9 +3314,6 @@ def _macro_warp_master_spines(
     RETURNS:
         GeoDataFrame: Copy of `spines` with smoothly curved `LineString`
             geometries and updated `length_m`.
-
-    RAISES:
-        NotImplementedError: Placeholder outline pending implementation.
     """
     ## 1. Validate macro_warp_amplitude_m >= 0, macro_warp_frequency > 0,
     ##    macro_warp_octaves >= 1, sample_spacing_m > 0; return copy if amplitude == 0
@@ -3500,6 +3498,7 @@ def draw_mountain_spines(
     macro_warp_octaves: int = 2,
     macro_warp_pin_endpoints: bool = True,
     n_workers: int = 1,
+    verbose: bool = True,
 ) -> None:
     """
     Generate a multifractal branching mountain spine network from manual axes.
@@ -3619,9 +3618,10 @@ def draw_mountain_spines(
         macro_warp_pin_endpoints (bool): [Planned] Whether to anchor canonical
             master spine endpoints with a smooth sine taper during macro-warp.
             Defaults to `True`.
-        n_workers (int): [Planned] Number of Numba CPU threads (`>= 1`) for
-            spatial-hash attractor queries during space colonization. Defaults
-            to `1`.
+        n_workers (int): Number of Numba CPU threads (`>= 1`) for spatial-hash
+            attractor queries during space colonization. Defaults to `1`.
+        verbose (bool): If `True`, print stage timing and spine summary metrics
+            with `flush=True`. Defaults to `True`.
 
     RETURNS:
         None: Writes the generated multi-generation `LineString` GeoDataFrame
@@ -3760,6 +3760,7 @@ def draw_mountain_spines(
         f"epoch={spine_epoch} total={time.perf_counter() - t_spines_start:.2f}s "
         f"(macro_warp={t_warp:.2f}s colonize={t_colonize:.2f}s "
         f"midpoint={t_midpoint:.2f}s) | n_spines={len(spines)} gens={gen_counts}",
+        verbose=verbose,
     )
 
 
@@ -4430,6 +4431,7 @@ def _uplift_tile_kernel(
     search_cutoff_m: float,
     foreland_half_width_m: float,
     hinterland_half_width_m: float,
+    ridge_profile_power: float,
     smooth_k_m: float,
     domain_warp_amplitude_m: float,
     domain_warp_frequency: float,
@@ -4536,7 +4538,13 @@ def _uplift_tile_kernel(
                 if dist >= cutoff:
                     continue
                 tail = _smoothstep_tail(dist, 1.6 * half_w, cutoff)
-                decay = math.exp(-2.0 * dist / half_w) * tail
+                norm_d = dist / half_w
+                if ridge_profile_power == 1.0:
+                    decay = math.exp(-2.0 * norm_d) * tail
+                elif ridge_profile_power == 2.0:
+                    decay = math.exp(-2.0 * norm_d * norm_d) * tail
+                else:
+                    decay = math.exp(-2.0 * (norm_d ** ridge_profile_power)) * tail
                 contrib = sample_crest[sample_i] * decay
                 if crumple_amplitude_frac > 0.0:
                     ridge = _njit_ridged_2d(
@@ -5013,6 +5021,7 @@ def _build_spine_uplift_field(
     crumple_frequency: float = 2.0e-5,
     crumple_octaves: int = 3,
     crumple_anisotropy: float = 3.5,
+    ridge_profile_power: float = 1.0,
     n_workers: int = 1,
     tile_size: int | None = None,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
@@ -5105,6 +5114,11 @@ def _build_spine_uplift_field(
         crumple_anisotropy (float): [Planned] Along-strike vs. cross-strike
             wavelength stretch ratio (`>= 1.0`, e.g. `3.5` creates elongated
             strike-parallel alpine folds/thrust sheets). Defaults to `3.5`.
+        ridge_profile_power (float): Cross-ridge decay exponent (`> 0.0`) in
+            `exp(-2 * (d / half_w) ** p)`. `1.0` produces a sharp exponential
+            centerline cusp; `1.8–2.0` produces a broad flat-topped Gaussian
+            welt that removes artificial 1D spine traces once eroded. Defaults
+            to `1.0`.
         n_workers (int): Number of Numba CPU threads (`>= 1`) used by the leaf
             kernel. Defaults to `1`.
         tile_size (int | None): Optional `(y, x)` tile edge length in pixels
@@ -5182,6 +5196,8 @@ def _build_spine_uplift_field(
         raise ValueError("saddle_decay_rate must be non-negative")
     if foreland_half_width_m <= 0.0 or hinterland_half_width_m <= 0.0:
         raise ValueError("foreland and hinterland half-widths must be positive")
+    if ridge_profile_power <= 0.0:
+        raise ValueError("ridge_profile_power must be positive")
 
     _configure_numba(n_workers)
     vergence_of = _assign_spine_vergence(spines, rng, vergence_column)
@@ -5284,6 +5300,7 @@ def _build_spine_uplift_field(
             halo_m,
             float(foreland_half_width_m),
             float(hinterland_half_width_m),
+            float(ridge_profile_power),
             _UPLIFT_SMOOTH_MAX_K_M,
             float(domain_warp_amplitude_m),
             float(domain_warp_frequency),
@@ -5519,12 +5536,16 @@ def _build_tectonic_province_field(
            weighted by chain `uplift_strength` and scaled by
            `province_welt_fraction * province_max_uplift_m`.
         2. **Intermontane Plateau Bridge** (`province_bridge_distance_m`):
-           evaluates the two closest *distinct* master chains `(d_1, d_2)`
-           (grouped by `spine_name`). Where `d_1 + d_2 <= province_bridge_distance_m`
-           (an elliptical tectonic capture zone strictly *between* converging
-           arcs, with zero spill into the open foreland outside), smoothly
-           elevates the intervening region up to `province_max_uplift_m`
-           (e.g., Anatolia / Tibetan / Iranian Plateau at `600–1,800 m`).
+           merges touching/end-to-end canonical arc segments within
+           `_PROVINCE_ARC_MERGE_DIST_M` (`25 km`) via union-find so colinear
+           segments of one tectonic arc never self-bridge into junction domes,
+           then evaluates the two closest *distinct* chains `(d_1, d_2)`. Where
+           `d_1 + d_2 <= province_bridge_distance_m`, weights the bridge by an
+           opposite-direction cosine factor `between_w` (smoothstep on
+           `-(dx1*dx2 + dy1*dy2) / (d1*d2)` over `[0.0, 0.65]`) so elevated
+           plateaus form strictly *between* converging arcs, capped strictly at
+           `<= province_max_uplift_m` (e.g., Anatolia-style uplands at
+           `450–700 m`, never inflated above bounding chains).
 
     Both components are combined via smooth-maximum and modulated by
     low-frequency `_njit_fbm_2d` (3 octaves, `lacunarity=2.0`,
@@ -5582,10 +5603,8 @@ def _build_tectonic_province_field(
 
     RETURNS:
         NDArray[np.float32]: 2D `float32` array of shape `(height, width)`
-            giving broad crustal welt + intermontane plateau uplift in meters.
-
-    RAISES:
-        NotImplementedError: Placeholder outline pending implementation.
+            giving broad crustal welt + intermontane plateau uplift in meters,
+            strictly clamped to `[0.0, province_max_uplift_m]`.
     """
     ## 1. Validate grid_shape, resolutions, bbox, n_workers, tile_size, and positive widths/amplitudes
     ## 2. Extract generation == 0 master spines; assign contiguous integer chain_id by normalized
@@ -6463,10 +6482,10 @@ _D8_DROW = np.array([-1, -1, -1, 0, 0, 1, 1, 1], dtype=np.int32)
 _D8_DCOL = np.array([-1, 0, 1, -1, 1, -1, 0, 1], dtype=np.int32)
 _DEFAULT_EROSION_K: dict[int, float] = {
     0: 0.0,
-    1: 6.0e-5,
-    2: 1.5e-5,
-    3: 2.5e-5,
-    4: 1.2e-4,
+    1: 2.5,
+    2: 0.4,
+    3: 0.8,
+    4: 5.0,
 }
 
 
@@ -7030,9 +7049,6 @@ def _compute_gridded_flow_accumulation(
             - `basin_spill_m` (`float32`, `(height, width)`): Spill elevation
               in meters for cells inside retained endorheic basins (`NaN`
               elsewhere), used to cap basin sediment fill.
-
-    RAISES:
-        NotImplementedError: Placeholder outline pending implementation.
     """
     ## 1. Validate surface_m (2D float32), sink_mask shape match, cell_size_m > 0, n_workers >= 1;
     ##    configure numba threads via _configure_numba(n_workers)
@@ -7451,7 +7467,10 @@ def _apply_fluvial_erosion_step(
         5. **Parallel 3D geology volume sync (`@njit(parallel=True)`):**
            Independently per `(y, x)` column (zero race conditions), strips
            newly air-exposed slices above `surface_m` (`_ROCK_AIR = 0`) and
-           fills net-deposited slices up to `surface_m` with `_ROCK_REGOLITH`.
+           writes `_ROCK_REGOLITH` (`4`) only when net sediment deposition
+           exceeds `1.0 m` (`z_new - z_pre_dep > 1.0`); pure sub-slice tectonic
+           uplift rounding extends the existing underlying bedrock instead of
+           blanketing peaks in regolith.
 
     ARGS:
         geology_volume (NDArray[np.uint8]): 3D geology volume of shape
@@ -7464,11 +7483,12 @@ def _apply_fluvial_erosion_step(
         geology_z_resolution (int): Vertical slice thickness in meters.
         dt_step (float): Effective tectonic/erosion time-step multiplier
             (`> 0`). Defaults to `1.0`.
-        erosion_k_by_rock (Mapping[int, float] | None): Optional erodibility
-            coefficients `K` (units `m^(1 - 2m) / step`, typical `1e-5`–`1e-4`
-            at `m = 0.45`) keyed by rock code (`0`=air, `1`=sed, `2`=meta,
-            `3`=volc, `4`=regolith). Defaults to `None` (`{0: 0.0, 1: 6e-5,
-            2: 1.5e-5, 3: 2.5e-5, 4: 1.2e-4}`).
+        erosion_k_by_rock (Mapping[int, float] | None): Optional dimensionless
+            epoch-integrated erodibility coefficients `K` (when `dt_step` sums
+            to `1.0` per epoch; typical `~1.0–5.0` sedimentary / `~0.3–0.6`
+            metamorphic at `m = 0.45`) keyed by rock code (`0`=air, `1`=sed,
+            `2`=meta, `3`=volc, `4`=regolith). Defaults to `None`
+            (`{0: 0.0, 1: 2.5, 2: 0.4, 3: 0.8, 4: 5.0}`).
         erosion_m (float): Stream-power drainage-area exponent `m` (`>= 0`).
             Defaults to `0.45`.
         erosion_n (float): Stream-power slope exponent `n` (`> 0`). Defaults
@@ -7497,9 +7517,6 @@ def _apply_fluvial_erosion_step(
     RETURNS:
         tuple[NDArray[np.uint8], NDArray[np.float32], NDArray[np.float32]]:
             `(updated_geology_volume, updated_surface_m, flow_acc_m2)`.
-
-    RAISES:
-        NotImplementedError: Placeholder outline pending implementation.
     """
     ## 1. Validate inputs, configure numba threads, build float32 K_lut[0..4] from erosion_k_by_rock
     ## 2. Extract current 2D surface_rock[y, x] and top_k[y, x] via @njit(parallel=True) _extract_top_k_kernel
@@ -7879,6 +7896,7 @@ def elevate_geology(
     crumple_frequency: float = 2.0e-5,
     crumple_octaves: int = 3,
     crumple_anisotropy: float = 3.5,
+    ridge_profile_power: float = 1.0,
     thrust_dip_deg: float = 35.0,
     decollement_elevation_m: float = -1_000.0,
     core_pierce_threshold_m: float = 2_500.0,
@@ -7924,9 +7942,11 @@ def elevate_geology(
     sediment_deposition_frac: float = 0.35,
     endorheic_min_area_km2: float = 15_000.0,
     endorheic_min_depth_m: float = 120.0,
+    n_post_erosion_steps: int = 0,
     output_flow_acc_raster_path: str | Path | None = None,
     n_workers: int = 1,
     tile_size: int | None = None,
+    verbose: bool = True,
 ) -> None:
     """
     Elevate the 3D geology volume for one orogenic epoch with nappes and erosion hooks.
@@ -8033,6 +8053,9 @@ def elevate_geology(
             Defaults to `3`.
         crumple_anisotropy (float): [Planned] Along-strike vs. cross-strike
             wavelength stretch ratio for flank crumpling. Defaults to `3.5`.
+        ridge_profile_power (float): Cross-ridge decay exponent (`> 0.0`)
+            forwarded to `_build_spine_uplift_field` (`1.0` = sharp cusp,
+            `1.8–2.0` = broad Gaussian welt). Defaults to `1.0`.
         thrust_dip_deg (float): Dip angle in `(5.0, 90.0]` degrees of the
             orogenic thrust ramp. Defaults to `35.0`.
         decollement_elevation_m (float): Elevation in meters relative to datum
@@ -8142,6 +8165,11 @@ def elevate_geology(
             `km^2` preserved as an internal sink. Defaults to `15_000.0`.
         endorheic_min_depth_m (float): [Planned] Minimum spill depth in meters
             preserved as an internal sink. Defaults to `120.0`.
+        n_post_erosion_steps (int): Number of post-uplift fluvial + talus
+            relaxation steps (`>= 0`, zero uplift) run after `n_steps` when
+            `enable_fluvial_erosion=True` to deeply dissect broad welts into
+            crumpled alpine divides and unroof metamorphic cores. Defaults to
+            `0`.
         output_flow_acc_raster_path (str | Path | None): [Planned] Optional
             diagnostic path to write final-step `flow_acc_m2` raster for visual
             overlay in `visualize_topography`. Defaults to `None`.
@@ -8227,6 +8255,8 @@ def elevate_geology(
         raise FileNotFoundError(f"Spine GeoPackage does not exist: {spine_path}")
     if n_steps < 1:
         raise ValueError("n_steps must be >= 1")
+    if n_post_erosion_steps < 0:
+        raise ValueError("n_post_erosion_steps must be >= 0")
     _validate_n_workers_tile_size(n_workers, tile_size)
     if spine_layer_name == "":
         raise ValueError("spine_layer_name must be non-empty")
@@ -8255,6 +8285,7 @@ def elevate_geology(
         f"n_workers={n_workers} province={enable_province_field} "
         f"fluvial={enable_fluvial_erosion} warp={domain_warp_amplitude_m:.0f}m "
         f"crumple={crumple_amplitude_frac:.2f}",
+        verbose=verbose,
     )
     t0 = time.perf_counter()
     uplift_m, vergence_x, vergence_y = _build_spine_uplift_field(
@@ -8277,6 +8308,7 @@ def elevate_geology(
         crumple_frequency=crumple_frequency,
         crumple_octaves=crumple_octaves,
         crumple_anisotropy=crumple_anisotropy,
+        ridge_profile_power=ridge_profile_power,
         n_workers=n_workers,
         tile_size=tile_size,
     )
@@ -8285,6 +8317,7 @@ def elevate_geology(
         f"t={time.perf_counter() - t0:.2f}s | p99={float(np.percentile(uplift_m, 99)):.0f}m "
         f"max={float(np.max(uplift_m)):.0f}m "
         f"nonzero={100.0 * float(np.mean(uplift_m > 0.0)):.1f}%",
+        verbose=verbose,
     )
     if enable_province_field:
         t0 = time.perf_counter()
@@ -8313,6 +8346,7 @@ def elevate_geology(
             f"t={time.perf_counter() - t0:.2f}s | p99={float(np.percentile(province_m, 99)):.0f}m "
             f"max={float(np.max(province_m)):.0f}m "
             f"nonzero={100.0 * float(np.mean(province_m > 0.0)):.1f}%",
+            verbose=verbose,
         )
     t0 = time.perf_counter()
     nappe_ux_m, nappe_uy_m, nappe_uz_m = _build_nappe_displacement_field(
@@ -8343,6 +8377,7 @@ def elevate_geology(
         "elevate:nappe",
         f"t={time.perf_counter() - t0:.2f}s | max_uz={float(np.max(nappe_uz_m)):.0f}m "
         f"nonzero={100.0 * float(np.mean(nappe_uz_m > 0.0)):.1f}%",
+        verbose=verbose,
     )
 
     t0 = time.perf_counter()
@@ -8377,6 +8412,7 @@ def elevate_geology(
         f"t={time.perf_counter() - t0:.2f}s | surface=[{float(np.min(surface_m)):.0f}, "
         f"{float(np.median(surface_m)):.0f}, {float(np.max(surface_m)):.0f}]m "
         f"sink_px={int(np.count_nonzero(sink_mask))}",
+        verbose=verbose,
     )
 
     inc_uz = (uplift_m / np.float32(n_steps)).astype(np.float32)
@@ -8564,7 +8600,92 @@ def elevate_geology(
             f"erode_max={erode_max:.0f}m dep_max={dep_max:.0f}m | "
             f"z p50={p50:.0f} p99={p99:.0f} max={zmax:.0f}m | "
             f"rock(sed/meta/reg)={n_sed}/{n_meta}/{n_reg}",
+            verbose=verbose,
         )
+
+    if enable_fluvial_erosion and n_post_erosion_steps > 0:
+        for post_i in range(n_post_erosion_steps):
+            t_post = time.perf_counter()
+            z_pre_fluv = surface_m.copy()
+            geology_volume, surface_m, flow_acc_m2 = _apply_fluvial_erosion_step(
+                geology_volume,
+                surface_m,
+                sink_mask,
+                geology_xy_resolution,
+                geology_z_resolution,
+                dt_step=1.0 / float(n_steps),
+                erosion_k_by_rock=erosion_k_by_rock,
+                erosion_m=erosion_m,
+                erosion_n=erosion_n,
+                hillslope_diffusivity_m2=hillslope_diffusivity_m2,
+                deposition_slope_deg=deposition_slope_deg,
+                sediment_deposition_frac=sediment_deposition_frac,
+                endorheic_min_area_km2=endorheic_min_area_km2,
+                endorheic_min_depth_m=endorheic_min_depth_m,
+                deposit_regolith=deposit_regolith,
+                n_workers=n_workers,
+                tile_size=tile_size,
+            )
+            surface_m[sink_mask] = np.minimum(
+                surface_m[sink_mask],
+                np.float32(0.0),
+            )
+            dz_fluv = surface_m - z_pre_fluv
+            erode_max = float(max(0.0, -float(np.min(dz_fluv))))
+            dep_max = float(max(0.0, float(np.max(dz_fluv))))
+            top_k_before = np.empty((height, width), dtype=np.int16)
+            _extract_top_k_kernel(
+                np.ascontiguousarray(geology_volume, dtype=np.uint8),
+                top_k_before,
+                _ROCK_AIR,
+            )
+            geology_volume = _apply_talus_sloughing(
+                geology_volume,
+                geology_xy_resolution,
+                geology_z_resolution,
+                critical_slope_deg=critical_slope_deg,
+                max_relaxation_passes=talus_relaxation_passes,
+                deposit_regolith=deposit_regolith,
+                n_workers=n_workers,
+                tile_size=tile_size,
+            )
+            top_k_after = np.empty((height, width), dtype=np.int16)
+            _extract_top_k_kernel(
+                np.ascontiguousarray(geology_volume, dtype=np.uint8),
+                top_k_after,
+                _ROCK_AIR,
+            )
+            surface_m = (
+                surface_m
+                + (
+                    top_k_after.astype(np.float32)
+                    - top_k_before.astype(np.float32)
+                )
+                * z_res
+            ).astype(np.float32)
+            surface_m[sink_mask] = np.minimum(
+                surface_m[sink_mask],
+                np.float32(0.0),
+            )
+            surf_rock = np.empty((height, width), dtype=np.uint8)
+            _extract_surface_rock_kernel(
+                np.ascontiguousarray(geology_volume, dtype=np.uint8),
+                top_k_after,
+                surf_rock,
+                _ROCK_AIR,
+            )
+            n_sed = int(np.count_nonzero(surf_rock == _ROCK_SEDIMENTARY))
+            n_meta = int(np.count_nonzero(surf_rock == _ROCK_METAMORPHIC))
+            n_reg = int(np.count_nonzero(surf_rock == _ROCK_REGOLITH))
+            p50, p99, zmax = np.percentile(surface_m, [50, 99, 100])
+            _log_sim(
+                f"elevate:post {post_i + 1:02d}/{n_post_erosion_steps:02d}",
+                f"t={time.perf_counter() - t_post:.2f}s | "
+                f"erode_max={erode_max:.0f}m dep_max={dep_max:.0f}m | "
+                f"z p50={p50:.0f} p99={p99:.0f} max={zmax:.0f}m | "
+                f"rock(sed/meta/reg)={n_sed}/{n_meta}/{n_reg}",
+                verbose=verbose,
+            )
 
     t_w0 = time.perf_counter()
     _write_geology_volume(
@@ -8591,6 +8712,7 @@ def elevate_geology(
         "elevate:done",
         f"write={time.perf_counter() - t_w0:.2f}s "
         f"total={time.perf_counter() - t_elev_start:.2f}s",
+        verbose=verbose,
     )
 
 
@@ -8610,6 +8732,13 @@ _DEFAULT_ROCK_ROUGHNESS_WEIGHTS: dict[int, float] = {
     _ROCK_METAMORPHIC: 1.0,
     _ROCK_VOLCANIC: 0.85,
     _ROCK_REGOLITH: 0.20,
+}
+_DEFAULT_TOPO_FLUVIAL_K: dict[int, float] = {
+    _ROCK_AIR: 0.0,
+    _ROCK_SEDIMENTARY: 0.8,
+    _ROCK_METAMORPHIC: 0.18,
+    _ROCK_VOLCANIC: 0.35,
+    _ROCK_REGOLITH: 1.5,
 }
 
 
@@ -9127,6 +9256,148 @@ def _synthesize_rock_micro_relief(
     return relief
 
 
+def _apply_topography_fluvial_dissection(
+    combined_m: NDArray[np.float32],
+    delta_up_m: NDArray[np.float32],
+    rock_up: NDArray[np.uint8],
+    nodata_mask: NDArray[np.bool_] | None,
+    cell_size_m: float,
+    fluvial_erosion_steps: int,
+    fluvial_erosion_k_by_rock: Mapping[int, float] | None,
+    fluvial_erosion_m: float,
+    fluvial_erosion_n: float,
+    fluvial_diffusivity_m2: float,
+    n_workers: int,
+    tile_size: int,
+    verbose: bool,
+) -> NDArray[np.float32]:
+    if fluvial_erosion_steps <= 0:
+        return combined_m
+    active = np.abs(delta_up_m) > np.float32(25.0)
+    if nodata_mask is not None:
+        active = active & ~nodata_mask
+    if not bool(np.any(active)):
+        return combined_m
+
+    height, width = combined_m.shape
+    ys, xs = np.nonzero(active)
+    margin = 40
+    r0 = max(0, int(ys.min()) - margin)
+    r1 = min(height, int(ys.max()) + 1 + margin)
+    c0 = max(0, int(xs.min()) - margin)
+    c1 = min(width, int(xs.max()) + 1 + margin)
+
+    k_lut = np.zeros(5, dtype=np.float32)
+    merged_k = dict(_DEFAULT_TOPO_FLUVIAL_K)
+    if fluvial_erosion_k_by_rock is not None:
+        for rock_code, coeff in fluvial_erosion_k_by_rock.items():
+            if int(rock_code) not in _VALID_ROCK_TYPES:
+                raise ValueError("fluvial_erosion_k_by_rock keys must be in 0..4")
+            if float(coeff) < 0.0:
+                raise ValueError("fluvial_erosion_k_by_rock values must be >= 0")
+            merged_k[int(rock_code)] = float(coeff)
+    for rock_code, coeff in merged_k.items():
+        k_lut[int(rock_code)] = np.float32(coeff)
+
+    _configure_numba(n_workers)
+    z_crop = np.ascontiguousarray(combined_m[r0:r1, c0:c1], dtype=np.float32)
+    z_orig = z_crop.copy()
+    rock_crop = np.ascontiguousarray(rock_up[r0:r1, c0:c1], dtype=np.uint8)
+    delta_crop = delta_up_m[r0:r1, c0:c1]
+    sink_crop = (np.abs(delta_crop) <= np.float32(25.0)) | (
+        z_crop <= np.float32(0.0)
+    )
+    if nodata_mask is not None:
+        sink_crop = sink_crop | nodata_mask[r0:r1, c0:c1]
+    sink_crop[0, :] = True
+    sink_crop[-1, :] = True
+    sink_crop[:, 0] = True
+    sink_crop[:, -1] = True
+    sink_crop = np.ascontiguousarray(sink_crop, dtype=np.bool_)
+
+    dt_step = 1.0 / float(fluvial_erosion_steps)
+    crop_h, crop_w = z_crop.shape
+    t0 = time.perf_counter()
+    for step_i in range(fluvial_erosion_steps):
+        t_s = time.perf_counter()
+        (
+            receiver_idx,
+            receiver_dist_m,
+            stack_order,
+            flow_acc_m2,
+            effective_sink_mask,
+            _basin_spill_m,
+        ) = _compute_gridded_flow_accumulation(
+            z_crop,
+            sink_crop,
+            cell_size_m,
+            endorheic_min_area_km2=5_000.0,
+            endorheic_min_depth_m=80.0,
+            n_workers=n_workers,
+        )
+        z_before = z_crop.copy()
+        z_new_flat = np.empty(crop_h * crop_w, dtype=np.float32)
+        _fastscape_incision_kernel(
+            z_before.reshape(-1),
+            z_new_flat,
+            receiver_idx.reshape(-1),
+            receiver_dist_m.reshape(-1),
+            stack_order,
+            flow_acc_m2.reshape(-1),
+            rock_crop.reshape(-1),
+            effective_sink_mask.reshape(-1),
+            k_lut,
+            dt_step,
+            float(fluvial_erosion_m),
+            float(fluvial_erosion_n),
+        )
+        z_crop = z_new_flat.reshape(crop_h, crop_w)
+        if fluvial_diffusivity_m2 > 0.0:
+            stability_num = (
+                fluvial_diffusivity_m2 * dt_step / (cell_size_m * cell_size_m)
+            )
+            n_sub = max(1, math.ceil(stability_num / 0.2))
+            coeff = stability_num / float(n_sub)
+            z_a = z_crop.copy()
+            z_b = np.empty_like(z_a)
+            for _sub in range(n_sub):
+                for tr0, tr1, tc0, tc1 in _iter_xy_tiles(
+                    crop_h,
+                    crop_w,
+                    tile_size,
+                ):
+                    _diffusion_sweep_kernel(
+                        z_a,
+                        z_b,
+                        sink_crop,
+                        float(coeff),
+                        tr0,
+                        tr1,
+                        tc0,
+                        tc1,
+                    )
+                z_a, z_b = z_b, z_a
+            z_crop = np.ascontiguousarray(z_a, dtype=np.float32)
+        z_crop[sink_crop] = z_orig[sink_crop]
+        erode_step = float(max(0.0, float(np.max(z_before - z_crop))))
+        _log_sim(
+            f"topo:fluvial {step_i + 1:02d}/{fluvial_erosion_steps:02d}",
+            f"t={time.perf_counter() - t_s:.2f}s crop=({crop_h}x{crop_w}) "
+            f"erode_max={erode_step:.0f}m max_z={float(np.max(z_crop)):.0f}m",
+            verbose=verbose,
+        )
+
+    out = combined_m.copy()
+    out[r0:r1, c0:c1] = z_crop
+    _log_sim(
+        "topo:fluvial",
+        f"total={time.perf_counter() - t0:.2f}s "
+        f"net_max_incision={float(np.max(z_orig - z_crop)):.0f}m",
+        verbose=verbose,
+    )
+    return out
+
+
 def update_topography(
     base_topography_raster_path: str | Path,
     baseline_geology_raster_path: str | Path,
@@ -9147,8 +9418,14 @@ def update_topography(
     baseline_surface_raster_path: str | Path | None = None,
     updated_surface_raster_path: str | Path | None = None,
     clamp_micro_relief_to_base: bool = False,
+    fluvial_erosion_steps: int = 0,
+    fluvial_erosion_k_by_rock: Mapping[int, float] | None = None,
+    fluvial_erosion_m: float = 0.45,
+    fluvial_erosion_n: float = 1.0,
+    fluvial_diffusivity_m2: float = 4.0e4,
     n_workers: int = 1,
     tile_size: int = 512,
+    verbose: bool = True,
 ) -> None:
     """
     Back-extract topography from an updated 3D geology raster and fuse with base topography.
@@ -9236,22 +9513,48 @@ def update_topography(
         rock_roughness_weights (Mapping[int, float] | None): Optional overrides
             for per-rock roughness multipliers (`0`–`4`). Defaults to `None`
             (`_DEFAULT_ROCK_ROUGHNESS_WEIGHTS`).
-        baseline_surface_raster_path (str | Path | None): [Planned] Optional
-            continuous `float32` baseline `surface_m` raster bypassing `100 m`
-            voxel Z-quantization. Defaults to `None`.
-        updated_surface_raster_path (str | Path | None): [Planned] Optional
-            continuous `float32` updated `surface_m` raster from
-            `elevate_geology` eliminating concentric terrace rings. Defaults to
-            `None`.
-        clamp_micro_relief_to_base (bool): [Planned] When `True`, clamps
+        baseline_surface_raster_path (str | Path | None): Optional continuous
+            baseline surface GeoTIFF (e.g., `1 km` `int16` `ocean_floor.tif`
+            or prior epoch `float32` `surface_m`). Automatically resampled by
+            area-average onto the geology grid via
+            `_resample_surface_to_geology` to bypass `100 m` voxel
+            Z-quantization. Must be provided together with
+            `updated_surface_raster_path`. Defaults to `None`.
+        updated_surface_raster_path (str | Path | None): Optional continuous
+            updated surface GeoTIFF from `elevate_geology`, resampled by
+            area-average onto the geology grid to eliminate concentric terrace
+            rings. Must be provided together with
+            `baseline_surface_raster_path`. Defaults to `None`.
+        clamp_micro_relief_to_base (bool): When `True`, clamps
             `micro_relief_m = np.maximum(micro_relief_m, -0.5 * delta_up_m)` on
             uplifted pixels (`delta_up_m > 0.0`), strictly guaranteeing
             `combined >= base_topography` with zero foothill moats. Defaults to
             `False`.
+        fluvial_erosion_steps (int): Optional number of Fastscape D8 fluvial
+            micro-dissection + hillslope diffusion steps (`>= 0`) run directly
+            on the cropped uplifted bounding box (`|delta_up_m| > 25 m`) of the
+            fine-resolution DEM after micro-relief synthesis (pinning coastal
+            lowlands with `|delta_up_m| <= 25 m` and `z <= 0` bit-identical).
+            Resolves `3–12 km` crumpled alpine arêtes and tributary gorges
+            below the coarse geology grid Nyquist limit. Defaults to `0`
+            (disabled).
+        fluvial_erosion_k_by_rock (Mapping[int, float] | None): Optional
+            per-rock erodibility `K` (`0`–`4`) for fine-resolution fluvial
+            micro-dissection. Defaults to `None` (`{0: 0.0, 1: 0.8, 2: 0.18,
+            3: 0.35, 4: 1.5}`).
+        fluvial_erosion_m (float): Stream-power drainage-area exponent `m` for
+            fine-resolution fluvial dissection. Defaults to `0.45`.
+        fluvial_erosion_n (float): Stream-power slope exponent `n` for
+            fine-resolution fluvial dissection. Defaults to `1.0`.
+        fluvial_diffusivity_m2 (float): Physical linear hillslope diffusivity
+            (`m^2 / step`) smoothing sharp grid ridges during fine-resolution
+            fluvial dissection. Defaults to `4.0e4`.
         n_workers (int): Worker threads (`>= 1`) for tiled micro-relief
             evaluation. Defaults to `1`.
         tile_size (int): Tile edge length in pixels (`>= 1`) for tiled
             micro-relief evaluation. Defaults to `512`.
+        verbose (bool): If `True`, print timing and topography percentile
+            summary with `flush=True`. Defaults to `True`.
 
     RETURNS:
         None: Writes the updated single-band `int16` GeoTIFF to
@@ -9342,6 +9645,12 @@ def update_topography(
         )
     if geology_z_resolution <= 0:
         raise ValueError("geology_z_resolution must be > 0")
+    if fluvial_erosion_steps < 0:
+        raise ValueError("fluvial_erosion_steps must be >= 0")
+    if fluvial_erosion_m < 0.0 or fluvial_erosion_n <= 0.0:
+        raise ValueError("fluvial erosion exponents are invalid")
+    if fluvial_diffusivity_m2 < 0.0:
+        raise ValueError("fluvial_diffusivity_m2 must be >= 0")
 
     if (baseline_surface_raster_path is None) != (
         updated_surface_raster_path is None
@@ -9500,6 +9809,24 @@ def update_topography(
     combined = (
         base_topo.astype(np.float32) + delta_up_m + micro_relief_m
     ).astype(np.float32)
+    t_fluv0 = time.perf_counter()
+    if fluvial_erosion_steps > 0:
+        combined = _apply_topography_fluvial_dissection(
+            combined,
+            delta_up_m,
+            rock_up,
+            nodata_mask,
+            float(cast(rasterio.Affine, topo_transform).a),
+            fluvial_erosion_steps=fluvial_erosion_steps,
+            fluvial_erosion_k_by_rock=fluvial_erosion_k_by_rock,
+            fluvial_erosion_m=fluvial_erosion_m,
+            fluvial_erosion_n=fluvial_erosion_n,
+            fluvial_diffusivity_m2=fluvial_diffusivity_m2,
+            n_workers=n_workers,
+            tile_size=tile_size,
+            verbose=verbose,
+        )
+    t_fluv = time.perf_counter() - t_fluv0
     out_raster = np.rint(np.clip(combined, -32768.0, 32767.0)).astype(np.int16)
     if nodata_mask is not None:
         out_raster[nodata_mask] = np.int16(nodata)
@@ -9530,6 +9857,8 @@ def update_topography(
     _log_sim(
         "topo:done",
         f"mode={delta_mode} total={time.perf_counter() - t_topo_start:.2f}s "
-        f"(upsample={t_up:.2f}s micro_relief={t_mr:.2f}s write={t_wr:.2f}s) | "
+        f"(upsample={t_up:.2f}s micro_relief={t_mr:.2f}s fluvial={t_fluv:.2f}s "
+        f"write={t_wr:.2f}s) | "
         f"min={q[0]:.0f} p50={q[1]:.0f} p90={q[2]:.0f} p99={q[3]:.0f} max={q[4]:.0f}m",
+        verbose=verbose,
     )

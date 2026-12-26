@@ -1,3 +1,17 @@
+# 2026-12-26-005
+
+The newest iteration is the best so far. However, we are still facing two issues:
+1. Some river channels are still "straight" over extended stretches
+2. While the map now looks far better, we still lack the fine "crumpled" structure we see in natural mountains. What we do see is the improvements are still clustered on the traces left by the spines.
+
+Questions:
+1. Is the fix to the rivers in updating the make_ocean_floor so that it contains more high-frequency nmoise + introducing small perturbations into the surface whenever a basin is filled in?
+2. Should we start moving towards a position where we update our spine generator to create that crumpled structure?
+
+Please revise notebook together with diagnostic outputs and feed back on the two questions.
+
+
+
 # 2026-12-26-004
 Antigrav
 

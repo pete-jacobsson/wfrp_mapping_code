@@ -999,3 +999,91 @@ def visualize_mountain_spines(
     ax.set_ylabel("Northing")
     figure.tight_layout()
     plt.show()
+
+
+def make_topo_diagnostic(
+    topography_raster_path: str | Path,
+    geology_raster_path: str | Path,
+    print_summary: bool = True,
+) -> dict[str, dict[str, float | int]]:
+    """
+    Compute elevation percentiles and surface rock counts for a simulation output.
+
+    Reads the single-band topography GeoTIFF and multi-band 3D `uint8` geology
+    GeoTIFF, prints concise `[summary:topo]` and `[summary:surface_rock]` lines
+    when `print_summary=True`, and returns the diagnostic dictionary.
+
+    ARGS:
+        topography_raster_path (str | Path): Path to the updated topography
+            GeoTIFF raster.
+        geology_raster_path (str | Path): Path to the corresponding 3D `uint8`
+            geology GeoTIFF raster.
+        print_summary (bool): Whether to print formatted summary lines.
+            Defaults to `True`.
+
+    RETURNS:
+        dict[str, dict[str, float | int]]: Dictionary with keys `"topography"`
+            (`min`, `p50`, `p75`, `p90`, `p95`, `p99`, `max` in meters) and
+            `"surface_rock"` (`air`, `sed`, `meta`, `volc`, `regolith` pixel
+            counts).
+
+    RAISES:
+        FileNotFoundError: If either raster path does not exist.
+        ValueError: If the topography raster contains no valid pixels.
+    """
+    topo_path = Path(topography_raster_path)
+    geo_path = Path(geology_raster_path)
+    if not topo_path.exists():
+        raise FileNotFoundError(f"Topography raster does not exist: {topo_path}")
+    if not geo_path.exists():
+        raise FileNotFoundError(f"Geology raster does not exist: {geo_path}")
+
+    with rasterio.open(topo_path) as dataset:
+        topo = np.asarray(dataset.read(1))
+        nodata = dataset.nodata
+        valid = topo[topo != nodata] if nodata is not None else topo.ravel()
+    if valid.size == 0:
+        raise ValueError("Topography raster contains no valid pixels")
+
+    q = np.percentile(valid, [0, 50, 75, 90, 95, 99, 100])
+    topo_stats: dict[str, float | int] = {
+        "min": float(q[0]),
+        "p50": float(q[1]),
+        "p75": float(q[2]),
+        "p90": float(q[3]),
+        "p95": float(q[4]),
+        "p99": float(q[5]),
+        "max": float(q[6]),
+    }
+
+    with rasterio.open(geo_path) as dataset:
+        volume = np.asarray(dataset.read())
+    nonzero = volume != 0
+    top_band = (volume.shape[0] - 1) - np.argmax(nonzero[::-1], axis=0)
+    rows, cols = np.indices(top_band.shape)
+    surface_rock = np.where(nonzero.any(axis=0), volume[top_band, rows, cols], 0)
+    rock_counts: dict[str, float | int] = {
+        "air": int(np.sum(surface_rock == 0)),
+        "sed": int(np.sum(surface_rock == 1)),
+        "meta": int(np.sum(surface_rock == 2)),
+        "volc": int(np.sum(surface_rock == 3)),
+        "regolith": int(np.sum(surface_rock == 4)),
+    }
+
+    if print_summary:
+        print(
+            f"[summary:topo] min={topo_stats['min']:.0f} "
+            f"p50={topo_stats['p50']:.0f} p75={topo_stats['p75']:.0f} "
+            f"p90={topo_stats['p90']:.0f} p95={topo_stats['p95']:.0f} "
+            f"p99={topo_stats['p99']:.0f} max={topo_stats['max']:.0f} m"
+        )
+        print(
+            f"[summary:surface_rock] air={rock_counts['air']} "
+            f"sed={rock_counts['sed']} meta={rock_counts['meta']} "
+            f"volc={rock_counts['volc']} regolith={rock_counts['regolith']}"
+        )
+
+    return {
+        "topography": topo_stats,
+        "surface_rock": rock_counts,
+    }
