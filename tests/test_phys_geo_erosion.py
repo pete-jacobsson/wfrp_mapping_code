@@ -14,13 +14,18 @@ from wfrp_mapping_code.phys_geo_sim_functions import (
     _ROCK_REGOLITH,
     _ROCK_SEDIMENTARY,
     _ROCK_VOLCANIC,
+    _apply_fluvial_erosion_step,
     _build_spatial_k_multiplier,
     _compress_regolith,
+    _compute_gridded_flow_accumulation,
+    _continental_swell_m,
     _make_erosion_step,
     _orographic_advection_kernel,
+    _polynomial_smooth_max,
     _sample_wind_azimuth,
     _set_erosion_climate,
     _surface_from_geology_volume,
+    _tile_coordinate_grid,
     _write_float32_raster,
     _write_geology_volume,
     run_erosion_epoch,
@@ -103,10 +108,11 @@ def test_set_erosion_climate_windward_and_ocean_recharge() -> None:
 def _incision_for_rock(rock: int) -> float:
     volume = _plane_volume(rock)
     surface = _surface_from_geology_volume(volume, Z_RES)
-    # West-to-east downhill plane so interior cells have a receiver.
+    # West-to-east downhill plane draining to an explicit eastern ocean edge.
     cols = np.arange(WIDTH, dtype=np.float32)
     surface = surface - cols[None, :] * np.float32(8.0)
     sink = np.zeros((HEIGHT, WIDTH), dtype=np.bool_)
+    sink[:, -1] = True
     precip = np.ones((HEIGHT, WIDTH), dtype=np.float32)
     _updated, eroded, _flow = _make_erosion_step(
         volume,
@@ -144,6 +150,7 @@ def test_make_erosion_step_rock_resistance_and_precip_weight() -> None:
     cols = np.arange(WIDTH, dtype=np.float32)
     surface = surface - cols[None, :] * np.float32(8.0)
     sink = np.zeros((HEIGHT, WIDTH), dtype=np.bool_)
+    sink[:, -1] = True
     low = np.full((HEIGHT, WIDTH), 0.5, dtype=np.float32)
     high = np.full((HEIGHT, WIDTH), 1.5, dtype=np.float32)
     _v1, eroded_low, _f1 = _make_erosion_step(
@@ -183,6 +190,7 @@ def test_make_erosion_step_deposit_regolith_false_parity() -> None:
     cols = np.arange(WIDTH, dtype=np.float32)
     surface = surface - cols[None, :] * np.float32(8.0)
     sink = np.zeros((HEIGHT, WIDTH), dtype=np.bool_)
+    sink[:, -1] = True
     precip = np.ones((HEIGHT, WIDTH), dtype=np.float32)
     before_regolith = int(np.count_nonzero(volume == _ROCK_REGOLITH))
     updated, eroded, _flow = _make_erosion_step(
@@ -228,6 +236,8 @@ def test_compress_regolith_burial_depth() -> None:
 def _epoch_volume() -> np.ndarray:
     volume = _plane_volume(_ROCK_SEDIMENTARY, top_k=60)
     volume[:50, :, :] = _ROCK_REGOLITH
+    # Explicit sea-level ocean column on the east edge (surface == 0 m).
+    volume[50:, :, -1] = 0
     return volume
 
 
@@ -280,7 +290,7 @@ def test_run_erosion_epoch_precip_override_and_zero_work(tmp_path: Path) -> None
     with rasterio.open(zero_geo) as dataset:
         compacted = np.asarray(dataset.read(), dtype=np.uint8)
     assert np.all(compacted[0, :, :] == _ROCK_SEDIMENTARY)
-    assert np.all(compacted[49, :, :] == _ROCK_SEDIMENTARY)
+    assert np.all(compacted[49, :, :-1] == _ROCK_SEDIMENTARY)
 
     idle_geo = tmp_path / "idle_geo.tif"
     run_erosion_epoch(
@@ -351,6 +361,7 @@ def test_spatial_k_heterogeneity_bounds_and_differential_incision() -> None:
     cols = np.arange(WIDTH, dtype=np.float32)
     surface = surface - cols[None, :] * np.float32(8.0)
     sink = np.zeros((HEIGHT, WIDTH), dtype=np.bool_)
+    sink[:, -1] = True
     precip = np.ones((HEIGHT, WIDTH), dtype=np.float32)
     k_mult = np.ones((HEIGHT, WIDTH), dtype=np.float32)
     k_mult[: HEIGHT // 2, :] = 0.65
@@ -372,3 +383,134 @@ def test_spatial_k_heterogeneity_bounds_and_differential_incision() -> None:
     hard_drop = float(np.mean(surface[2 : HEIGHT // 2 - 1, 2:-2] - eroded[2 : HEIGHT // 2 - 1, 2:-2]))
     soft_drop = float(np.mean(surface[HEIGHT // 2 + 1 : -2, 2:-2] - eroded[HEIGHT // 2 + 1 : -2, 2:-2]))
     assert soft_drop > hard_drop
+
+
+def test_flow_accumulation_zero_cycles_and_area_conservation() -> None:
+    h, w = 48, 48
+    cell_m = float(XY_RES)
+    grid_x, grid_y = _tile_coordinate_grid(
+        0.0,
+        float(h * XY_RES),
+        cell_m,
+        0,
+        h,
+        0,
+        w,
+    )
+    # Textured flat plain with many shallow depressions plus a flat plateau
+    # adjacent to pits, draining solely to the western ocean edge.
+    swell = _continental_swell_m(grid_x, grid_y, seed=77)
+    surface = (np.float32(120.0) + swell).astype(np.float32)
+    surface[10:18, 10:18] = np.float32(115.0)
+    sink_mask = np.zeros((h, w), dtype=np.bool_)
+    sink_mask[:, 0] = True
+    surface[sink_mask] = np.float32(0.0)
+
+    (
+        receiver_idx,
+        _receiver_dist,
+        _stack_order,
+        flow_acc_m2,
+        eff_sinks,
+        _basin_spill,
+    ) = _compute_gridded_flow_accumulation(
+        surface,
+        sink_mask,
+        cell_m,
+        endorheic_min_area_km2=15_000.0,
+        endorheic_min_depth_m=120.0,
+        n_workers=1,
+    )
+    recv_flat = receiver_idx.reshape(-1)
+    n_cells = h * w
+    # Every cell must terminate at a sink (-1) with zero cycles.
+    state = np.zeros(n_cells, dtype=np.uint8)  # 0=unvisited, 1=visiting, 2=ok
+    for start in range(n_cells):
+        if state[start] == 2:
+            continue
+        path: list[int] = []
+        cur = start
+        while cur >= 0 and state[cur] == 0:
+            state[cur] = 1
+            path.append(cur)
+            cur = int(recv_flat[cur])
+        assert cur < 0 or state[cur] == 2, "Cycle detected in D8 drainage graph"
+        for node in path:
+            state[node] = 2
+
+    total_area = float(n_cells) * (cell_m ** 2)
+    sink_area = float(np.sum(flow_acc_m2[eff_sinks]))
+    assert sink_area == pytest.approx(total_area, rel=1.0e-5)
+
+
+def test_flow_accumulation_ocean_only_sinks_and_immutability() -> None:
+    h, w = 20, 20
+    cols = np.arange(w, dtype=np.float32)
+    surface = np.broadcast_to(
+        (np.float32(200.0) + cols[None, :] * np.float32(5.0)).astype(np.float32),
+        (h, w),
+    ).copy()
+    sink_mask = np.zeros((h, w), dtype=np.bool_)
+    sink_mask[:, 0] = True
+    surface[sink_mask] = np.float32(0.0)
+    sink_before = sink_mask.copy()
+
+    (
+        receiver_idx,
+        _receiver_dist,
+        _stack_order,
+        _flow_acc,
+        eff_sinks,
+        _basin_spill,
+    ) = _compute_gridded_flow_accumulation(
+        surface,
+        sink_mask,
+        float(XY_RES),
+        n_workers=1,
+    )
+    # Caller's sink_mask must never be mutated in-place.
+    np.testing.assert_array_equal(sink_mask, sink_before)
+    # Non-ocean outer borders (top, bottom, right) must NOT be sinks.
+    assert not bool(np.any(eff_sinks[0, 1:]))
+    assert not bool(np.any(eff_sinks[-1, 1:]))
+    assert not bool(np.any(eff_sinks[:, -1]))
+    assert bool(np.all(receiver_idx[:, -1] >= 0))
+    assert bool(np.all(receiver_idx[0, 1:] >= 0))
+    assert bool(np.all(receiver_idx[-1, 1:] >= 0))
+
+    # Empty sink_mask must fail explicitly instead of silently adding borders.
+    with pytest.raises(ValueError, match="sink_mask"):
+        _compute_gridded_flow_accumulation(
+            surface,
+            np.zeros((h, w), dtype=np.bool_),
+            float(XY_RES),
+            n_workers=1,
+        )
+
+    # Fluvial step must not snap inland outer borders to 0 m.
+    volume = np.zeros((N_Z, h, w), dtype=np.uint8)
+    volume[:54, :, :] = _ROCK_SEDIMENTARY
+    volume[50:, :, 0] = 0
+    _vol_out, surf_out, _fa = _apply_fluvial_erosion_step(
+        volume,
+        surface.copy(),
+        sink_mask,
+        XY_RES,
+        Z_RES,
+        dt_step=0.1,
+        hillslope_diffusivity_m2=1.0e6,
+        n_workers=1,
+    )
+    np.testing.assert_array_equal(sink_mask, sink_before)
+    assert float(np.min(surf_out[:, -1])) > 100.0
+    assert float(np.min(surf_out[0, 1:])) > 50.0
+    assert float(np.min(surf_out[-1, 1:])) > 50.0
+
+
+def test_polynomial_smooth_max_zero_floor() -> None:
+    assert float(_polynomial_smooth_max(0.0, 0.0, 150.0)) == 0.0
+    assert float(_polynomial_smooth_max(0.0, 25.0, 150.0)) == 25.0
+    assert float(_polynomial_smooth_max(25.0, 0.0, 150.0)) == 25.0
+    blended = float(_polynomial_smooth_max(100.0, 100.0, 150.0))
+    assert blended > 100.0
+    assert blended == pytest.approx(125.0)

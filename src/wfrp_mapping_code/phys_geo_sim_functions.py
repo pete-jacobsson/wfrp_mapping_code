@@ -4458,8 +4458,15 @@ def _smoothstep_tail(value: float, start: float, end: float) -> float:
 
 @njit()
 def _polynomial_smooth_max(a: float, b: float, k: float) -> float:
-    h = max(k - abs(a - b), 0.0) / k
-    return max(a, b) + h * h * k * 0.25
+    if a <= 0.0:
+        return b
+    if b <= 0.0:
+        return a
+    k_eff = min(k, min(a, b))
+    if k_eff <= 0.0:
+        return max(a, b)
+    h = max(k_eff - abs(a - b), 0.0) / k_eff
+    return max(a, b) + h * h * k_eff * 0.25
 
 
 @njit()
@@ -6785,6 +6792,7 @@ def _basin_reflood_kernel(
     drow: NDArray[np.int32],
     dcol: NDArray[np.int32],
     flood_dir: NDArray[np.int32],
+    z_work_flat: NDArray[np.float32],
     heap_elev: NDArray[np.float32],
     heap_idx: NDArray[np.int32],
 ) -> None:
@@ -6793,6 +6801,7 @@ def _basin_reflood_kernel(
     size = 0
     closed[pit_idx] = 1
     flood_dir[pit_idx] = -1
+    z_work_flat[pit_idx] = surface_flat[pit_idx]
     size = _min_heap_push(
         heap_elev,
         heap_idx,
@@ -6802,6 +6811,8 @@ def _basin_reflood_kernel(
     )
     while size > 0:
         size, flood_elev, cell = _min_heap_pop(heap_elev, heap_idx, size)
+        parent_z = float(z_work_flat[cell])
+        step = max(1.0e-4, abs(parent_z) * 2.5e-7)
         row = cell // width
         col = cell - row * width
         for neigh in range(8):
@@ -6815,6 +6826,8 @@ def _basin_reflood_kernel(
             closed[n_idx] = 1
             neighbor_z = float(surface_flat[n_idx])
             filled = max(flood_elev, neighbor_z)
+            graded = max(filled, parent_z + step)
+            z_work_flat[n_idx] = np.float32(graded)
             flood_dir[n_idx] = cell
             size = _min_heap_push(
                 heap_elev,
@@ -7056,6 +7069,7 @@ def _grade_filled_pits_kernel(
     flood_order: NDArray[np.int32],
     labels: NDArray[np.int32],
     retained: NDArray[np.uint8],
+    sink_flat: NDArray[np.bool_],
     flood_dir: NDArray[np.int32],
     z_fill: NDArray[np.float32],
     z_work_flat: NDArray[np.float32],
@@ -7063,13 +7077,17 @@ def _grade_filled_pits_kernel(
     n_cells = flood_order.shape[0]
     for order_i in range(n_cells):
         idx = int(flood_order[order_i])
+        if sink_flat[idx]:
+            continue
         label = int(labels[idx])
-        if label < 0 or retained[label] == 1:
+        if label >= 0 and retained[label] == 1:
             continue
         parent = int(flood_dir[idx])
         filled = float(z_fill[idx])
         if parent >= 0:
-            graded = float(z_work_flat[parent]) + 1.0e-4
+            parent_z = float(z_work_flat[parent])
+            step = max(1.0e-4, abs(parent_z) * 2.5e-7)
+            graded = parent_z + step
             filled = max(filled, graded)
         z_work_flat[idx] = np.float32(filled)
 
@@ -7084,32 +7102,36 @@ def _reroute_filled_pits_kernel(
     drow: NDArray[np.int32],
     dcol: NDArray[np.int32],
     flood_dir: NDArray[np.int32],
-    flood_order: NDArray[np.int32],
+    orig_flood_order: NDArray[np.int32],
     heap_elev: NDArray[np.float32],
     heap_idx: NDArray[np.int32],
 ) -> None:
-    n_cells = height * width
-    order_count = 0
-    counts = np.zeros(max(n_labels, 1), dtype=np.int32)
-    for idx in range(n_cells):
-        label = int(labels[idx])
-        keep_open = label < 0
-        if label >= 0 and retained[label] == 1:
-            keep_open = True
-        if keep_open:
-            flood_order[order_count] = idx
-            order_count += 1
-        elif label >= 0:
-            counts[label] += 1
     if n_labels <= 0:
         return
+    n_cells = height * width
+    # Compute Priority-Flood pop rank so we can distinguish true spill outlets
+    # (whose parent was popped strictly before the basin's first entry) from
+    # interior islands sticking above a depression (popped after the basin).
+    rank = np.empty(n_cells, dtype=np.int32)
+    for r_i in range(n_cells):
+        rank[int(orig_flood_order[r_i])] = r_i
+    counts = np.zeros(n_labels, dtype=np.int32)
+    min_rank = np.full(n_labels, n_cells, dtype=np.int32)
+    for idx in range(n_cells):
+        label = int(labels[idx])
+        if label >= 0 and retained[label] == 0:
+            counts[label] += 1
+            if int(rank[idx]) < int(min_rank[label]):
+                min_rank[label] = rank[idx]
     offsets = np.zeros(n_labels + 1, dtype=np.int32)
     running = 0
     for lbl in range(n_labels):
         offsets[lbl] = running
         running += int(counts[lbl])
     offsets[n_labels] = running
-    pit_cells = np.empty(max(running, 1), dtype=np.int32)
+    if running == 0:
+        return
+    pit_cells = np.empty(running, dtype=np.int32)
     cursor = offsets[:-1].copy()
     for idx in range(n_cells):
         label = int(labels[idx])
@@ -7124,25 +7146,18 @@ def _reroute_filled_pits_kernel(
         size = 0
         start = int(offsets[basin_label])
         stop = int(offsets[basin_label + 1])
+        entry_rank = int(min_rank[basin_label])
+        # Seed strictly from true spill-outlet cells whose parent was popped
+        # strictly before this basin (guarantees parent never loops back
+        # through an interior island into basin_label).
         for pit_i in range(start, stop):
             idx = int(pit_cells[pit_i])
-            row = idx // width
-            col = idx - row * width
-            best_out = -1
-            for neigh in range(8):
-                n_row = row + int(drow[neigh])
-                n_col = col + int(dcol[neigh])
-                if n_row < 0 or n_row >= height or n_col < 0 or n_col >= width:
-                    continue
-                n_idx = n_row * width + n_col
-                if int(labels[n_idx]) == basin_label:
-                    continue
-                if best_out < 0 or n_idx < best_out:
-                    best_out = n_idx
-            if best_out < 0:
+            parent = int(flood_dir[idx])
+            if parent < 0 or int(rank[parent]) >= entry_rank:
                 continue
             closed[idx] = 1
-            flood_dir[idx] = best_out
+            row = idx // width
+            col = idx - row * width
             priority = _FLOOD_PERTURB_M * _njit_hash01(
                 row,
                 col,
@@ -7155,8 +7170,6 @@ def _reroute_filled_pits_kernel(
                 priority,
                 idx,
             )
-            flood_order[order_count] = idx
-            order_count += 1
         while size > 0:
             size, _priority, cell = _min_heap_pop(heap_elev, heap_idx, size)
             row = cell // width
@@ -7183,8 +7196,6 @@ def _reroute_filled_pits_kernel(
                     priority,
                     n_idx,
                 )
-                flood_order[order_count] = n_idx
-                order_count += 1
 
 
 def _compute_gridded_flow_accumulation(
@@ -7209,8 +7220,10 @@ def _compute_gridded_flow_accumulation(
     zero external dependencies beyond NumPy/Numba) tailored for Braun & Willett
     (2013) O(N) unconditionally stable implicit stream-power erosion on both
     5 km dev (~1M px) and 500 m production (~100M px) grids:
-        1. **Fixed base-level sinks:** Marks `sink_mask` (rasterized Ocean
-           polygon `z <= 0 m`) plus outer raster borders as open-drainage sinks.
+        1. **Fixed base-level sinks:** Uses `sink_mask` (rasterized Ocean
+           polygon `z <= 0 m`) as the sole open-drainage sink set; outer raster
+           borders act as closed no-outflow edges so inland rivers route to the
+           Ocean (or retained endorheic basins) rather than exiting map borders.
         2. **Thresholded Barnes Priority-Flood (flat Numba min-heap):**
            Identifies closed depressions in `O(N log N)` using contiguous
            `int32`/`float32` heap arrays (zero Python objects; ~20 B/px RAM):
@@ -7236,7 +7249,8 @@ def _compute_gridded_flow_accumulation(
         surface_m (NDArray[np.float32]): Continuous 2D surface elevation grid
             in meters of shape `(height, width)`.
         sink_mask (NDArray[np.bool_]): Boolean 2D mask (`True` = fixed
-            base-level sink such as ocean pixels and raster edges).
+            base-level sink such as ocean pixels; must contain at least one
+            `True` cell; never mutated in-place).
         cell_size_m (float): Horizontal pixel spacing in meters (`> 0`).
         endorheic_min_area_km2 (float): Minimum closed-basin catchment area in
             square kilometers to retain as an internal endorheic sink. Defaults
@@ -7260,15 +7274,16 @@ def _compute_gridded_flow_accumulation(
               flow/sediment accumulation).
             - `flow_acc_m2` (`float32`, `(height, width)`): Upstream
               contributing drainage area in `m^2`.
-            - `effective_sink_mask` (`bool`, `(height, width)`): Fixed
-              ocean/border sinks plus retained large endorheic basin floors.
+            - `effective_sink_mask` (`bool`, `(height, width)`): Fixed ocean
+              sinks plus retained large endorheic basin floors.
             - `basin_spill_m` (`float32`, `(height, width)`): Spill elevation
               in meters for cells inside retained endorheic basins (`NaN`
               elsewhere), used to cap basin sediment fill.
     """
     ## 1. Validate surface_m (2D float32), sink_mask shape match, cell_size_m > 0, n_workers >= 1;
     ##    configure numba threads via _configure_numba(n_workers)
-    ## 2. Build fixed_sinks = sink_mask | border_mask (outer 1-px rim)
+    ## 2. Copy fixed_sinks = np.array(sink_mask, dtype=np.bool_, copy=True) (Ocean-only sinks;
+    ##    no border pinning; validate np.any(fixed_sinks))
     ## 3. Run flat-array Numba Barnes Priority-Flood (@njit, zero Python heap/dicts):
     ##      - Maintain contiguous binary min-heap (heap_elev: float32[N], heap_idx: int32[N])
     ##        and flood_dir: int32[N] (recording the flat index of the neighbor that popped/flooded
@@ -7312,11 +7327,9 @@ def _compute_gridded_flow_accumulation(
     height, width = surface_m.shape
     n_cells = height * width
     surface = np.ascontiguousarray(surface_m, dtype=np.float32)
-    fixed_sinks = np.ascontiguousarray(sink_mask, dtype=np.bool_)
-    fixed_sinks[0, :] = True
-    fixed_sinks[-1, :] = True
-    fixed_sinks[:, 0] = True
-    fixed_sinks[:, -1] = True
+    fixed_sinks = np.array(sink_mask, dtype=np.bool_, copy=True)
+    if not bool(np.any(fixed_sinks)):
+        raise ValueError("sink_mask must contain at least one fixed sink")
 
     surface_flat = surface.reshape(-1)
     sink_flat = fixed_sinks.reshape(-1)
@@ -7353,6 +7366,7 @@ def _compute_gridded_flow_accumulation(
     effective_sink_mask = fixed_sinks.copy()
     basin_spill_m = np.full((height, width), np.nan, dtype=np.float32)
     z_work = surface.copy()
+    z_work_flat = z_work.reshape(-1)
     retained = np.zeros(max(n_labels, 1), dtype=np.uint8)
     cell_area_km2 = (cell_size_m * cell_size_m) / 1.0e6
     if n_labels > 0:
@@ -7384,11 +7398,12 @@ def _compute_gridded_flow_accumulation(
                 _D8_DROW,
                 _D8_DCOL,
                 flood_dir,
+                z_work_flat,
                 heap_elev,
                 heap_idx,
             )
 
-    z_work_flat = z_work.reshape(-1)
+    level_offsets = np.empty(n_cells + 1, dtype=np.int32)
     if n_labels > 0:
         _reroute_filled_pits_kernel(
             labels,
@@ -7403,10 +7418,16 @@ def _compute_gridded_flow_accumulation(
             heap_elev,
             heap_idx,
         )
+        _build_stack_order_kernel(
+            flood_dir,
+            flood_order,
+            level_offsets,
+        )
     _grade_filled_pits_kernel(
         flood_order,
         labels,
         retained,
+        effective_sink_mask.reshape(-1),
         flood_dir,
         z_fill,
         z_work_flat,
@@ -7425,7 +7446,6 @@ def _compute_gridded_flow_accumulation(
         receiver_dist_m,
     )
     stack_order = np.empty(n_cells, dtype=np.int32)
-    level_offsets = np.empty(n_cells + 1, dtype=np.int32)
     _build_stack_order_kernel(
         receiver_idx.reshape(-1),
         stack_order,
@@ -7880,10 +7900,6 @@ def _apply_fluvial_erosion_step(
         n_sub = max(1, math.ceil(stability_num / 0.2))
         coeff = stability_num / float(n_sub)
         diffusion_sinks = sinks.copy()
-        diffusion_sinks[0, :] = True
-        diffusion_sinks[-1, :] = True
-        diffusion_sinks[:, 0] = True
-        diffusion_sinks[:, -1] = True
         z_buf_a = z_new.copy()
         z_buf_b = np.empty_like(z_buf_a)
         for _sub in range(n_sub):
@@ -9539,11 +9555,17 @@ def _apply_topography_fluvial_dissection(
     )
     if nodata_mask is not None:
         sink_crop = sink_crop | nodata_mask[r0:r1, c0:c1]
-    sink_crop[0, :] = True
-    sink_crop[-1, :] = True
-    sink_crop[:, 0] = True
-    sink_crop[:, -1] = True
+    if r0 > 0:
+        sink_crop[0, :] = True
+    if r1 < height:
+        sink_crop[-1, :] = True
+    if c0 > 0:
+        sink_crop[:, 0] = True
+    if c1 < width:
+        sink_crop[:, -1] = True
     sink_crop = np.ascontiguousarray(sink_crop, dtype=np.bool_)
+    if not bool(np.any(sink_crop)):
+        return combined_m
 
     dt_step = 1.0 / float(fluvial_erosion_steps)
     crop_h, crop_w = z_crop.shape
@@ -12634,8 +12656,8 @@ def _make_erosion_step(
         surface_m (NDArray[np.float32]): 2D `(height, width)` continuous
             surface elevation in meters.
         sink_mask (NDArray[np.bool_]): 2D `(height, width)` fixed base-level
-            ocean sink mask (outer 1-cell border is pinned internally during
-            flow accumulation and diffusion).
+            ocean sink mask (sole fixed drainage and diffusion sink; inland
+            outer raster borders evolve freely under zero-flux boundaries).
         precip_factor (NDArray[np.float32]): 2D `(height, width)` positive
             climate precipitation multiplier from `_set_erosion_climate`.
         geology_xy_resolution (int): Horizontal cell size in meters (`> 0`).
@@ -12701,8 +12723,8 @@ def _make_erosion_step(
     ##        effective_sink_mask.reshape(-1), k_lut, dt_step, erosion_m, erosion_n
     ##    ).
     ## 6. Run substepped tiled hillslope diffusion via extant _diffusion_sweep_kernel
-    ##    (build diffusion_sinks = sink_mask.copy() with 1-cell outer border set True,
-    ##    matching _apply_fluvial_erosion_step; stability_num = hillslope_diffusivity_m2 * dt_step / dx^2 <= 0.2 per substep).
+    ##    (pins only sink_mask; inland outer borders evolve under zero-flux Neumann edges;
+    ##    stability_num = hillslope_diffusivity_m2 * dt_step / dx^2 <= 0.2 per substep).
     ## 7. Record z_pre_dep = z_diffused.copy(); if deposit_regolith is True, route eroded sediment
     ##    and deposit into low-slope valleys & retained endorheic basins via extant
     ##    _sediment_route_kernel -> z_final (if deposit_regolith is False, skip sediment routing
@@ -12832,10 +12854,6 @@ def _make_erosion_step(
         n_sub = max(1, math.ceil(stability_num / 0.2))
         coeff = stability_num / float(n_sub)
         diffusion_sinks = sinks.copy()
-        diffusion_sinks[0, :] = True
-        diffusion_sinks[-1, :] = True
-        diffusion_sinks[:, 0] = True
-        diffusion_sinks[:, -1] = True
         z_buf_a = z_new.copy()
         z_buf_b = np.empty_like(z_buf_a)
         for _sub in range(n_sub):
@@ -13357,9 +13375,9 @@ def run_erosion_epoch(
     ##            )  # selects Type == "ocean"; does NOT add 1-cell outer border
     ##      - Else:
     ##          * sink_mask = surface_m <= np.float32(0.0)
-    ##      - Note: 1-cell outer border is NOT added to sink_mask (so inland map edges do not
-    ##        recharge ocean moisture in _orographic_advection_kernel); flow accumulation and
-    ##        diffusion pin the 1-cell border internally.
+    ##      - Note: 1-cell outer border is NOT added to sink_mask (Ocean is the sole fixed sink;
+    ##        inland outer map borders act as closed no-outflow boundaries for flow, diffusion,
+    ##        and climate moisture).
     ## 5. Resolve per-rock erodibility LUT (merge _DEFAULT_EROSION_EPOCH_K with erosion_k_by_rock)
     ##    and optional static external precip_override:
     ##      - If precip_raster_path is not None:
@@ -13818,27 +13836,30 @@ def _build_ice_flow_field(
     margin_spread_weight: float,
     topo_steer_weight: float,
     seed: int,
+    n_domes: int = 3,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
     """
     Build a smooth 2D unit ice-flow vector field `(vx, vy)` inside the cropped ice sheet.
 
-    Blends three directional components in world `(East +x, North +y)` space:
+    Blends four directional components in world `(East +x, North +y)` space:
         1. **User general advance direction (`advance_deg`):** Compass bearing
            ice advances *toward* (`0°/360°=N`, `90°=E`, `180°=S`, `270°=W`),
            giving `adv_x = sin(radians(advance_deg))`,
            `adv_y = cos(radians(advance_deg))`.
-        2. **Radial margin-outward spreading:** Negative central-difference
-           gradient of `dist_in_m` (accounting for north-up row indexing:
-           `d_dy = -(dist[r+1, c] - dist[r-1, c]) / (2 * dx)`), weighted near
-           the ice margin by `margin_w = _inverted_smoothstep(0.35, 0.0, d_norm)`
-           so lobes fan perpendicular to the snout.
-        3. **Topographic steering + gentle Perlin deflection:** Downhill unit
+        2. **Automatic multi-dome radial flow (`n_domes`):** Deterministically
+           places `n_domes` interior dome centers across the upstream ice
+           divide (`d_norm >= 0.48`), constructs a smooth LogSumExp Gaussian
+           ice-surface potential `H(x, y)`, and blends its outward downhill
+           gradient `(-dH/dx, -dH/dy)` so lobes fan radially from multiple
+           accumulation centers and converge along interlobate seams.
+        3. **Radial margin-outward spreading:** Negative central-difference
+           gradient of `dist_in_m` (north-up row indexing), weighted near the
+           ice margin by `margin_w = _inverted_smoothstep(0.35, 0.0, d_norm)`.
+        4. **Topographic steering + gentle Perlin deflection:** Downhill unit
            gradient of lightly smoothed `surf_crop` (4 sweeps of 5-point
-           smoothing with `mode="edge"` replicate padding at crop borders) gated
-           by `min(1.0, slope / 0.03)` so ice streams funnel down pre-existing
-           valleys and deflect around tall massifs, followed by a signed `±15°`
-           low-frequency Perlin angular rotation
-           `angle_deg = (2.0 * p - 1.0) * 15.0`.
+           smoothing with `mode="edge"` replicate padding) gated by
+           `min(1.0, slope / 0.03)`, followed by a signed `±15°` low-frequency
+           Perlin angular rotation.
 
     ARGS:
         surf_crop (NDArray[np.float32]): Cropped 2D `(h, w)` surface elevation
@@ -13855,8 +13876,10 @@ def _build_ice_flow_field(
         margin_spread_weight (float): Weight (`>= 0.0`) of outward margin-normal
             spreading near the snout.
         topo_steer_weight (float): Weight (`>= 0.0`) of downhill valley steering.
-        seed (int): Deterministic RNG seed for low-frequency angular Perlin
+        seed (int): Deterministic RNG seed for dome jitter and angular Perlin
             deflection.
+        n_domes (int): Number of interior ice-sheet accumulation domes (`>= 1`)
+            driving radial multi-lobe flow fanning. Defaults to `3`.
 
     RETURNS:
         tuple[NDArray[np.float32], NDArray[np.float32]]: Unit-length `(vx, vy)`
@@ -13896,6 +13919,8 @@ def _build_ice_flow_field(
         raise ValueError("advance_deg must be finite")
     if margin_spread_weight < 0.0 or topo_steer_weight < 0.0:
         raise ValueError("ice-flow weights must be >= 0.0")
+    if n_domes < 1:
+        raise ValueError("n_domes must be >= 1")
 
     adv_x = math.sin(math.radians(advance_deg))
     adv_y = math.cos(math.radians(advance_deg))
@@ -13903,6 +13928,92 @@ def _build_ice_flow_field(
     d_norm = (dist_in_m / np.float32(dist_scale)).astype(np.float32)
     margin_w = _inverted_smoothstep(0.35, 0.0, d_norm)
     margin_w = np.where(inside_mask, margin_w, np.float32(0.0)).astype(np.float32)
+
+    # Multi-dome radial flow potential along the upstream interior ice divide.
+    dome_x = np.zeros(shape, dtype=np.float32)
+    dome_y = np.zeros(shape, dtype=np.float32)
+    if bool(np.any(inside_mask)):
+        rng_domes = np.random.default_rng(seed + 71)
+        gx_f = np.asarray(grid_x, dtype=np.float32)
+        gy_f = np.asarray(grid_y, dtype=np.float32)
+        deep_mask = inside_mask & (d_norm >= np.float32(0.48))
+        cand_mask = deep_mask if bool(np.any(deep_mask)) else inside_mask
+        cand_x = gx_f[cand_mask]
+        cand_y = gy_f[cand_mask]
+        # Cross-advance and along-advance coordinates of interior candidates
+        s_cross = (-cand_x * np.float32(adv_y) + cand_y * np.float32(adv_x)).astype(
+            np.float32
+        )
+        s_along = (cand_x * np.float32(adv_x) + cand_y * np.float32(adv_y)).astype(
+            np.float32
+        )
+        cross_min = float(np.min(s_cross))
+        cross_max = float(np.max(s_cross))
+        cross_span = max(cross_max - cross_min, float(cell_size_m))
+        sigma_base = max(
+            0.42 * cross_span / float(n_domes),
+            3.0 * float(cell_size_m),
+        )
+        # Smooth-max (LogSumExp) of Gaussian ice domes -> radial flow + interlobate seams
+        tau = np.float32(0.18)
+        dome_pot = np.full(shape, np.float32(-1.0e9), dtype=np.float32)
+        dome_stack: list[NDArray[np.float32]] = []
+        for idx in range(n_domes):
+            frac = (float(idx) + 0.5) / float(n_domes)
+            jitter = float(rng_domes.uniform(-0.12, 0.12)) / float(n_domes)
+            target_cross = cross_min + np.clip(frac + jitter, 0.08, 0.92) * cross_span
+            # Prefer upstream accumulation half (smaller s_along = further up-flow)
+            slot_half = 0.55 * cross_span / float(n_domes)
+            in_slot = np.abs(s_cross - np.float32(target_cross)) <= np.float32(
+                max(slot_half, float(cell_size_m))
+            )
+            slot_idx = np.flatnonzero(in_slot)
+            if slot_idx.size == 0:
+                chosen = int(np.argmin(np.abs(s_cross - np.float32(target_cross))))
+            else:
+                # Pick upstream quantile (20–45%) inside slot for natural southward push
+                q_up = float(rng_domes.uniform(0.20, 0.45))
+                target_along = float(np.quantile(s_along[slot_idx], q_up))
+                slot_score = np.abs(
+                    s_along[slot_idx] - np.float32(target_along)
+                ) + np.float32(0.35) * np.abs(
+                    s_cross[slot_idx] - np.float32(target_cross)
+                )
+                chosen = int(slot_idx[int(np.argmin(slot_score))])
+            cx_k = np.float32(cand_x[chosen])
+            cy_k = np.float32(cand_y[chosen])
+            amp_k = np.float32(rng_domes.uniform(0.88, 1.12))
+            sig_k = np.float32(sigma_base * float(rng_domes.uniform(0.88, 1.15)))
+            dist2 = (gx_f - cx_k) ** 2 + (gy_f - cy_k) ** 2
+            h_k = (
+                amp_k * np.exp(-dist2 / (np.float32(2.0) * sig_k * sig_k))
+            ).astype(np.float32)
+            dome_stack.append(h_k)
+        max_h = np.maximum.reduce(dome_stack)
+        exp_sum = np.zeros(shape, dtype=np.float32)
+        for h_k in dome_stack:
+            exp_sum += np.exp((h_k - max_h) / tau).astype(np.float32)
+        dome_pot = (max_h + tau * np.log(np.maximum(exp_sum, np.float32(1.0e-12)))).astype(
+            np.float32
+        )
+        dh_dx = np.gradient(dome_pot, cell_size_m, axis=1)
+        dh_dy = -np.gradient(dome_pot, cell_size_m, axis=0)
+        dome_vx = (-dh_dx).astype(np.float32)
+        dome_vy = (-dh_dy).astype(np.float32)
+        dome_norm = np.hypot(dome_vx, dome_vy).astype(np.float32)
+        dome_ok = dome_norm > np.float32(1.0e-8)
+        dome_x = np.divide(
+            dome_vx,
+            dome_norm,
+            out=np.zeros_like(dome_vx),
+            where=dome_ok,
+        ).astype(np.float32)
+        dome_y = np.divide(
+            dome_vy,
+            dome_norm,
+            out=np.zeros_like(dome_vy),
+            where=dome_ok,
+        ).astype(np.float32)
 
     d_dx = np.gradient(dist_in_m, cell_size_m, axis=1)
     d_dy = -np.gradient(dist_in_m, cell_size_m, axis=0)
@@ -13958,12 +14069,14 @@ def _build_ice_flow_field(
     ).astype(np.float32)
 
     vx_raw = (
-        np.float32(adv_x)
+        np.float32(0.65 * adv_x)
+        + np.float32(0.85) * dome_x
         + np.float32(margin_spread_weight) * margin_w * out_x
         + np.float32(topo_steer_weight) * gate * steer_x
     ).astype(np.float32)
     vy_raw = (
-        np.float32(adv_y)
+        np.float32(0.65 * adv_y)
+        + np.float32(0.85) * dome_y
         + np.float32(margin_spread_weight) * margin_w * out_y
         + np.float32(topo_steer_weight) * gate * steer_y
     ).astype(np.float32)
@@ -14056,8 +14169,10 @@ def _eval_flow_aligned_noise(
     grid_y_f = np.asarray(grid_y, dtype=np.float32)
     vx_f = np.asarray(vx, dtype=np.float32)
     vy_f = np.asarray(vy, dtype=np.float32)
-    # Center coordinates and project onto mean flow axis + bounded local bend
-    # so spatially varying (vx, vy) curves hills smoothly without phase swirls.
+    # 4-orientation directional blend (0, 45, 90, 135 deg) weighted by local
+    # unit flow (vx, vy) using exact analytical partition-of-unity weights
+    # sum_k max(0, cos(2 * (theta - theta_k)))^2 == 1.0, allowing full 360-deg
+    # radial dome fanning without coordinate phase swirls.
     cx = np.float32(0.5 * (float(grid_x_f[0, 0]) + float(grid_x_f[-1, -1])))
     cy = np.float32(0.5 * (float(grid_y_f[0, 0]) + float(grid_y_f[-1, -1])))
     dx = grid_x_f - cx
@@ -14066,35 +14181,68 @@ def _eval_flow_aligned_noise(
         dx,
         dy,
         seed + 97,
-        frequency=3.2e-6,
-        warp_strength=145_000.0,
+        frequency=3.5e-6,
+        warp_strength=95_000.0,
         octaves=2,
     )
-    mx = float(np.mean(vx_f))
-    my = float(np.mean(vy_f))
-    mnorm = math.hypot(mx, my)
-    if mnorm > 1.0e-6:
-        vx_m = np.float32(mx / mnorm)
-        vy_m = np.float32(my / mnorm)
-    else:
-        vx_m = np.float32(0.0)
-        vy_m = np.float32(-1.0)
-    cross_dev = (vx_f * vy_m - vy_f * vx_m).astype(np.float32)
-    warp_scale = np.float32(0.75 / max(float(frequency), 1.0e-9))
-    s_along = wx * vx_m + wy * vy_m
-    s_across = -wx * vy_m + wy * vx_m + cross_dev * warp_scale
-    u = ((s_along / np.float32(anisotropy)) * np.float32(frequency)).astype(np.float32)
-    v = (s_across * np.float32(frequency)).astype(np.float32)
-    if mode == "perlin":
-        return perlin_noise_2d(u, v, seed)
-    if mode == "ridged":
-        return ridged_multifractal(u, v, seed, frequency=1.0, octaves=3)
-    clipped = np.clip(
-        worley_noise_2d(u, v, seed, distance_mode="f1"),
-        np.float32(0.0),
-        np.float32(1.0),
+    inv_aniso = np.float32(1.0 / float(anisotropy))
+    freq_f = np.float32(frequency)
+
+    def _eval_basis(u_arr: NDArray[np.float32], v_arr: NDArray[np.float32], s: int) -> NDArray[np.float32]:
+        if mode == "perlin":
+            return perlin_noise_2d(u_arr, v_arr, s)
+        if mode == "ridged":
+            return ridged_multifractal(u_arr, v_arr, s, frequency=1.0, octaves=3)
+        return np.asarray(
+            np.clip(
+                worley_noise_2d(u_arr, v_arr, s, distance_mode="f1"),
+                np.float32(0.0),
+                np.float32(1.0),
+            ),
+            dtype=np.float32,
+        )
+
+    if anisotropy <= 1.0001:
+        u0 = (wx * freq_f).astype(np.float32)
+        v0 = (wy * freq_f).astype(np.float32)
+        return _eval_basis(u0, v0, seed)
+
+    # Normalize flow defensively so dot products stay in [-1, 1]
+    fnorm = np.hypot(vx_f, vy_f).astype(np.float32)
+    fok = fnorm > np.float32(1.0e-6)
+    ux = np.divide(vx_f, fnorm, out=np.zeros_like(vx_f), where=fok).astype(np.float32)
+    uy = np.divide(vy_f, fnorm, out=np.full_like(vy_f, np.float32(-1.0)), where=fok).astype(np.float32)
+
+    basis_angles = (0.0, 0.25 * math.pi, 0.5 * math.pi, 0.75 * math.pi)
+    blended = np.zeros(shape, dtype=np.float32)
+    weight_sum = np.zeros(shape, dtype=np.float32)
+    for k_idx, theta_k in enumerate(basis_angles):
+        ck = np.float32(math.cos(theta_k))
+        sk = np.float32(math.sin(theta_k))
+        dot_k = (ux * ck + uy * sk).astype(np.float32)
+        cos_2d = np.float32(2.0) * dot_k * dot_k - np.float32(1.0)
+        w_k = np.maximum(np.float32(0.0), cos_2d)
+        w_k = (w_k * w_k).astype(np.float32)
+        if not bool(np.any(w_k > np.float32(1.0e-6))):
+            continue
+        s_along = (wx * ck + wy * sk).astype(np.float32)
+        s_across = (-wx * sk + wy * ck).astype(np.float32)
+        u_k = (s_along * inv_aniso * freq_f).astype(np.float32)
+        v_k = (s_across * freq_f).astype(np.float32)
+        b_k = _eval_basis(u_k, v_k, seed + k_idx * 101)
+        blended += w_k * b_k
+        weight_sum += w_k
+
+    out_arr = np.divide(
+        blended,
+        weight_sum,
+        out=np.zeros_like(blended),
+        where=weight_sum > np.float32(1.0e-6),
     )
-    return np.asarray(clipped, dtype=np.float32)
+    return np.asarray(
+        np.clip(out_arr, np.float32(0.0), np.float32(1.0)),
+        dtype=np.float32,
+    )
 
 
 def _warp_glacial_margin_distances(
@@ -14151,20 +14299,20 @@ def _warp_glacial_margin_distances(
     gx = np.asarray(grid_x, dtype=np.float32)
     gy = np.asarray(grid_y, dtype=np.float32)
     p_macro = perlin_noise_2d(
-        (gx * np.float32(5.5e-6)).astype(np.float32),
-        (gy * np.float32(5.5e-6)).astype(np.float32),
+        (gx * np.float32(4.2e-6)).astype(np.float32),
+        (gy * np.float32(4.2e-6)).astype(np.float32),
         seed + 51,
     )
     p_tongue = perlin_noise_2d(
-        (gx * np.float32(2.0e-5)).astype(np.float32),
-        (gy * np.float32(2.0e-5)).astype(np.float32),
+        (gx * np.float32(1.6e-5)).astype(np.float32),
+        (gy * np.float32(1.6e-5)).astype(np.float32),
         seed + 52,
     )
     warp_m = (
         np.float32(margin_warp_amplitude_m)
         * (
-            np.float32(0.72) * (np.float32(2.0) * p_macro - np.float32(1.0))
-            + np.float32(0.28) * (np.float32(2.0) * p_tongue - np.float32(1.0))
+            np.float32(0.78) * (np.float32(2.0) * p_macro - np.float32(1.0))
+            + np.float32(0.22) * (np.float32(2.0) * p_tongue - np.float32(1.0))
         )
     ).astype(np.float32)
     sdf_warped = (dist_in_m - dist_out_m + warp_m).astype(np.float32)
@@ -14572,13 +14720,37 @@ def _apply_drumlin_kettle_crop(
     ## 4. delta_mid = (drumlin_h - kettle_cut).astype(np.float32)
     ## 5. surf_crop += delta_mid; return delta_mid.
     d_norm_f = np.asarray(d_norm, dtype=np.float32)
+    gx_f = np.asarray(grid_x, dtype=np.float32)
+    gy_f = np.asarray(grid_y, dtype=np.float32)
     active_land = inside_mask & ~sink_crop
     land = active_land.astype(np.float32)
-    belt_w = (
-        _smoothstep(0.02, 0.16, d_norm_f)
+
+    # Patchy, inland drumlin swarms (flow-aligned) vs broader rolling hummocky till
+    till_belt = (
+        _smoothstep(0.02, 0.14, d_norm_f)
         * _inverted_smoothstep(0.62, 0.35, d_norm_f)
         * land
     ).astype(np.float32)
+    drumlin_zone = (
+        _smoothstep(0.14, 0.30, d_norm_f)
+        * _inverted_smoothstep(0.64, 0.38, d_norm_f)
+        * land
+    ).astype(np.float32)
+    swarm_p = perlin_noise_2d(
+        (gx_f * np.float32(3.2e-6)).astype(np.float32),
+        (gy_f * np.float32(3.2e-6)).astype(np.float32),
+        seed + 24,
+    )
+    swarm_w = (
+        drumlin_zone * _smoothstep(0.32, 0.68, swarm_p)
+    ).astype(np.float32)
+    # Weight of isotropic hummocky dead-ice drift (dominant near margin & between swarms)
+    hummock_frac = np.clip(
+        np.float32(1.0) - np.float32(0.80) * swarm_w,
+        np.float32(0.20),
+        np.float32(1.0),
+    ).astype(np.float32)
+
     swell_n = _eval_flow_aligned_noise(
         grid_x,
         grid_y,
@@ -14599,38 +14771,74 @@ def _apply_drumlin_kettle_crop(
         mode="perlin",
         seed=seed + 23,
     )
-    hill_n = (
+    flow_hill_n = (
         np.float32(0.62) * swell_n + np.float32(0.38) * drum_n
+    ).astype(np.float32)
+
+    hummock_lo = perlin_noise_2d(
+        (gx_f * np.float32(9.0e-6)).astype(np.float32),
+        (gy_f * np.float32(9.0e-6)).astype(np.float32),
+        seed + 25,
+    )
+    hummock_hi = perlin_noise_2d(
+        (gx_f * np.float32(2.2e-5)).astype(np.float32),
+        (gy_f * np.float32(2.2e-5)).astype(np.float32),
+        seed + 26,
+    )
+    hummock_n = (
+        np.float32(0.62) * hummock_lo + np.float32(0.38) * hummock_hi
+    ).astype(np.float32)
+
+    hill_n = (
+        (np.float32(1.0) - hummock_frac) * flow_hill_n
+        + hummock_frac * hummock_n
     ).astype(np.float32)
     drumlin_h = (
         np.float32(drumlin_height_m)
         * np.float32(intensity)
-        * belt_w
+        * till_belt
         * (
-            np.float32(0.04)
-            + np.float32(0.96) * np.power(hill_n, np.float32(1.6))
+            np.float32(0.05)
+            + np.float32(0.95) * np.power(hill_n, np.float32(1.55))
         )
     ).astype(np.float32)
     swale_cut = (
-        np.float32(0.28 * drumlin_height_m)
+        np.float32(0.26 * drumlin_height_m)
         * np.float32(intensity)
-        * belt_w
+        * till_belt
         * np.power(np.float32(1.0) - hill_n, np.float32(1.5))
     ).astype(np.float32)
-    kettle_f1 = _eval_flow_aligned_noise(
+    kettle_flow = _eval_flow_aligned_noise(
         grid_x,
         grid_y,
         vx,
         vy,
         frequency=1.8e-5,
-        anisotropy=max(4.0, drumlin_anisotropy),
+        anisotropy=max(3.5, drumlin_anisotropy * 0.85),
         mode="worley_f1",
         seed=seed + 22,
     )
+    kettle_iso = np.asarray(
+        np.clip(
+            worley_noise_2d(
+                (gx_f * np.float32(1.8e-5)).astype(np.float32),
+                (gy_f * np.float32(1.8e-5)).astype(np.float32),
+                seed + 27,
+                distance_mode="f1",
+            ),
+            np.float32(0.0),
+            np.float32(1.0),
+        ),
+        dtype=np.float32,
+    )
+    kettle_f1 = (
+        (np.float32(1.0) - hummock_frac) * kettle_flow
+        + hummock_frac * kettle_iso
+    ).astype(np.float32)
     kettle_cut = (
         np.float32(kettle_depth_m)
         * np.float32(intensity)
-        * belt_w
+        * till_belt
         * _inverted_smoothstep(0.32, 0.0, kettle_f1)
     ).astype(np.float32)
     surf_before = surf_crop.copy()
@@ -14774,8 +14982,8 @@ def _apply_moraine_outwash_crop(
             np.float32(1.0),
         ).astype(np.float32)
         soft_wave = (
-            np.float32(0.72)
-            + np.float32(0.28)
+            np.float32(0.55)
+            + np.float32(0.45)
             * (
                 np.float32(0.5)
                 * (
@@ -14786,14 +14994,21 @@ def _apply_moraine_outwash_crop(
                 )
             )
         ).astype(np.float32)
+        p_lobe = perlin_noise_2d(
+            (grid_x_f * np.float32(7.0e-6)).astype(np.float32),
+            (grid_y_f * np.float32(7.0e-6)).astype(np.float32),
+            seed + 32,
+        )
+        p_hummock = perlin_noise_2d(
+            (grid_x_f * np.float32(2.0e-5)).astype(np.float32),
+            (grid_y_f * np.float32(2.0e-5)).astype(np.float32),
+            seed + 34,
+        )
+        # Isotropic knob-and-kettle dead-ice relief + meltwater breach gaps (Urstromtal corridors)
         lobe_hills = (
-            np.float32(0.30)
-            + np.float32(0.70)
-            * perlin_noise_2d(
-                (grid_x_f * np.float32(8.0e-6)).astype(np.float32),
-                (grid_y_f * np.float32(8.0e-6)).astype(np.float32),
-                seed + 32,
-            )
+            np.float32(0.18)
+            + np.float32(0.52) * p_lobe
+            + np.float32(0.30) * p_hummock
         ).astype(np.float32)
         moraine_raw[active] = (
             np.float32(moraine_height_m)
@@ -14873,6 +15088,7 @@ def glacierize(
     ocean_mask_layer: str | None = None,
     ocean_mask_name: str = "Ocean",
     advance_deg: float = 180.0,
+    n_domes: int = 3,
     intensity: float = 1.0,
     margin_warp_amplitude_m: float = 110_000.0,
     margin_spread_weight: float = 0.85,
@@ -14979,6 +15195,9 @@ def glacierize(
         advance_deg (float): General compass bearing ice advances *toward* in
             `[0.0, 360.0]` (`0°/360°=N`, `90°=E`, `180°=S`, `270°=W`). Defaults
             to `180.0` (southward advance).
+        n_domes (int): Number of automatic interior ice-sheet accumulation
+            domes (`>= 1`) producing radially fanning lobes and interlobate
+            seams. Defaults to `3`.
         intensity (float): Positive magnitude multiplier (`>= 0.0`; `0.0`
             copies input unchanged) scaling scour depth, drumlin/kettle relief,
             moraine height, and outwash thickness. Defaults to `1.0`.
@@ -15156,6 +15375,8 @@ def glacierize(
         raise ValueError("intensity must be >= 0.0")
     if not math.isfinite(advance_deg) or advance_deg < 0.0 or advance_deg > 360.0:
         raise ValueError("advance_deg must be in [0.0, 360.0]")
+    if n_domes < 1:
+        raise ValueError("n_domes must be >= 1")
     if margin_warp_amplitude_m < 0.0:
         raise ValueError("margin_warp_amplitude_m must be >= 0.0")
     if planation_frac < 0.0 or planation_frac > 1.0:
@@ -15329,6 +15550,7 @@ def glacierize(
             margin_spread_weight=margin_spread_weight,
             topo_steer_weight=topo_steer_weight,
             seed=seed,
+            n_domes=n_domes,
         )
         scoured_vol_m3 = _apply_glacial_scour_crop(
             vol_crop,

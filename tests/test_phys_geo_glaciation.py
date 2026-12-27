@@ -657,3 +657,112 @@ def test_glacial_smoothing_preserves_volcanic_cones_over_sedimentary() -> None:
     volc_peak = _peak_after_smoothing(_ROCK_VOLCANIC)
     sed_peak = _peak_after_smoothing(_ROCK_SEDIMENTARY)
     assert volc_peak > sed_peak + 150.0
+
+
+def test_build_ice_flow_field_multi_dome_validation_and_fanning() -> None:
+    height, width = 24, 36
+    grid_x, grid_y = _tile_coordinate_grid(
+        0.0,
+        float(height * XY_RES),
+        CELL_M,
+        0,
+        height,
+        0,
+        width,
+    )
+    surf = np.full((height, width), 300.0, dtype=np.float32)
+    inside = np.zeros((height, width), dtype=np.bool_)
+    inside[2:22, 2:34] = True
+    rows, cols = np.indices((height, width))
+    dist_in = np.zeros((height, width), dtype=np.float32)
+    dist_in[inside] = (
+        np.minimum.reduce(
+            [
+                rows[inside] - 2,
+                21 - rows[inside],
+                cols[inside] - 2,
+                33 - cols[inside],
+            ]
+        ).astype(np.float32)
+        * np.float32(CELL_M)
+    )
+    vx1, _vy1 = _build_ice_flow_field(
+        surf,
+        inside,
+        dist_in,
+        grid_x,
+        grid_y,
+        advance_deg=180.0,
+        cell_size_m=CELL_M,
+        margin_spread_weight=0.5,
+        topo_steer_weight=0.0,
+        seed=11,
+        n_domes=1,
+    )
+    vx3, vy3 = _build_ice_flow_field(
+        surf,
+        inside,
+        dist_in,
+        grid_x,
+        grid_y,
+        advance_deg=180.0,
+        cell_size_m=CELL_M,
+        margin_spread_weight=0.5,
+        topo_steer_weight=0.0,
+        seed=11,
+        n_domes=3,
+    )
+    assert np.allclose(np.hypot(vx3, vy3), 1.0, atol=1.0e-5)
+    assert not np.allclose(vx1[inside], vx3[inside])
+    with pytest.raises(ValueError, match="n_domes"):
+        _build_ice_flow_field(
+            surf,
+            inside,
+            dist_in,
+            grid_x,
+            grid_y,
+            advance_deg=180.0,
+            cell_size_m=CELL_M,
+            margin_spread_weight=0.5,
+            topo_steer_weight=0.0,
+            seed=11,
+            n_domes=0,
+        )
+
+
+def test_eval_flow_aligned_noise_rotates_with_local_flow() -> None:
+    height, width = 20, 20
+    grid_x, grid_y = _tile_coordinate_grid(
+        0.0,
+        float(height * XY_RES),
+        CELL_M,
+        0,
+        height,
+        0,
+        width,
+    )
+    vx_s, vy_s = _south_flow(height, width)
+    vx_e = np.ones((height, width), dtype=np.float32)
+    vy_e = np.zeros((height, width), dtype=np.float32)
+    ns = _eval_flow_aligned_noise(
+        grid_x,
+        grid_y,
+        vx_s,
+        vy_s,
+        frequency=3.0e-5,
+        anisotropy=4.5,
+        mode="perlin",
+        seed=12,
+    )
+    ne = _eval_flow_aligned_noise(
+        grid_x,
+        grid_y,
+        vx_e,
+        vy_e,
+        frequency=3.0e-5,
+        anisotropy=4.5,
+        mode="perlin",
+        seed=12,
+    )
+    assert float(np.min(ne)) >= 0.0 and float(np.max(ne)) <= 1.0
+    assert not np.allclose(ns, ne)

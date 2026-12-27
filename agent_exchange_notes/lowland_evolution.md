@@ -94,47 +94,41 @@ Switching `visualize_topography` from `PowerNorm(0.55)` to `LogNorm(1, vmax + 1)
 
 ---
 
-## 4. Prioritized Fix Plan
+## 4. Two-Stage Execution Plan
 
-### Priority 1 — Surgical Bug Fixes (Do First; High Leverage, Zero Architecture Churn)
+To isolate pure code-bug fixes from geomorphic baseline changes, execution is split into two stages:
 
-1. **Fix `_reroute_filled_pits_kernel` ([phys_geo_sim_functions.py](file:///workspaces/wfrp_mapping_code/src/wfrp_mapping_code/phys_geo_sim_functions.py#L7078-L7188)):**
-   - **Root fix:** Do **not** seed the randomized depression flood from arbitrary `labels[n_idx] != basin_label` rim neighbors. Seed it **strictly from the true Priority-Flood spill outlet cell(s)** of each non-retained basin — i.e., cells `idx` inside `basin_label` whose *original* Priority-Flood `flood_dir[idx]` already exits the basin (`labels[flood_dir[idx]] != basin_label`), preserving that exact outgoing `flood_dir[idx]`!
-   - Then expand inward inside `basin_label` using the perturbed priority heap so every basin cell flows acyclically toward the true lowest spill outlet (`z_work` remains strictly monotonically increasing upstream of the outlet, **guaranteeing 0 cycles**).
-   - **Unit test to add:** Assert on multi-basin synthetic DEMs (including `_continental_swell_m`) that 100% of non-sink cells terminate at a sink (`receiver == -1`) and `sum(flow_acc[eff_sinks]) == total_domain_area`.
+### Stage 1 — Core Bug Fixes (Zero Architecture Churn; Approved & Active)
 
-2. **Remove outer map-border sinks — Ocean is the ONLY fixed sink (plus fix `sink_mask` in-place mutation):**
-   - **Design requirement:** **Ocean (`sink_mask`, `Type == "ocean"`) must be the ONLY fixed base-level sink.** Outer raster borders (`row=0`, `row=H-1`, `col=0`, `col=W-1`) must **not** act as drainage sinks or clamped base levels.
-   - **Required code changes:**
-     - In `_compute_gridded_flow_accumulation` ([phys_geo_sim_functions.py](file:///workspaces/wfrp_mapping_code/src/wfrp_mapping_code/phys_geo_sim_functions.py#L7316-L7319)): replace `fixed_sinks = np.ascontiguousarray(sink_mask, dtype=np.bool_)` with `fixed_sinks = np.array(sink_mask, dtype=np.bool_, copy=True)` (prevents mutating caller's `sink_mask` in-place) **and remove** the 4 lines setting `fixed_sinks[0, :]`, `fixed_sinks[-1, :]`, `fixed_sinks[:, 0]`, `fixed_sinks[:, -1] = True`.
-     - In `_apply_fluvial_erosion_step` ([lines 7883–7886](file:///workspaces/wfrp_mapping_code/src/wfrp_mapping_code/phys_geo_sim_functions.py#L7883-L7886)) and `_make_erosion_step` ([lines 12835–12838](file:///workspaces/wfrp_mapping_code/src/wfrp_mapping_code/phys_geo_sim_functions.py#L12835-L12838)): remove the 4 border-pinning lines on `diffusion_sinks` so inland border cells evolve under the kernel's existing zero-flux Neumann boundary (`north = z_here` at `row == 0`, etc.) instead of being frozen as sinks.
-     - In `_apply_topography_fluvial_dissection` ([lines 9542–9545](file:///workspaces/wfrp_mapping_code/src/wfrp_mapping_code/phys_geo_sim_functions.py#L9542-L9545)): do not pin crop edges that lie on the outer raster boundary (`r0 == 0`, `r1 == height`, `c0 == 0`, `c1 == width`) as sinks unless they are ocean (`z <= 0`).
-   - **Expected drainage behavior:** Priority-Flood seeds strictly from Ocean (`sink_mask`) cells. Inland map edges act as closed no-outflow boundaries so eastern, northern, and southern rivers route across the continent to the Ocean (or into retained large endorheic basins) instead of cutting notches off the edge of the map.
-   - **Docstring / unit-test note (requires user approval per `AGENTS.md`):**
-     - Existing docstrings on `_compute_gridded_flow_accumulation`, `_apply_fluvial_erosion_step`, `_make_erosion_step`, and `run_erosion_epoch` explicitly mention pinning outer raster borders as sinks and should be updated to state that `sink_mask` (Ocean) is the sole fixed sink.
-     - Synthetic unit tests in [tests/test_phys_geo_erosion.py](file:///workspaces/wfrp_mapping_code/tests/test_phys_geo_erosion.py) currently pass an all-`False` `sink = np.zeros((HEIGHT, WIDTH), dtype=np.bool_)` relying on implicit border sinks; update those tests to mark an explicit ocean edge in `sink` (and validate `np.any(sink_mask)` or raise `ValueError` when no sink exists in `sink_mask`).
-   - **Unit tests to add:** Assert `sink_mask` is never mutated in-place; assert non-ocean border cells have `receiver_idx >= 0` (drain inward toward ocean, not `-1`), keep `z > 0`, and do not act as sinks or moisture-recharging ocean cells.
+1. **Fix `_reroute_filled_pits_kernel` & topological pit grading ([phys_geo_sim_functions.py](file:///workspaces/wfrp_mapping_code/src/wfrp_mapping_code/phys_geo_sim_functions.py#L7078-L7188)):**
+   - **Root fix:** Do **not** seed the randomized depression flood from arbitrary `labels[n_idx] != basin_label` rim neighbors (`min(n_idx)`). Seed it **strictly from the true Priority-Flood spill outlet cell(s)** of each non-retained basin — i.e., cells `idx` inside `basin_label` whose *original* Priority-Flood `flood_dir[idx]` already exits the basin (`flood_dir[idx] >= 0` and `labels[flood_dir[idx]] != basin_label`), preserving that exact outgoing `flood_dir[idx]`.
+   - Rebuild topological `flood_order` from the acyclic `flood_dir` forest (`_build_stack_order_kernel`) and grade all non-sink, non-retained cells in `_grade_filled_pits_kernel` (`max(z_fill[idx], z_work[parent] + 1e-4)`), preserving real downhill terrain while eliminating flat-plateau cycles upstream of filled depressions (**guarantees 0% cycles**).
+   - **Unit test:** Assert on multi-basin synthetic DEMs (including `_continental_swell_m`) that 100% of non-sink cells terminate at a sink (`receiver == -1`) and `sum(flow_acc[eff_sinks]) == total_domain_area`.
+
+2. **Make Ocean the sole fixed sink & stop `sink_mask` in-place mutation:**
+   - **Design requirement:** **Ocean (`sink_mask`, `Type == "ocean"`) is the ONLY fixed base-level sink.** Outer raster borders (`row=0`, `row=H-1`, `col=0`, `col=W-1`) must **not** act as drainage sinks or clamped base levels.
+   - **Code changes:**
+     - `_compute_gridded_flow_accumulation`: use `fixed_sinks = np.array(sink_mask, dtype=np.bool_, copy=True)` (no in-place mutation), remove the 4 outer-border sink assignments, and raise `ValueError` if `not np.any(fixed_sinks)`.
+     - `_apply_fluvial_erosion_step` & `_make_erosion_step`: remove the 4 outer-border pinning lines on `diffusion_sinks` (the diffusion kernel already uses zero-flux Neumann boundary reflection).
+     - `_apply_topography_fluvial_dissection`: only pin crop edges that lie strictly inside the raster (`r0 > 0`, `r1 < height`, `c0 > 0`, `c1 < width`); do not pin outer raster borders unless `z <= 0` or untouched (`|delta| <= 25 m`).
+   - **Docstrings & tests:** Update docstrings on `_compute_gridded_flow_accumulation`, `_apply_fluvial_erosion_step`, `_make_erosion_step`, and `run_erosion_epoch` to document Ocean-only fixed sinks; update synthetic tests in [tests/test_phys_geo_erosion.py](file:///workspaces/wfrp_mapping_code/tests/test_phys_geo_erosion.py) to mark an explicit ocean sink edge; add regression tests verifying `sink_mask` immutability and no border sinks.
 
 3. **Fix `_polynomial_smooth_max` zero-floor bias ([phys_geo_sim_functions.py](file:///workspaces/wfrp_mapping_code/src/wfrp_mapping_code/phys_geo_sim_functions.py#L4460-L4463)):**
-   - Guard zero operands so blending zero uplift with zero (or small) uplift never invents phantom elevation:
-     - Either require `if a <= 0.0: return b` / `if b <= 0.0: return a` inside `_polynomial_smooth_max` (or scale `k_eff = min(k, min(a, b))` for smooth `C^1` transition to zero when both are positive and exact `max(a, b)` when either is `0.0`).
-   - Result: eliminates the `+51 m` global tabletop lift (`[elevate:province]` `nonzero` drops from `100%` to the true orogenic province), keeps untouched lowlands exact `delta == 0.0`, and stops Cell 17's `1 km` fluvial dissection from firing across the entire `4800 × 5200` map.
+   - Guard non-positive operands (`if a <= 0.0: return b`, `if b <= 0.0: return a`) and scale `k_eff = min(k, min(a, b))` when both operands are positive, preserving $C^1$ smoothness while guaranteeing `_polynomial_smooth_max(0.0, 0.0, k) == 0.0` and `_polynomial_smooth_max(0.0, x, k) == x`.
+   - Eliminates the `+51 m` global tabletop lift (`[elevate:province]` `nonzero` drops from `100%` to the true orogenic province) and stops Cell 17's `1 km` fluvial pass from firing across the entire `4800 × 5200` map.
 
-### Priority 2 — Geomorphic Lowland & Coastal Realism (After Priority 1 Verification)
+### Stage 2 — Coastal & Lowland Baseline Conditioning (After Stage 1 Verification)
 
-4. **Add a coastal elevation taper / continental margin ramp in `make_ocean_floor` (or a dedicated base-conditioning step):**
-   - Pass the `Ocean` polygon mask into `make_ocean_floor` (or apply a post-step using existing `_squared_edt_2d`) to multiply the `[0, 250] m` base field by a smooth distance-from-coast ramp, e.g.:
-     - `0 m` inside the Ocean polygon;
-     - Smooth ramp (`smoothstep` or power curve) over `~150–300 km` inland (optionally domain-warped by Perlin noise so some coasts form gentle `0–20 m` alluvial plains while selected headlands/peninsulas still rise to `60–120 m` coastal hills/cliffs).
-   - This removes the artificial global `100 m` shoreline step before tectonics even start and gives continental lowlands a realistic `0 → 50 → 150 m` drainage gradient toward the sea.
+4. **Add a coastal elevation taper / continental margin ramp in `make_ocean_floor`:**
+   - Pass optional backward-compatible `ocean_mask_gpkg` / `ocean_mask_layer` / `ocean_mask_name` + `coastal_taper_width_m` (default `None`) using `_squared_edt_2d` + Perlin-warped `smoothstep` over `~150–300 km` inland (`0 m` inside Ocean, gentle `10–40 m` alluvial coasts with selected `60–110 m` headlands, rising into `100–250 m` interiors).
+   - Removes the artificial global `100 m` shoreline step before tectonics start.
 
-5. **Increase `_continental_swell_m` wavelength (`10 km → 50–100 km`):**
-   - At `5 km` geology resolution, `_SWELL_WAVELENGTH_M = 10_000.0` sits at the 2-cell Nyquist limit, generating noisy single-cell potholes rather than continental drainage divides.
-   - Raising wavelength to `~60–100 km` (and optionally lowering amplitude to `~10–15 m`, tapered near the coast) steers rivers smoothly without creating hundreds of artificial closed pits.
+5. **Increase `_continental_swell_m` wavelength (`10 km → 60–100 km`, amplitude `20 m → 10–15 m`):**
+   - Eliminates 2-cell Nyquist potholes on the `5 km` grid while gently guiding continental drainage divides.
 
-6. **Evaluate lowland valley widening & `update_topography` micro-relief on erosion epochs:**
-   - Re-run Epoch 1 + Erosion Cycle 4 after Fixes 1–5 to inspect coastal grading and trunk-river valley profiles.
-   - If lowland trunk valleys still look overly slot-like after cycles are gone, consider: (a) slightly higher lowland `hillslope_diffusivity_m2` or gentler `deposition_slope_deg` / higher `sediment_deposition_frac` to build wider alluvial floodplains, and (b) gating `micro_relief` in `update_topography` on **erosion** runs (`micro_relief_amplitude_m = 0.0` or lower) so repeated erosion cycles don't stack fresh `±450 m` ridged noise onto already-detailed valleys and dig `-160 m` coastal troughs.
+6. **Re-run & evaluate lowland valley widening and erosion `update_topography` micro-relief:**
+   - Re-run Ocean floor → Base geology → Epoch 1 → Volcanism → Erosion Cycle 4 → Glaciation after Stage 2.
+   - Verify lowland trunk valley profiles and whether erosion-epoch `update_topography` calls should reconstruct cleanly from `ocean_floor` with tuned `micro_relief_gate_delta_m` so micro-relief never double-stacks or digs sub-zero coastal trenches.
 
 ---
 
