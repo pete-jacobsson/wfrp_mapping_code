@@ -12021,3 +12021,63 @@ def run_volcanoes(
         f"elapsed={elapsed:.2f}s volcanic_voxels={n_volcanic}",
         verbose=verbose,
     )
+
+
+
+#####################################################################################
+### EROSION EPOCHS
+#####################################################################################
+
+# Erosion helpers ------------------------------------------------------------------
+
+
+
+
+
+
+# End Erosion helpers --------------------------------------------------------------
+
+
+def run_erosion_epoch(
+        n_steps: int,
+        step_intensity: float,
+        geology_raster: str,
+        wind_direction: tuple,
+):
+    """
+    This is the function doing the erosion epochs side of the pipeline. 
+
+    It is responsible for orchestrating the simulation of climatic conditions and the erosion process over a given number of steps with a certain intensity
+    
+    At each step the _set_erosion_climate function provides the simulated climatic conditions 
+    and the _make_erosion_step takes them in and executes one iteration of erosion on the 3-dimensional
+    geology_raster.
+
+    The function is PARALLEL/GPU
+    
+    The function only acts on the geology raster. Final topography is derived through update_topography and as such run_erosion epoch has to fulfill the following:
+
+    TOPO COMPATIBILITY REQUIREMENTS HERE - copy and modify ones from run_volcanoes
+
+
+    """
+
+    ## Get the geology: _read_geology_volume()
+
+    # updated_geology = base_geology
+    # drop base geology (to save memory)
+
+
+    # for i in n_steps:
+    #     climate_condiitons = _set_erosion_climate(wind_direction)
+    #     updated_geology = _make_erosion_step(climate_conditions, updated_geology)
+
+    # updated_geology = _compress_regolith(updated_geology)
+
+    # sink updated_geology to disk
+
+    # clean memory
+
+
+
+
