@@ -12283,6 +12283,71 @@ def run_volcanoes(
                 breakout_threshold=post_collisional_breakout_threshold,
             )
         else:
+            raise ValueError(f"Unknown province_type: {ptype}")
+    _write_geology_volume(
+        output_geology_raster_path,
+        geology_volume,
+        geology_crs,
+        geology_transform,
+    )
+    if output_surface_raster_path is not None:
+        _write_float32_raster(
+            output_surface_raster_path,
+            surface_m,
+            geology_crs,
+            geology_transform,
+        )
+    n_volcanic = int(np.count_nonzero(geology_volume == _ROCK_VOLCANIC))
+    elapsed = time.perf_counter() - t_start
+    _log_sim(
+        "volc:done",
+        f"elapsed={elapsed:.2f}s volcanic_voxels={n_volcanic}",
+        verbose=verbose,
+    )
+
+
+
+#####################################################################################
+### EROSION EPOCHS
+#####################################################################################
+
+_VALID_CLIMATE_MODES = frozenset({"uniform", "perlin", "orographic"})
+_DEFAULT_EROSION_EPOCH_K: dict[int, float] = {
+    _ROCK_AIR: 0.0,
+    _ROCK_SEDIMENTARY: 4.0,
+    _ROCK_METAMORPHIC: 0.65,
+    _ROCK_VOLCANIC: 1.2,
+    _ROCK_REGOLITH: 9.6,
+}
+
+# Erosion helpers ------------------------------------------------------------------
+
+
+def _sample_wind_azimuth(
+    wind_direction: tuple[float, float],
+    rng: np.random.Generator,
+) -> float:
+    """
+    Sample a meteorological wind azimuth (degrees in `[0.0, 360.0)`) from an inclusive compass arc.
+
+    Uses the meteorological "wind blowing FROM" convention (`0°/360° = N`,
+    `90° = E`, `180° = S`, `270° = W`). Supports fixed angles (`min == max`),
+    full-circle random (`(0.0, 360.0)`), standard intervals (`min < max`, e.g.,
+    `(300.0, 330.0)` for north-westerlies), and wrap-around intervals across
+    due north (`min > max`, e.g., `(340.0, 20.0)` for northerlies).
+
+    ARGS:
+        wind_direction (tuple[float, float]): `(min_deg, max_deg)` compass
+            bounds in `[0.0, 360.0]`.
+        rng (np.random.Generator): Seeded NumPy random generator.
+
+    RETURNS:
+        float: Sampled wind azimuth in `[0.0, 360.0)`.
+
+    RAISES:
+        ValueError: If `wind_direction` is not a 2-tuple of finite angles in
+            `[0.0, 360.0]`.
+    """
     ## 1. Validate len(wind_direction) == 2 and both values are finite in [0.0, 360.0].
     ## 2. min_deg, max_deg = float(wind_direction[0]), float(wind_direction[1]).
     ## 3. If min_deg == max_deg:
