@@ -16,6 +16,7 @@ from wfrp_mapping_code.phys_geo_sim_functions import (
     _ROCK_METAMORPHIC,
     _ROCK_REGOLITH,
     _ROCK_SEDIMENTARY,
+    _ROCK_VOLCANIC,
     _apply_drumlin_kettle_crop,
     _apply_glacial_scour_crop,
     _apply_moraine_outwash_crop,
@@ -25,6 +26,7 @@ from wfrp_mapping_code.phys_geo_sim_functions import (
     _surface_from_geology_volume,
     _sync_glacial_geology_crop,
     _tile_coordinate_grid,
+    _warp_glacial_margin_distances,
     _write_float32_raster,
     _write_geology_volume,
     glacierize,
@@ -507,3 +509,151 @@ def test_glacierize_copy_through_and_ocean_pin(tmp_path: Path) -> None:
         glaciated = src.read(1)
     # Ocean polygon covers the south-west 3x3 cells of this north-up grid.
     assert np.allclose(glaciated[-3:, :3], original_surf[-3:, :3])
+
+
+def test_warp_glacial_margin_distances_warps_boundary_finitely() -> None:
+    height, width = 32, 32
+    grid_x, grid_y = _tile_coordinate_grid(
+        0.0,
+        float(height * XY_RES),
+        CELL_M,
+        0,
+        height,
+        0,
+        width,
+    )
+    inside = np.zeros((height, width), dtype=np.bool_)
+    inside[:16, :] = True
+    rows = np.arange(height, dtype=np.float32)[:, None]
+    dist_in = np.where(inside, (16.0 - rows) * CELL_M, 0.0).astype(np.float32)
+    dist_out = np.where(~inside, (rows - 15.0) * CELL_M, 0.0).astype(np.float32)
+    dist_in = np.broadcast_to(dist_in, (height, width)).copy()
+    dist_out = np.broadcast_to(dist_out, (height, width)).copy()
+
+    w_in, w_dist_in, w_dist_out, w_d_norm = _warp_glacial_margin_distances(
+        inside,
+        dist_in,
+        dist_out,
+        grid_x,
+        grid_y,
+        cell_size_m=CELL_M,
+        margin_warp_amplitude_m=30_000.0,
+        seed=7,
+    )
+    assert np.all(np.isfinite(w_dist_in))
+    assert np.all(np.isfinite(w_dist_out))
+    assert float(np.min(w_d_norm)) >= 0.0
+    assert float(np.max(w_d_norm)) <= 1.0 + 1e-5
+    # Warped boundary should differ from the straight horizontal row-16 cut.
+    assert not np.array_equal(w_in, inside)
+
+
+def test_scour_base_level_floor_and_mountain_planation() -> None:
+    # Lowland at 120 m stays floored at scour_base_level_m (30 m), while a
+    # 2,400 m peak loses significant protruding relief.
+    volume = _plane_volume(_ROCK_SEDIMENTARY, top_k=51)
+    surf = np.full((HEIGHT, WIDTH), 120.0, dtype=np.float32)
+    surf[10:14, 10:14] = 2_400.0
+    sink = np.zeros((HEIGHT, WIDTH), dtype=np.bool_)
+    inside = np.ones((HEIGHT, WIDTH), dtype=np.bool_)
+    d_norm = np.full((HEIGHT, WIDTH), 0.8, dtype=np.float32)
+    grid_x, grid_y = _tile_coordinate_grid(
+        0.0,
+        float(HEIGHT * XY_RES),
+        CELL_M,
+        0,
+        HEIGHT,
+        0,
+        WIDTH,
+    )
+    vx, vy = _south_flow(HEIGHT, WIDTH)
+    _apply_glacial_scour_crop(
+        volume,
+        surf,
+        sink,
+        inside,
+        d_norm,
+        grid_x,
+        grid_y,
+        vx,
+        vy,
+        intensity=1.0,
+        scour_depth_m=180.0,
+        trough_depth_m=220.0,
+        scour_anisotropy=4.5,
+        smoothing_passes=0,
+        scour_erodibility_by_rock=_DEFAULT_GLACIAL_SCOUR_ERODIBILITY,
+        geology_xy_resolution=XY_RES,
+        geology_z_resolution=Z_RES,
+        seed=3,
+        scour_base_level_m=30.0,
+        planation_frac=0.45,
+    )
+    assert float(np.min(surf)) >= 30.0 - 1e-3
+    assert float(np.mean(surf[10:14, 10:14])) < 1_500.0
+
+
+def test_sync_glacial_geology_subvoxel_regolith_paint() -> None:
+    volume = _plane_volume(_ROCK_SEDIMENTARY, top_k=60)
+    before = _surface_from_geology_volume(volume, Z_RES)
+    after = before.copy()
+    # +40 m till (< 100 m voxel slice) should still paint top slice as regolith.
+    after[6, 6] = before[6, 6] + 40.0
+    # +5 m (< 15 m threshold) should remain sedimentary.
+    after[8, 8] = before[8, 8] + 5.0
+    _sync_glacial_geology_crop(
+        volume,
+        before,
+        after,
+        Z_RES,
+        regolith_paint_threshold_m=15.0,
+    )
+    assert int(volume[60, 6, 6]) == _ROCK_REGOLITH
+    assert int(volume[60, 8, 8]) == _ROCK_SEDIMENTARY
+
+
+def test_glacial_smoothing_preserves_volcanic_cones_over_sedimentary() -> None:
+    def _peak_after_smoothing(rock: int) -> float:
+        volume = _plane_volume(rock, top_k=52)
+        surf = np.full((HEIGHT, WIDTH), 200.0, dtype=np.float32)
+        surf[11:13, 11:13] = 1_400.0
+        sink = np.zeros((HEIGHT, WIDTH), dtype=np.bool_)
+        inside = np.ones((HEIGHT, WIDTH), dtype=np.bool_)
+        d_norm = np.full((HEIGHT, WIDTH), 0.7, dtype=np.float32)
+        grid_x, grid_y = _tile_coordinate_grid(
+            0.0,
+            float(HEIGHT * XY_RES),
+            CELL_M,
+            0,
+            HEIGHT,
+            0,
+            WIDTH,
+        )
+        vx, vy = _south_flow(HEIGHT, WIDTH)
+        _apply_glacial_scour_crop(
+            volume,
+            surf,
+            sink,
+            inside,
+            d_norm,
+            grid_x,
+            grid_y,
+            vx,
+            vy,
+            intensity=1.0,
+            scour_depth_m=0.0,
+            trough_depth_m=0.0,
+            scour_anisotropy=4.5,
+            smoothing_passes=25,
+            scour_erodibility_by_rock=_DEFAULT_GLACIAL_SCOUR_ERODIBILITY,
+            geology_xy_resolution=XY_RES,
+            geology_z_resolution=Z_RES,
+            seed=9,
+            scour_base_level_m=105.0,
+            planation_frac=0.0,
+        )
+        return float(np.max(surf[11:13, 11:13]))
+
+    volc_peak = _peak_after_smoothing(_ROCK_VOLCANIC)
+    sed_peak = _peak_after_smoothing(_ROCK_SEDIMENTARY)
+    assert volc_peak > sed_peak + 150.0

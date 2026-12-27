@@ -14056,8 +14056,25 @@ def _eval_flow_aligned_noise(
     grid_y_f = np.asarray(grid_y, dtype=np.float32)
     vx_f = np.asarray(vx, dtype=np.float32)
     vy_f = np.asarray(vy, dtype=np.float32)
-    s_along = grid_x_f * vx_f + grid_y_f * vy_f
-    s_across = -grid_x_f * vy_f + grid_y_f * vx_f
+    # Center coordinates and project onto mean flow axis + bounded local bend
+    # so spatially varying (vx, vy) curves hills smoothly without phase swirls.
+    cx = np.float32(0.5 * (float(grid_x_f[0, 0]) + float(grid_x_f[-1, -1])))
+    cy = np.float32(0.5 * (float(grid_y_f[0, 0]) + float(grid_y_f[-1, -1])))
+    dx = grid_x_f - cx
+    dy = grid_y_f - cy
+    mx = float(np.mean(vx_f))
+    my = float(np.mean(vy_f))
+    mnorm = math.hypot(mx, my)
+    if mnorm > 1.0e-6:
+        vx_m = np.float32(mx / mnorm)
+        vy_m = np.float32(my / mnorm)
+    else:
+        vx_m = np.float32(0.0)
+        vy_m = np.float32(-1.0)
+    cross_dev = (vx_f * vy_m - vy_f * vx_m).astype(np.float32)
+    warp_scale = np.float32(0.75 / max(float(frequency), 1.0e-9))
+    s_along = dx * vx_m + dy * vy_m
+    s_across = -dx * vy_m + dy * vx_m + cross_dev * warp_scale
     u = ((s_along / np.float32(anisotropy)) * np.float32(frequency)).astype(np.float32)
     v = (s_across * np.float32(frequency)).astype(np.float32)
     if mode == "perlin":
@@ -14072,6 +14089,100 @@ def _eval_flow_aligned_noise(
     return np.asarray(clipped, dtype=np.float32)
 
 
+def _warp_glacial_margin_distances(
+    inside_mask: NDArray[np.bool_],
+    dist_in_m: NDArray[np.float32],
+    dist_out_m: NDArray[np.float32],
+    grid_x: NDArray[np.float32],
+    grid_y: NDArray[np.float32],
+    cell_size_m: float,
+    margin_warp_amplitude_m: float,
+    seed: int,
+) -> tuple[
+    NDArray[np.bool_],
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.float32],
+]:
+    """
+    Domain-warp an ice-sheet polygon signed distance field into organic glacial lobes.
+
+    Forms `sdf = dist_in_m - dist_out_m`, perturbs it with two-scale Perlin
+    lobe noise (`~180 km` macro lobes + `~50 km` finger tongues), and
+    recomputes exact Euclidean inward/outward distances to the warped snout
+    (preserving finite distances when the ice enters from an outer map edge).
+
+    ARGS:
+        inside_mask (NDArray[np.bool_]): Unwarped cropped ice-sheet mask.
+        dist_in_m (NDArray[np.float32]): Unwarped inward distance (m).
+        dist_out_m (NDArray[np.float32]): Unwarped outward distance (m).
+        grid_x (NDArray[np.float32]): Cropped 2D world x-coordinates (m).
+        grid_y (NDArray[np.float32]): Cropped 2D world y-coordinates (m).
+        cell_size_m (float): Horizontal cell spacing in meters (`> 0.0`).
+        margin_warp_amplitude_m (float): Peak lobe displacement in meters
+            (`>= 0.0`; `0.0` returns unwarped inputs).
+        seed (int): Deterministic RNG seed for lobe Perlin fields.
+
+    RETURNS:
+        tuple[NDArray[np.bool_], NDArray[np.float32], NDArray[np.float32], NDArray[np.float32]]:
+            `(warped_inside_mask, warped_dist_in_m, warped_dist_out_m, warped_d_norm)`.
+    """
+    if margin_warp_amplitude_m < 0.0:
+        raise ValueError("margin_warp_amplitude_m must be >= 0.0")
+    if (
+        margin_warp_amplitude_m == 0.0
+        or not bool(np.any(inside_mask))
+        or not bool(np.any(~inside_mask))
+    ):
+        d_norm = (
+            dist_in_m
+            / np.float32(max(float(np.max(dist_in_m)), cell_size_m))
+        ).astype(np.float32)
+        return inside_mask, dist_in_m, dist_out_m, d_norm
+
+    gx = np.asarray(grid_x, dtype=np.float32)
+    gy = np.asarray(grid_y, dtype=np.float32)
+    p_macro = perlin_noise_2d(
+        (gx * np.float32(5.5e-6)).astype(np.float32),
+        (gy * np.float32(5.5e-6)).astype(np.float32),
+        seed + 51,
+    )
+    p_tongue = perlin_noise_2d(
+        (gx * np.float32(2.0e-5)).astype(np.float32),
+        (gy * np.float32(2.0e-5)).astype(np.float32),
+        seed + 52,
+    )
+    warp_m = (
+        np.float32(margin_warp_amplitude_m)
+        * (
+            np.float32(0.72) * (np.float32(2.0) * p_macro - np.float32(1.0))
+            + np.float32(0.28) * (np.float32(2.0) * p_tongue - np.float32(1.0))
+        )
+    ).astype(np.float32)
+    sdf_warped = (dist_in_m - dist_out_m + warp_m).astype(np.float32)
+    warped_inside = np.ascontiguousarray(sdf_warped > np.float32(0.0), dtype=np.bool_)
+    if not bool(np.any(warped_inside)):
+        warped_inside = inside_mask
+
+    if bool(np.any(~warped_inside)):
+        warped_in = (
+            np.sqrt(_squared_edt_2d(~warped_inside)).astype(np.float32)
+            * np.float32(cell_size_m)
+        )
+    else:
+        warped_in = (
+            _distance_to_false_px(warped_inside) * np.float32(cell_size_m)
+        ).astype(np.float32)
+    warped_out = (
+        np.sqrt(_squared_edt_2d(warped_inside)).astype(np.float32)
+        * np.float32(cell_size_m)
+    )
+    warped_d_norm = (
+        warped_in / np.float32(max(float(np.max(warped_in)), cell_size_m))
+    ).astype(np.float32)
+    return warped_inside, warped_in, warped_out, warped_d_norm
+
+
 def _sync_glacial_geology_crop(
     vol_crop: NDArray[np.uint8],
     surf_before_m: NDArray[np.float32],
@@ -14079,6 +14190,7 @@ def _sync_glacial_geology_crop(
     geology_z_resolution: int,
     deposit_rock: int = _ROCK_REGOLITH,
     min_change_m: float = 1.0,
+    regolith_paint_threshold_m: float = 15.0,
 ) -> None:
     """
     Sync cropped 3D geology voxels to updated glacial continuous surface elevation.
@@ -14091,6 +14203,11 @@ def _sync_glacial_geology_crop(
         - Deposited columns (`top_k_after > top_k_before`, drumlins / moraines /
           outwash): fills newly raised slices with `deposit_rock`
           (`_ROCK_REGOLITH = 4`).
+        - Sub-voxel till mantle: whenever net deposition
+          `surf_after_m - surf_before_m >= regolith_paint_threshold_m` (even if
+          `< geology_z_resolution` so `top_k` stays the same), paints the top
+          solid slice `top_k_after` with `deposit_rock` (`4`) so retreating
+          ground-moraine and outwash plains appear in surface geology.
 
     ARGS:
         vol_crop (NDArray[np.uint8]): Mutable cropped 3D `(n_z, h, w)` geology
@@ -14104,19 +14221,11 @@ def _sync_glacial_geology_crop(
             Defaults to `_ROCK_REGOLITH` (`4`).
         min_change_m (float): Minimum `|surf_after_m - surf_before_m|` in
             meters required to trigger a voxel column update. Defaults to `1.0`.
+        regolith_paint_threshold_m (float): Minimum positive deposition in
+            meters (`> 0.0`) required to paint the top solid slice with
+            `deposit_rock` even when thickness is smaller than one voxel slice.
+            Defaults to `15.0`.
     """
-    ## 1. Validate shapes, geology_z_resolution > 0, deposit_rock in _VALID_ROCK_TYPES.
-    ## 2. Extract top_k_before via extant _extract_top_k_kernel(vol_crop, top_k_before, _ROCK_AIR).
-    ## 3. For each (r, c) where abs(surf_after_m[r, c] - surf_before_m[r, c]) > min_change_m:
-    ##      - top_k_after = clamp(
-    ##            int(math.floor((surf_after_m[r, c] - _GEOLOGY_FLOOR_ELEV_M) / geology_z_resolution)) - 1,
-    ##            -1, n_z - 1
-    ##        )
-    ##      - prev_k = int(top_k_before[r, c])
-    ##      - If top_k_after < prev_k:
-    ##          vol_crop[top_k_after + 1 : prev_k + 1, r, c] = _ROCK_AIR
-    ##      - Elif top_k_after > prev_k:
-    ##          vol_crop[prev_k + 1 : top_k_after + 1, r, c] = deposit_rock
     if vol_crop.ndim != 3:
         raise ValueError("vol_crop must be a 3D array")
     if (
@@ -14128,6 +14237,8 @@ def _sync_glacial_geology_crop(
         raise ValueError("geology_z_resolution must be > 0")
     if deposit_rock not in _VALID_ROCK_TYPES:
         raise ValueError("deposit_rock must be a valid rock code")
+    if regolith_paint_threshold_m <= 0.0:
+        raise ValueError("regolith_paint_threshold_m must be > 0.0")
     n_z = int(vol_crop.shape[0])
     top_k_before = np.empty(surf_before_m.shape, dtype=np.int16)
     _extract_top_k_kernel(
@@ -14139,13 +14250,15 @@ def _sync_glacial_geology_crop(
     z_res = float(geology_z_resolution)
     for row in range(height):
         for col in range(width):
-            if abs(
-                float(surf_after_m[row, col]) - float(surf_before_m[row, col])
-            ) <= min_change_m:
+            delta_z = float(surf_after_m[row, col]) - float(
+                surf_before_m[row, col]
+            )
+            if abs(delta_z) <= min_change_m:
                 continue
             top_k_after = (
                 math.floor(
-                    (float(surf_after_m[row, col]) - _GEOLOGY_FLOOR_ELEV_M) / z_res
+                    (float(surf_after_m[row, col]) - _GEOLOGY_FLOOR_ELEV_M)
+                    / z_res
                 )
                 - 1
             )
@@ -14155,6 +14268,40 @@ def _sync_glacial_geology_crop(
                 vol_crop[top_k_after + 1 : prev_k + 1, row, col] = _ROCK_AIR
             elif top_k_after > prev_k:
                 vol_crop[prev_k + 1 : top_k_after + 1, row, col] = deposit_rock
+            if delta_z >= regolith_paint_threshold_m and top_k_after >= 0:
+                vol_crop[top_k_after, row, col] = deposit_rock
+
+
+@njit(parallel=True)
+def _glacial_weighted_diffusion_kernel(
+    z_in: NDArray[np.float32],
+    z_out: NDArray[np.float32],
+    pin_mask: NDArray[np.bool_],
+    erod_weight: NDArray[np.float32],
+    coeff: float,
+    row0: int,
+    row1: int,
+    col0: int,
+    col1: int,
+) -> None:
+    height, width = z_in.shape
+    for row in prange(row0, row1):
+        for col in range(col0, col1):
+            if pin_mask[row, col]:
+                z_out[row, col] = z_in[row, col]
+                continue
+            w = float(erod_weight[row, col])
+            if w <= 0.0:
+                z_out[row, col] = z_in[row, col]
+                continue
+            w = min(w, 1.0)
+            z_here = float(z_in[row, col])
+            north = float(z_in[row - 1, col]) if row > 0 else z_here
+            south = float(z_in[row + 1, col]) if row + 1 < height else z_here
+            west = float(z_in[row, col - 1]) if col > 0 else z_here
+            east = float(z_in[row, col + 1]) if col + 1 < width else z_here
+            lap = (north + south + west + east) - 4.0 * z_here
+            z_out[row, col] = np.float32(z_here + (coeff * w) * lap)
 
 
 def _apply_glacial_scour_crop(
@@ -14176,6 +14323,8 @@ def _apply_glacial_scour_crop(
     geology_xy_resolution: int,
     geology_z_resolution: int,
     seed: int,
+    scour_base_level_m: float = 105.0,
+    planation_frac: float = 0.45,
     n_workers: int = 1,
     tile_size: int | None = None,
 ) -> float:
@@ -14276,7 +14425,7 @@ def _apply_glacial_scour_crop(
     _extract_surface_rock_kernel(vol_contig, top_k, surface_rock, _ROCK_AIR)
 
     active_land = inside_mask & ~sink_crop
-    scour_w = _smoothstep(0.20, 0.55, np.asarray(d_norm, dtype=np.float32))
+    scour_w = _smoothstep(0.08, 0.42, np.asarray(d_norm, dtype=np.float32))
     scour_w = (scour_w * active_land.astype(np.float32)).astype(np.float32)
     trough_n = _eval_flow_aligned_noise(
         grid_x,
@@ -14289,15 +14438,25 @@ def _apply_glacial_scour_crop(
         seed=seed + 11,
     )
     erod = erod_lut[surface_rock]
+    relief_above = np.maximum(
+        np.float32(0.0),
+        surf_crop - np.float32(scour_base_level_m),
+    )
     dz_scour = (
-        (np.float32(scour_depth_m) + np.float32(trough_depth_m) * trough_n)
+        (
+            np.float32(0.35 * scour_depth_m)
+            + relief_above * np.float32(planation_frac)
+            + np.float32(trough_depth_m) * trough_n
+        )
         * np.float32(intensity)
         * scour_w
         * erod
     ).astype(np.float32)
-    dz_cap = np.float32(3.0 * (scour_depth_m + trough_depth_m) * intensity)
-    dz_scour = np.minimum(dz_scour, dz_cap).astype(np.float32)
-    surf_crop -= dz_scour
+    surf_floor = np.minimum(surf_before, np.float32(scour_base_level_m))
+    surf_crop[active_land] = np.maximum(
+        surf_crop[active_land] - dz_scour[active_land],
+        surf_floor[active_land],
+    )
 
     if smoothing_passes > 0:
         pin_mask = np.ascontiguousarray(~active_land, dtype=np.bool_)
@@ -14305,15 +14464,17 @@ def _apply_glacial_scour_crop(
         pin_mask[-1, :] = True
         pin_mask[:, 0] = True
         pin_mask[:, -1] = True
+        erod_smooth = np.ascontiguousarray(erod, dtype=np.float32)
         z_a = np.ascontiguousarray(surf_crop, dtype=np.float32)
         z_b = np.empty_like(z_a)
         for _pass in range(smoothing_passes):
             for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
-                _diffusion_sweep_kernel(
+                _glacial_weighted_diffusion_kernel(
                     z_a,
                     z_b,
                     pin_mask,
-                    0.18,
+                    erod_smooth,
+                    0.20,
                     row0,
                     row1,
                     col0,
@@ -14322,6 +14483,10 @@ def _apply_glacial_scour_crop(
             z_a, z_b = z_b, z_a
         surf_crop[:, :] = z_a
 
+    surf_crop[active_land] = np.maximum(
+        surf_crop[active_land],
+        surf_floor[active_land],
+    )
     surf_crop[sink_crop] = surf_before[sink_crop]
     _sync_glacial_geology_crop(
         vol_crop,
@@ -14391,34 +14556,51 @@ def _apply_drumlin_kettle_crop(
     ## 4. delta_mid = (drumlin_h - kettle_cut).astype(np.float32)
     ## 5. surf_crop += delta_mid; return delta_mid.
     d_norm_f = np.asarray(d_norm, dtype=np.float32)
-    land = (inside_mask & ~sink_crop).astype(np.float32)
+    active_land = inside_mask & ~sink_crop
+    land = active_land.astype(np.float32)
     belt_w = (
-        _smoothstep(0.10, 0.25, d_norm_f)
-        * _inverted_smoothstep(0.60, 0.35, d_norm_f)
+        _smoothstep(0.02, 0.18, d_norm_f)
+        * _inverted_smoothstep(0.75, 0.45, d_norm_f)
         * land
     ).astype(np.float32)
+    swell_n = _eval_flow_aligned_noise(
+        grid_x,
+        grid_y,
+        vx,
+        vy,
+        frequency=1.2e-5,
+        anisotropy=drumlin_anisotropy,
+        mode="perlin",
+        seed=seed + 21,
+    )
     drum_n = _eval_flow_aligned_noise(
         grid_x,
         grid_y,
         vx,
         vy,
-        frequency=3.5e-5,
+        frequency=2.8e-5,
         anisotropy=drumlin_anisotropy,
         mode="perlin",
-        seed=seed + 21,
+        seed=seed + 23,
     )
+    hill_n = (
+        np.float32(0.65) * swell_n + np.float32(0.35) * drum_n
+    ).astype(np.float32)
     drumlin_h = (
         np.float32(drumlin_height_m)
         * np.float32(intensity)
         * belt_w
-        * np.power(drum_n, np.float32(1.5))
+        * (
+            np.float32(0.22)
+            + np.float32(0.78) * np.power(hill_n, np.float32(1.3))
+        )
     ).astype(np.float32)
     kettle_f1 = _eval_flow_aligned_noise(
         grid_x,
         grid_y,
         vx,
         vy,
-        frequency=2.5e-5,
+        frequency=2.0e-5,
         anisotropy=max(1.5, drumlin_anisotropy * 0.5),
         mode="worley_f1",
         seed=seed + 22,
@@ -14427,10 +14609,17 @@ def _apply_drumlin_kettle_crop(
         np.float32(kettle_depth_m)
         * np.float32(intensity)
         * belt_w
-        * _inverted_smoothstep(0.35, 0.0, kettle_f1)
+        * _inverted_smoothstep(0.32, 0.0, kettle_f1)
     ).astype(np.float32)
-    delta_mid = np.asarray(drumlin_h - kettle_cut, dtype=np.float32)
-    surf_crop += delta_mid
+    surf_before = surf_crop.copy()
+    surf_next = (surf_before + drumlin_h - kettle_cut).astype(np.float32)
+    kettle_floor = np.minimum(surf_before, np.float32(10.0))
+    surf_next[active_land] = np.maximum(
+        surf_next[active_land],
+        kettle_floor[active_land],
+    )
+    delta_mid = (surf_next - surf_before).astype(np.float32)
+    surf_crop[:, :] = surf_next
     return delta_mid
 
 
@@ -14526,53 +14715,63 @@ def _apply_moraine_outwash_crop(
     grid_y_f = np.asarray(grid_y, dtype=np.float32)
     if moraine_height_m > 0.0 and moraine_belt_width_m > 0.0:
         p_warp = perlin_noise_2d(
-            (grid_x_f * np.float32(4.0e-6)).astype(np.float32),
-            (grid_y_f * np.float32(4.0e-6)).astype(np.float32),
+            (grid_x_f * np.float32(4.5e-6)).astype(np.float32),
+            (grid_y_f * np.float32(4.5e-6)).astype(np.float32),
             seed + 31,
         )
         d_warped = (
             dist_in_m
             + (np.float32(2.0) * p_warp - np.float32(1.0))
-            * np.float32(0.25 * moraine_belt_width_m)
+            * np.float32(0.45 * moraine_belt_width_m)
         ).astype(np.float32)
         active = (
             inside_mask
             & ~sink_crop
-            & (d_warped > np.float32(0.0))
-            & (d_warped <= np.float32(moraine_belt_width_m))
+            & (dist_in_m > np.float32(0.0))
+            & (dist_in_m <= np.float32(moraine_belt_width_m))
         )
-        u = np.clip(
+        u_env = np.clip(
+            dist_in_m / np.float32(moraine_belt_width_m),
+            np.float32(0.0),
+            np.float32(1.0),
+        ).astype(np.float32)
+        envelope = (
+            _smoothstep(0.0, 0.22, u_env)
+            * _inverted_smoothstep(1.0, 0.45, u_env)
+        ).astype(np.float32)
+        u_wave = np.clip(
             d_warped / np.float32(moraine_belt_width_m),
             np.float32(0.0),
             np.float32(1.0),
         ).astype(np.float32)
-        bands = (
-            np.power(
+        soft_wave = (
+            np.float32(0.55)
+            + np.float32(0.45)
+            * (
                 np.float32(0.5)
                 * (
                     np.float32(1.0)
                     - np.cos(
-                        np.float32(2.0 * math.pi * moraine_n_bands) * u
+                        np.float32(2.0 * math.pi * moraine_n_bands) * u_wave
                     )
-                ),
-                np.float32(1.5),
+                )
             )
-            * (np.float32(1.0) - np.float32(0.55) * u)
         ).astype(np.float32)
-        breach_w = (
-            np.float32(0.35)
-            + np.float32(0.65)
+        lobe_hills = (
+            np.float32(0.45)
+            + np.float32(0.55)
             * perlin_noise_2d(
-                (grid_x_f * np.float32(1.2e-5)).astype(np.float32),
-                (grid_y_f * np.float32(1.2e-5)).astype(np.float32),
+                (grid_x_f * np.float32(9.0e-6)).astype(np.float32),
+                (grid_y_f * np.float32(9.0e-6)).astype(np.float32),
                 seed + 32,
             )
         ).astype(np.float32)
         moraine_raw[active] = (
             np.float32(moraine_height_m)
             * np.float32(intensity)
-            * bands[active]
-            * breach_w[active]
+            * envelope[active]
+            * soft_wave[active]
+            * lobe_hills[active]
         ).astype(np.float32)
 
     if outwash_thickness_m > 0.0 and outwash_width_m > 0.0:
@@ -14590,7 +14789,16 @@ def _apply_moraine_outwash_crop(
             )
             u_out = (dist_out_m / np.float32(outwash_width_m)).astype(np.float32)
             apron_w = (
-                np.exp(np.float32(-2.5) * u_out) * (np.float32(1.0) - u_out)
+                np.exp(np.float32(-2.2) * u_out) * (np.float32(1.0) - u_out)
+            ).astype(np.float32)
+            outwash_mod = (
+                np.float32(0.65)
+                + np.float32(0.35)
+                * perlin_noise_2d(
+                    (grid_x_f * np.float32(8.0e-6)).astype(np.float32),
+                    (grid_y_f * np.float32(8.0e-6)).astype(np.float32),
+                    seed + 33,
+                )
             ).astype(np.float32)
             margin_elev = float(np.median(surf_crop[margin_land]))
             valley_w = np.clip(
@@ -14606,6 +14814,7 @@ def _apply_moraine_outwash_crop(
                 np.float32(outwash_thickness_m)
                 * np.float32(intensity)
                 * apron_w[active_apron]
+                * outwash_mod[active_apron]
                 * valley_w[active_apron]
             ).astype(np.float32)
 
@@ -14636,21 +14845,25 @@ def glacierize(
     ocean_mask_name: str = "Ocean",
     advance_deg: float = 180.0,
     intensity: float = 1.0,
+    margin_warp_amplitude_m: float = 110_000.0,
     margin_spread_weight: float = 0.85,
     topo_steer_weight: float = 0.45,
     scour_depth_m: float = 180.0,
+    scour_base_level_m: float = 105.0,
+    planation_frac: float = 0.45,
     trough_depth_m: float = 220.0,
     scour_anisotropy: float = 4.5,
-    smoothing_passes: int = 3,
+    smoothing_passes: int = 25,
     scour_erodibility_by_rock: Mapping[int, float] | None = None,
-    drumlin_height_m: float = 45.0,
+    drumlin_height_m: float = 95.0,
     kettle_depth_m: float = 35.0,
     drumlin_anisotropy: float = 4.0,
     moraine_height_m: float = 110.0,
-    moraine_belt_width_m: float = 90_000.0,
+    moraine_belt_width_m: float = 180_000.0,
     moraine_n_bands: int = 2,
-    outwash_width_m: float = 80_000.0,
-    outwash_thickness_m: float = 45.0,
+    outwash_width_m: float = 120_000.0,
+    outwash_thickness_m: float = 55.0,
+    regolith_paint_threshold_m: float = 15.0,
     n_workers: int = 1,
     tile_size: int | None = None,
     verbose: bool = True,
@@ -14740,38 +14953,53 @@ def glacierize(
         intensity (float): Positive magnitude multiplier (`>= 0.0`; `0.0`
             copies input unchanged) scaling scour depth, drumlin/kettle relief,
             moraine height, and outwash thickness. Defaults to `1.0`.
+        margin_warp_amplitude_m (float): Peak two-scale Perlin lobe warp in
+            meters (`>= 0.0`; `0.0` disables margin warping) applied to the
+            polygon signed distance field before building flow, scour, and
+            moraines. Defaults to `110_000.0`.
         margin_spread_weight (float): Weight (`>= 0.0`) blending radial outward
             margin flow near the snout. Defaults to `0.85`.
         topo_steer_weight (float): Weight (`>= 0.0`) blending downhill
             topographic valley steering. Defaults to `0.45`.
         scour_depth_m (float): Baseline broad interior stripping depth in
             meters (`>= 0.0`). Defaults to `180.0`.
+        scour_base_level_m (float): Elevation floor in meters protecting
+            lowlands from being scoured below sea level (and keeping scoured
+            plains solid in the `Datum 0 m` `[0, 100 m)` slice). Defaults to
+            `105.0`.
+        planation_frac (float): Relief-proportional planation fraction in
+            `[0.0, 1.0]` trimming protruding mountain elevation above
+            `scour_base_level_m`. Defaults to `0.45`.
         trough_depth_m (float): Baseline flow-aligned trough/fjord gouge depth
             in meters (`>= 0.0`). Defaults to `220.0`.
         scour_anisotropy (float): Along-flow elongation ratio (`>= 1.0`) for
             scour troughs. Defaults to `4.5`.
         smoothing_passes (int): Peak-rounding diffusion sweeps inside the ice
-            sheet (`>= 0`). Defaults to `3`.
+            sheet (`>= 0`). Defaults to `25`.
         scour_erodibility_by_rock (Mapping[int, float] | None): Optional per-rock
             glacial scour erodibility overrides keyed by rock code (`0`–`4`;
             higher = more easily stripped). Missing keys default to
             `_DEFAULT_GLACIAL_SCOUR_ERODIBILITY`. Defaults to `None`.
-        drumlin_height_m (float): Baseline mid-belt drumlin height in meters
-            (`>= 0.0`). Defaults to `45.0`.
+        drumlin_height_m (float): Baseline retreating till & elongated drumlin
+            hill height in meters (`>= 0.0`). Defaults to `95.0`.
         kettle_depth_m (float): Baseline mid-belt kettle depression depth in
-            meters (`>= 0.0`). Defaults to `35.0`.
+            meters (`>= 0.0`, floored above `+10 m`). Defaults to `35.0`.
         drumlin_anisotropy (float): Along-flow drumlin stretch ratio (`>= 1.0`).
             Defaults to `4.0`.
-        moraine_height_m (float): Baseline outer terminal moraine peak height
-            in meters (`>= 0.0`). Defaults to `110.0`.
+        moraine_height_m (float): Baseline rolling moraine peak height in
+            meters (`>= 0.0`). Defaults to `110.0`.
         moraine_belt_width_m (float): Width of the marginal moraine zone inside
-            the rim in meters (`> 0.0`). Defaults to `90_000.0`.
-        moraine_n_bands (int): Number of arcuate terminal/recessional moraine
-            bands (`>= 1`). Defaults to `2`.
+            the rim in meters (`> 0.0`). Defaults to `180_000.0`.
+        moraine_n_bands (int): Number of soft arcuate terminal/recessional
+            moraine swells (`>= 1`). Defaults to `2`.
         outwash_width_m (float): Exterior outwash plain reach beyond the snout
-            in meters (`>= 0.0`). Defaults to `80_000.0`.
+            in meters (`>= 0.0`). Defaults to `120_000.0`.
         outwash_thickness_m (float): Baseline outwash sandur thickness at the
-            snout in meters (`>= 0.0`). Defaults to `45.0`.
+            snout in meters (`>= 0.0`). Defaults to `55.0`.
+        regolith_paint_threshold_m (float): Minimum net glacial deposition
+            (`> 0.0`, meters) required to paint the top solid voxel (`top_k`)
+            with `_ROCK_REGOLITH` (`4`) even when thinner than one voxel slice.
+            Defaults to `15.0`.
         n_workers (int): Numba CPU worker threads (`>= 1`). Defaults to `1`.
         tile_size (int | None): Optional `(y, x)` tile edge length (`None` =
             single full-grid pass). Defaults to `None`.
@@ -14899,6 +15127,12 @@ def glacierize(
         raise ValueError("intensity must be >= 0.0")
     if not math.isfinite(advance_deg) or advance_deg < 0.0 or advance_deg > 360.0:
         raise ValueError("advance_deg must be in [0.0, 360.0]")
+    if margin_warp_amplitude_m < 0.0:
+        raise ValueError("margin_warp_amplitude_m must be >= 0.0")
+    if planation_frac < 0.0 or planation_frac > 1.0:
+        raise ValueError("planation_frac must be in [0.0, 1.0]")
+    if regolith_paint_threshold_m <= 0.0:
+        raise ValueError("regolith_paint_threshold_m must be > 0.0")
     if margin_spread_weight < 0.0 or topo_steer_weight < 0.0:
         raise ValueError("ice-flow weights must be >= 0.0")
     if (
@@ -15008,7 +15242,10 @@ def glacierize(
     if not glacial_gdf.empty and intensity > 0.0:
         sheet_geom = unary_union(list(glacial_gdf.geometry))
         cell_size_m = float(geology_xy_resolution)
-        margin_m = max(float(outwash_width_m), 2.0 * cell_size_m)
+        margin_m = (
+            max(float(outwash_width_m), float(margin_warp_amplitude_m))
+            + 2.0 * cell_size_m
+        )
         r0, r1, c0, c1, grid_x, grid_y, inside_mask, _interior_w = (
             _crop_province_window(
                 sheet_geom,
@@ -15040,10 +15277,18 @@ def glacierize(
                 np.float32(np.inf),
                 dtype=np.float32,
             )
-        d_norm = (
-            dist_in_m
-            / np.float32(max(float(np.max(dist_in_m)), cell_size_m))
-        ).astype(np.float32)
+        inside_mask, dist_in_m, dist_out_m, d_norm = (
+            _warp_glacial_margin_distances(
+                inside_mask,
+                dist_in_m,
+                dist_out_m,
+                grid_x,
+                grid_y,
+                cell_size_m=cell_size_m,
+                margin_warp_amplitude_m=margin_warp_amplitude_m,
+                seed=seed,
+            )
+        )
         vx, vy = _build_ice_flow_field(
             surf_crop,
             inside_mask,
@@ -15075,6 +15320,8 @@ def glacierize(
             geology_xy_resolution=geology_xy_resolution,
             geology_z_resolution=geology_z_resolution,
             seed=seed,
+            scour_base_level_m=scour_base_level_m,
+            planation_frac=planation_frac,
             n_workers=n_workers,
             tile_size=tile_size,
         )
@@ -15118,6 +15365,7 @@ def glacierize(
             surf_crop,
             geology_z_resolution,
             deposit_rock=_ROCK_REGOLITH,
+            regolith_paint_threshold_m=regolith_paint_threshold_m,
         )
 
     _write_geology_volume(
