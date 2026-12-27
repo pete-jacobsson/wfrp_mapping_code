@@ -1,3 +1,28 @@
+# 2026-12-27-009
+Antigrav
+
+
+Please familiarize yourself with the proejct. Next study the most recent output in the runner notebvook. Please assess why is it that all coasts are 100m cliffs and rivers to nowhere build up as 100m deep ravines ona plain at about 100-150m high.
+
+Sink you finding to a new handover document agent_exchange_notes/lowland_evolution
+
+
+
+
+# 2026-12-27-008
+Antigrav
+
+
+OK, lets go to the next item: glaciation. 
+
+First in human terms explain how you would see effects of an ice sheet and how we would model it (what noises we could go for etc.)
+In terms of delivery, it will be a polygon coming from the same .gpkg as other parameters (see "In data: manually defined")
+We can also provide general direction of gl;acial advance, though I would imagine some vector field would be necessary.
+
+
+
+
+
 # 2026-12-27-007
 Antigrav
 

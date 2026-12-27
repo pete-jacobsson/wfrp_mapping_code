@@ -13724,6 +13724,770 @@ def run_erosion_epoch(
     )
 
 
+#####################################################################################
+### GLACIATION (CONTINENTAL ICE SHEETS)
+#####################################################################################
+
+_VALID_FLOW_NOISE_MODES = frozenset({"perlin", "ridged", "worley_f1"})
+_DEFAULT_GLACIAL_SCOUR_ERODIBILITY: dict[int, float] = {
+    _ROCK_AIR: 0.0,
+    _ROCK_SEDIMENTARY: 1.0,
+    _ROCK_METAMORPHIC: 0.20,
+    _ROCK_VOLCANIC: 0.30,
+    _ROCK_REGOLITH: 2.2,
+}
+
+# Glaciation helpers ---------------------------------------------------------------
+
+
+def _load_glacial_epoch(
+    glacial_province_gpkg: str | Path,
+    glacial_province_layer: str,
+    glaciation_epoch: int,
+    epoch_column: str = "glaciation_epoch",
+) -> GeoDataFrame:
+    """
+    Load and validate ice-sheet extent polygons for a single glaciation epoch.
+
+    Expects the minimal manual GeoPackage schema (`epoch_column` and
+    `geometry`; GeoPackage `fid` is auto-managed and not required as a
+    DataFrame column). Returns all valid `Polygon` / `MultiPolygon` features
+    matching `glaciation_epoch` (may be empty if no ice sheet covers that
+    epoch).
+
+    ARGS:
+        glacial_province_gpkg (str | Path): Path to the input GeoPackage
+            containing glacial extent polygons.
+        glacial_province_layer (str): Layer name inside
+            `glacial_province_gpkg` (e.g., `"20261226_glacial_province"`).
+        glaciation_epoch (int): Target glaciation epoch integer to filter on.
+        epoch_column (str): Column name holding the integer glaciation epoch.
+            Defaults to `"glaciation_epoch"`.
+
+    RETURNS:
+        GeoDataFrame: Filtered `GeoDataFrame` (reset 0-based index) containing
+            only valid non-empty `Polygon` / `MultiPolygon` rows for
+            `glaciation_epoch`.
+
+    RAISES:
+        FileNotFoundError: If `glacial_province_gpkg` does not exist.
+        ValueError: If the layer lacks a CRS; if `epoch_column` or `"geometry"`
+            is missing; or if any filtered row has a null, empty, or
+            non-polygonal geometry.
+    """
+    ## 1. Validate Path(glacial_province_gpkg).exists() (else FileNotFoundError).
+    ## 2. Read gdf = gpd.read_file(glacial_province_gpkg, layer=glacial_province_layer).
+    ## 3. Validate gdf.crs is not None (else raise ValueError).
+    ## 4. Validate epoch_column and "geometry" are in gdf.columns (else raise ValueError).
+    ## 5. Filter epoch_gdf = gdf.loc[gdf[epoch_column] == glaciation_epoch].reset_index(drop=True).
+    ## 6. Validate each row's geometry is not None, not empty, and geom_type in {"Polygon", "MultiPolygon"}.
+    ## 7. Return epoch_gdf.
+    raise NotImplementedError("_load_glacial_epoch is not implemented yet")
+
+
+def _build_ice_flow_field(
+    surf_crop: NDArray[np.float32],
+    inside_mask: NDArray[np.bool_],
+    dist_in_m: NDArray[np.float32],
+    grid_x: NDArray[np.float32],
+    grid_y: NDArray[np.float32],
+    advance_deg: float,
+    cell_size_m: float,
+    margin_spread_weight: float,
+    topo_steer_weight: float,
+    seed: int,
+) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
+    """
+    Build a smooth 2D unit ice-flow vector field `(vx, vy)` inside the cropped ice sheet.
+
+    Blends three directional components in world `(East +x, North +y)` space:
+        1. **User general advance direction (`advance_deg`):** Compass bearing
+           ice advances *toward* (`0°/360°=N`, `90°=E`, `180°=S`, `270°=W`),
+           giving `adv_x = sin(radians(advance_deg))`,
+           `adv_y = cos(radians(advance_deg))`.
+        2. **Radial margin-outward spreading:** Negative central-difference
+           gradient of `dist_in_m` (accounting for north-up row indexing:
+           `d_dy = -(dist[r+1, c] - dist[r-1, c]) / (2 * dx)`), weighted near
+           the ice margin by `margin_w = _inverted_smoothstep(0.35, 0.0, d_norm)`
+           so lobes fan perpendicular to the snout.
+        3. **Topographic steering + gentle Perlin deflection:** Downhill unit
+           gradient of lightly smoothed `surf_crop` (4 sweeps of 5-point
+           smoothing with `mode="edge"` replicate padding at crop borders) gated
+           by `min(1.0, slope / 0.03)` so ice streams funnel down pre-existing
+           valleys and deflect around tall massifs, followed by a signed `±15°`
+           low-frequency Perlin angular rotation
+           `angle_deg = (2.0 * p - 1.0) * 15.0`.
+
+    ARGS:
+        surf_crop (NDArray[np.float32]): Cropped 2D `(h, w)` surface elevation
+            in meters.
+        inside_mask (NDArray[np.bool_]): Cropped 2D `(h, w)` boolean ice-sheet
+            mask.
+        dist_in_m (NDArray[np.float32]): Cropped 2D `(h, w)` Euclidean distance
+            inward from the ice margin in meters (`0.0` outside).
+        grid_x (NDArray[np.float32]): Cropped 2D `(h, w)` world x-coordinates.
+        grid_y (NDArray[np.float32]): Cropped 2D `(h, w)` world y-coordinates.
+        advance_deg (float): General compass bearing ice flows *toward* in
+            `[0.0, 360.0]`.
+        cell_size_m (float): Horizontal cell spacing in meters (`> 0.0`).
+        margin_spread_weight (float): Weight (`>= 0.0`) of outward margin-normal
+            spreading near the snout.
+        topo_steer_weight (float): Weight (`>= 0.0`) of downhill valley steering.
+        seed (int): Deterministic RNG seed for low-frequency angular Perlin
+            deflection.
+
+    RETURNS:
+        tuple[NDArray[np.float32], NDArray[np.float32]]: Unit-length `(vx, vy)`
+            flow components of shape `(h, w)` in world `(East, North)` space.
+    """
+    ## 1. Validate shapes, cell_size_m > 0.0, advance_deg finite, weights >= 0.0.
+    ## 2. Compute adv_x = math.sin(math.radians(advance_deg)), adv_y = math.cos(math.radians(advance_deg)).
+    ## 3. Compute d_norm = dist_in_m / max(float(np.max(dist_in_m)), cell_size_m) and
+    ##    margin_w = _inverted_smoothstep(0.35, 0.0, d_norm) masked by inside_mask.
+    ## 4. Compute central-difference outward normal (-d_dx, -d_dy) of dist_in_m (north-up:
+    ##    d_dy = -np.gradient(dist_in_m, cell_size_m, axis=0), d_dx = np.gradient(dist_in_m, cell_size_m, axis=1));
+    ##    normalize where hypot > 1e-6 -> (out_x, out_y).
+    ## 5. Smooth surf_crop with 4 passes of 5-point averaging using np.pad(z, 1, mode="edge")
+    ##    replicate padding at crop borders: (center + N + S + E + W) / 5.0; compute downhill
+    ##    gradient (-dz_dx, -dz_dy) with north-up sign rule, slope = hypot(dz_dx, dz_dy),
+    ##    gate = np.minimum(1.0, slope / 0.03), and unit steer vector (steer_x, steer_y).
+    ## 6. Blend:
+    ##      vx_raw = adv_x + margin_spread_weight * margin_w * out_x + topo_steer_weight * gate * steer_x
+    ##      vy_raw = adv_y + margin_spread_weight * margin_w * out_y + topo_steer_weight * gate * steer_y
+    ## 7. Apply signed +-15 deg Perlin rotation:
+    ##      p = perlin_noise_2d(grid_x * 2.5e-6, grid_y * 2.5e-6, seed)
+    ##      angle_rad = np.radians((2.0 * p - 1.0) * 15.0)
+    ##      vx_rot = vx_raw * np.cos(angle_rad) - vy_raw * np.sin(angle_rad)
+    ##      vy_rot = vx_raw * np.sin(angle_rad) + vy_raw * np.cos(angle_rad)
+    ## 8. Normalize (vx_rot, vy_rot) to unit length (fallback to (adv_x, adv_y) where norm < 1e-6) and return.
+    raise NotImplementedError("_build_ice_flow_field is not implemented yet")
+
+
+def _eval_flow_aligned_noise(
+    grid_x: NDArray[np.float32],
+    grid_y: NDArray[np.float32],
+    vx: NDArray[np.float32],
+    vy: NDArray[np.float32],
+    frequency: float,
+    anisotropy: float,
+    mode: Literal["perlin", "ridged", "worley_f1"],
+    seed: int,
+) -> NDArray[np.float32]:
+    """
+    Evaluate 2D noise stretched along the local ice-flow vector `(vx, vy)`.
+
+    Projects world coordinates into local streamline-aligned coordinates
+    `s_along = grid_x * vx + grid_y * vy` and
+    `s_across = -grid_x * vy + grid_y * vx`, divides `s_along` by `anisotropy`
+    (`>= 1.0`), and dispatches to extant `perlin_noise_2d`,
+    `ridged_multifractal`, or `worley_noise_2d(..., distance_mode="f1")`.
+
+    ARGS:
+        grid_x (NDArray[np.float32]): Cropped 2D `(h, w)` world x-coordinates.
+        grid_y (NDArray[np.float32]): Cropped 2D `(h, w)` world y-coordinates.
+        vx (NDArray[np.float32]): Unit flow x-component of shape `(h, w)`.
+        vy (NDArray[np.float32]): Unit flow y-component of shape `(h, w)`.
+        frequency (float): Cross-flow spatial frequency in cycles/m (`> 0.0`).
+        anisotropy (float): Along-flow stretch ratio (`>= 1.0`; higher = longer
+            streamlined troughs and drumlins).
+        mode (Literal["perlin", "ridged", "worley_f1"]): Extant noise generator
+            to evaluate in streamline coordinates.
+        seed (int): Deterministic RNG seed.
+
+    RETURNS:
+        NDArray[np.float32]: 2D `(h, w)` noise array in `[0.0, 1.0]`.
+    """
+    ## 1. Validate mode in _VALID_FLOW_NOISE_MODES, frequency > 0.0, anisotropy >= 1.0, and shapes match.
+    ## 2. Project:
+    ##      s_along = grid_x * vx + grid_y * vy
+    ##      s_across = -grid_x * vy + grid_y * vx
+    ##      u = (s_along / anisotropy) * frequency
+    ##      v = s_across * frequency
+    ## 3. Dispatch:
+    ##      - "perlin": return perlin_noise_2d(u, v, seed)
+    ##      - "ridged": return ridged_multifractal(u, v, seed, frequency=1.0, octaves=3)
+    ##      - "worley_f1": return np.clip(worley_noise_2d(u, v, seed, distance_mode="f1"), 0.0, 1.0)
+    raise NotImplementedError("_eval_flow_aligned_noise is not implemented yet")
+
+
+def _sync_glacial_geology_crop(
+    vol_crop: NDArray[np.uint8],
+    surf_before_m: NDArray[np.float32],
+    surf_after_m: NDArray[np.float32],
+    geology_z_resolution: int,
+    deposit_rock: int = _ROCK_REGOLITH,
+    min_change_m: float = 1.0,
+) -> None:
+    """
+    Sync cropped 3D geology voxels to updated glacial continuous surface elevation.
+
+    Only modifies columns whose elevation changed by more than `min_change_m`
+    (preserving untouched terrain bit-identical):
+        - Scoured / kettle-excavated columns (`top_k_after < top_k_before`):
+          clears removed slices to `_ROCK_AIR` (`0`), exposing underlying
+          sedimentary or crystalline metamorphic shield bedrock (`2`).
+        - Deposited columns (`top_k_after > top_k_before`, drumlins / moraines /
+          outwash): fills newly raised slices with `deposit_rock`
+          (`_ROCK_REGOLITH = 4`).
+
+    ARGS:
+        vol_crop (NDArray[np.uint8]): Mutable cropped 3D `(n_z, h, w)` geology
+            array updated in-place.
+        surf_before_m (NDArray[np.float32]): Cropped 2D `(h, w)` surface
+            elevation in meters prior to the glacial pass.
+        surf_after_m (NDArray[np.float32]): Cropped 2D `(h, w)` surface
+            elevation in meters after the glacial pass.
+        geology_z_resolution (int): Vertical voxel thickness in meters (`> 0`).
+        deposit_rock (int): Rock code written into newly deposited slices.
+            Defaults to `_ROCK_REGOLITH` (`4`).
+        min_change_m (float): Minimum `|surf_after_m - surf_before_m|` in
+            meters required to trigger a voxel column update. Defaults to `1.0`.
+    """
+    ## 1. Validate shapes, geology_z_resolution > 0, deposit_rock in _VALID_ROCK_TYPES.
+    ## 2. Extract top_k_before via extant _extract_top_k_kernel(vol_crop, top_k_before, _ROCK_AIR).
+    ## 3. For each (r, c) where abs(surf_after_m[r, c] - surf_before_m[r, c]) > min_change_m:
+    ##      - top_k_after = clamp(
+    ##            int(math.floor((surf_after_m[r, c] - _GEOLOGY_FLOOR_ELEV_M) / geology_z_resolution)) - 1,
+    ##            -1, n_z - 1
+    ##        )
+    ##      - prev_k = int(top_k_before[r, c])
+    ##      - If top_k_after < prev_k:
+    ##          vol_crop[top_k_after + 1 : prev_k + 1, r, c] = _ROCK_AIR
+    ##      - Elif top_k_after > prev_k:
+    ##          vol_crop[prev_k + 1 : top_k_after + 1, r, c] = deposit_rock
+    raise NotImplementedError("_sync_glacial_geology_crop is not implemented yet")
+
+
+def _apply_glacial_scour_crop(
+    vol_crop: NDArray[np.uint8],
+    surf_crop: NDArray[np.float32],
+    sink_crop: NDArray[np.bool_],
+    inside_mask: NDArray[np.bool_],
+    d_norm: NDArray[np.float32],
+    grid_x: NDArray[np.float32],
+    grid_y: NDArray[np.float32],
+    vx: NDArray[np.float32],
+    vy: NDArray[np.float32],
+    intensity: float,
+    scour_depth_m: float,
+    trough_depth_m: float,
+    scour_anisotropy: float,
+    smoothing_passes: int,
+    scour_erodibility_by_rock: Mapping[int, float],
+    geology_xy_resolution: int,
+    geology_z_resolution: int,
+    seed: int,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> float:
+    """
+    Execute interior ice-sheet stripping, flow-aligned trough gouging, and peak rounding.
+
+    Operates in-place on `vol_crop` and `surf_crop` inside the ice-sheet core
+    (`d_norm > 0.20`, land cells `inside_mask & ~sink_crop`):
+        1. Reads current surface rock (`_extract_top_k_kernel` +
+           `_extract_surface_rock_kernel`) and weights stripping by
+           `scour_erodibility_by_rock` (higher = more scour: regolith `2.2×` >
+           sedimentary `1.0×` >> volcanic `0.30×` > metamorphic `0.20×`),
+           naturally unroofing bare metamorphic shield bedrock (`2`).
+        2. Adds anisotropic flow-aligned ridged gouges
+           (`_eval_flow_aligned_noise(..., mode="ridged")`) to carve elongated
+           lake troughs and coastal fjords.
+        3. Runs `smoothing_passes` of extant `_diffusion_sweep_kernel`
+           (`coeff = 0.18`, pinning `~inside_mask | sink_crop` fixed) to round
+           sharp pre-glacial summits into glaciated whaleback domes.
+        4. Syncs stripped voxels immediately via `_sync_glacial_geology_crop`
+           so subsequent drumlin/moraine regolith deposits sit directly on top
+           of the newly exposed substrate.
+
+    ARGS:
+        vol_crop (NDArray[np.uint8]): Mutable cropped 3D `(n_z, h, w)` geology
+            volume updated in-place.
+        surf_crop (NDArray[np.float32]): Mutable cropped 2D `(h, w)` continuous
+            surface elevation in meters updated in-place.
+        sink_crop (NDArray[np.bool_]): Cropped 2D `(h, w)` ocean sink mask
+            (pinned unchanged).
+        inside_mask (NDArray[np.bool_]): Cropped 2D `(h, w)` ice-sheet mask.
+        d_norm (NDArray[np.float32]): Normalized interior distance in `[0, 1]`.
+        grid_x (NDArray[np.float32]): Cropped 2D `(h, w)` world x-coordinates.
+        grid_y (NDArray[np.float32]): Cropped 2D `(h, w)` world y-coordinates.
+        vx (NDArray[np.float32]): Unit ice-flow x-component of shape `(h, w)`.
+        vy (NDArray[np.float32]): Unit ice-flow y-component of shape `(h, w)`.
+        intensity (float): Positive ice-sheet magnitude multiplier.
+        scour_depth_m (float): Baseline broad interior stripping depth in
+            meters (`>= 0.0`).
+        trough_depth_m (float): Baseline flow-aligned trough/fjord gouge depth
+            in meters (`>= 0.0`).
+        scour_anisotropy (float): Along-flow elongation factor (`>= 1.0`).
+        smoothing_passes (int): Peak-rounding diffusion sweeps inside the ice
+            sheet (`>= 0`).
+        scour_erodibility_by_rock (Mapping[int, float]): Complete rock-code
+            (`0`–`4`) glacial scour erodibility multipliers (higher = more
+            easily stripped).
+        geology_xy_resolution (int): Horizontal cell size in meters (`> 0`).
+        geology_z_resolution (int): Vertical voxel thickness in meters (`> 0`).
+        seed (int): Deterministic RNG seed.
+        n_workers (int): Numba worker threads (`>= 1`). Defaults to `1`.
+        tile_size (int | None): Optional tile size (`None` = single pass).
+            Defaults to `None`.
+
+    RETURNS:
+        float: Total net rock volume scoured (`m^3`, `>= 0.0`) for mass-aware
+            scaling of terminal moraines and outwash plains.
+    """
+    ## 1. Record surf_before = surf_crop.copy(); build 5-element float32 erod_lut from scour_erodibility_by_rock.
+    ## 2. Extract top_k & surface_rock via extant _extract_top_k_kernel + _extract_surface_rock_kernel.
+    ## 3. Compute active_land = inside_mask & ~sink_crop and
+    ##    scour_w = _smoothstep(0.20, 0.55, d_norm) * active_land.
+    ## 4. Evaluate flow-aligned ridged troughs:
+    ##      trough_n = _eval_flow_aligned_noise(grid_x, grid_y, vx, vy, frequency=1.8e-5,
+    ##                                          anisotropy=scour_anisotropy, mode="ridged", seed=seed + 11)
+    ## 5. Compute rock-weighted scour delta:
+    ##      erod = erod_lut[surface_rock]
+    ##      dz_scour = (scour_depth_m + trough_depth_m * trough_n) * intensity * scour_w * erod
+    ##      dz_scour = np.minimum(dz_scour, 3.0 * (scour_depth_m + trough_depth_m) * intensity)
+    ##      surf_crop -= dz_scour
+    ## 6. If smoothing_passes > 0:
+    ##      pin_mask = ~active_land (plus 1-cell crop border set True)
+    ##      for _pass in range(smoothing_passes):
+    ##          for row0, row1, col0, col1 in _iter_xy_tiles(h, w, tile_size):
+    ##              _diffusion_sweep_kernel(z_a, z_b, pin_mask, 0.18, row0, row1, col0, col1)
+    ##          swap z_a, z_b -> write back to surf_crop.
+    ## 7. Ensure ocean sinks unchanged: surf_crop[sink_crop] = surf_before[sink_crop].
+    ## 8. Sync stripped voxels immediately:
+    ##      _sync_glacial_geology_crop(vol_crop, surf_before, surf_crop, geology_z_resolution)
+    ## 9. Return float(np.sum(np.maximum(0.0, surf_before - surf_crop))) * (float(geology_xy_resolution) ** 2).
+    raise NotImplementedError("_apply_glacial_scour_crop is not implemented yet")
+
+
+def _apply_drumlin_kettle_crop(
+    surf_crop: NDArray[np.float32],
+    sink_crop: NDArray[np.bool_],
+    inside_mask: NDArray[np.bool_],
+    d_norm: NDArray[np.float32],
+    grid_x: NDArray[np.float32],
+    grid_y: NDArray[np.float32],
+    vx: NDArray[np.float32],
+    vy: NDArray[np.float32],
+    intensity: float,
+    drumlin_height_m: float,
+    kettle_depth_m: float,
+    drumlin_anisotropy: float,
+    seed: int,
+) -> NDArray[np.float32]:
+    """
+    Synthesize flow-aligned drumlin hummocks and kettle-lake pockets in the mid-belt.
+
+    Operates across the subglacial flow belt (`0.10 < d_norm < 0.60`, land cells
+    only), adding elongated low till hills (`_eval_flow_aligned_noise(...,
+    mode="perlin")`) and excavating shallow Worley-centered kettle depressions
+    (`_eval_flow_aligned_noise(..., mode="worley_f1")`).
+
+    ARGS:
+        surf_crop (NDArray[np.float32]): Mutable cropped 2D `(h, w)` surface
+            elevation in meters updated in-place.
+        sink_crop (NDArray[np.bool_]): Cropped 2D `(h, w)` ocean sink mask.
+        inside_mask (NDArray[np.bool_]): Cropped 2D `(h, w)` ice-sheet mask.
+        d_norm (NDArray[np.float32]): Normalized interior distance in `[0, 1]`.
+        grid_x (NDArray[np.float32]): Cropped 2D `(h, w)` world x-coordinates.
+        grid_y (NDArray[np.float32]): Cropped 2D `(h, w)` world y-coordinates.
+        vx (NDArray[np.float32]): Unit ice-flow x-component of shape `(h, w)`.
+        vy (NDArray[np.float32]): Unit ice-flow y-component of shape `(h, w)`.
+        intensity (float): Positive ice-sheet magnitude multiplier.
+        drumlin_height_m (float): Baseline elongated drumlin hill amplitude in
+            meters (`>= 0.0`).
+        kettle_depth_m (float): Baseline kettle-lake depression depth in meters
+            (`>= 0.0`).
+        drumlin_anisotropy (float): Along-flow drumlin stretch ratio (`>= 1.0`).
+        seed (int): Deterministic RNG seed.
+
+    RETURNS:
+        NDArray[np.float32]: Signed 2D `(h, w)` elevation delta applied to
+            `surf_crop` (positive on drumlins, negative in kettles).
+    """
+    ## 1. Compute belt_w = _smoothstep(0.10, 0.25, d_norm) * _inverted_smoothstep(0.60, 0.35, d_norm) * (inside_mask & ~sink_crop).
+    ## 2. Evaluate elongated drumlin bumps:
+    ##      drum_n = _eval_flow_aligned_noise(grid_x, grid_y, vx, vy, frequency=3.5e-5,
+    ##                                        anisotropy=drumlin_anisotropy, mode="perlin", seed=seed + 21)
+    ##      drumlin_h = drumlin_height_m * intensity * belt_w * (drum_n ** 1.5)
+    ## 3. Evaluate Worley kettle-lake pockets:
+    ##      kettle_f1 = _eval_flow_aligned_noise(grid_x, grid_y, vx, vy, frequency=2.5e-5,
+    ##                                           anisotropy=max(1.5, drumlin_anisotropy * 0.5),
+    ##                                           mode="worley_f1", seed=seed + 22)
+    ##      kettle_cut = kettle_depth_m * intensity * belt_w * _inverted_smoothstep(0.35, 0.0, kettle_f1)
+    ## 4. delta_mid = (drumlin_h - kettle_cut).astype(np.float32)
+    ## 5. surf_crop += delta_mid; return delta_mid.
+    raise NotImplementedError("_apply_drumlin_kettle_crop is not implemented yet")
+
+
+def _apply_moraine_outwash_crop(
+    surf_crop: NDArray[np.float32],
+    sink_crop: NDArray[np.bool_],
+    inside_mask: NDArray[np.bool_],
+    dist_in_m: NDArray[np.float32],
+    dist_out_m: NDArray[np.float32],
+    grid_x: NDArray[np.float32],
+    grid_y: NDArray[np.float32],
+    intensity: float,
+    moraine_height_m: float,
+    moraine_belt_width_m: float,
+    moraine_n_bands: int,
+    outwash_width_m: float,
+    outwash_thickness_m: float,
+    scoured_volume_m3: float,
+    cell_size_m: float,
+    seed: int,
+) -> NDArray[np.float32]:
+    """
+    Build arcuate terminal/recessional moraines and exterior outwash plains (sandurs).
+
+    Synthesizes scalloped, meltwater-breached moraine bands along the inside
+    margin (`0 < dist_in_m <= moraine_belt_width_m`) and a valley-hugging
+    outwash apron just outside the snout (`0 < dist_out_m <= outwash_width_m`),
+    capped so total deposited volume never exceeds `1.25 * scoured_volume_m3`
+    when upstream scour occurred.
+
+    ARGS:
+        surf_crop (NDArray[np.float32]): Mutable cropped 2D `(h, w)` surface
+            elevation in meters updated in-place.
+        sink_crop (NDArray[np.bool_]): Cropped 2D `(h, w)` ocean sink mask.
+        inside_mask (NDArray[np.bool_]): Cropped 2D `(h, w)` ice-sheet mask.
+        dist_in_m (NDArray[np.float32]): Distance inward from margin in meters.
+        dist_out_m (NDArray[np.float32]): Distance outward from margin in
+            meters.
+        grid_x (NDArray[np.float32]): Cropped 2D `(h, w)` world x-coordinates.
+        grid_y (NDArray[np.float32]): Cropped 2D `(h, w)` world y-coordinates.
+        intensity (float): Positive ice-sheet magnitude multiplier.
+        moraine_height_m (float): Baseline outer terminal moraine peak height
+            in meters (`>= 0.0`).
+        moraine_belt_width_m (float): Width of the marginal moraine zone in
+            meters (`> 0.0` when `moraine_height_m > 0.0`).
+        moraine_n_bands (int): Number of arcuate moraine bands (`>= 1`; outer
+            terminal ridge tallest, inner recessional ridges progressively
+            lower).
+        outwash_width_m (float): Exterior outwash plain reach beyond the ice
+            margin in meters (`>= 0.0`).
+        outwash_thickness_m (float): Baseline outwash sandur thickness at the
+            margin in meters (`>= 0.0`).
+        scoured_volume_m3 (float): Net rock volume (`m^3`) scoured upstream in
+            `_apply_glacial_scour_crop` used to cap deposited volume.
+        cell_size_m (float): Horizontal cell spacing in meters (`> 0.0`).
+        seed (int): Deterministic RNG seed for lobe warping and breach gaps.
+
+    RETURNS:
+        NDArray[np.float32]: Non-negative 2D `(h, w)` deposited thickness field
+            added to `surf_crop` (written to voxels as `_ROCK_REGOLITH = 4`).
+    """
+    ## 1. Initialize moraine_raw = zeros, outwash_raw = zeros (float32).
+    ## 2. Terminal & recessional moraines (if moraine_height_m > 0.0 and moraine_belt_width_m > 0.0):
+    ##      - Warp dist_in_m with low-freq Perlin:
+    ##          p_warp = perlin_noise_2d(grid_x * 4.0e-6, grid_y * 4.0e-6, seed + 31)
+    ##          d_warped = dist_in_m + (2.0 * p_warp - 1.0) * (0.25 * moraine_belt_width_m)
+    ##      - Active belt: inside_mask & ~sink_crop & (d_warped > 0.0) & (d_warped <= moraine_belt_width_m)
+    ##      - u = clip(d_warped / moraine_belt_width_m, 0.0, 1.0)
+    ##      - bands = (0.5 * (1.0 - cos(2.0 * pi * moraine_n_bands * u))) ** 1.5 * (1.0 - 0.55 * u)
+    ##      - Meltwater breach gaps: breach_w = 0.35 + 0.65 * perlin_noise_2d(grid_x * 1.2e-5, grid_y * 1.2e-5, seed + 32)
+    ##      - moraine_raw[active] = moraine_height_m * intensity * bands[active] * breach_w[active]
+    ## 3. Exterior outwash plain / sandur (if outwash_thickness_m > 0.0 and outwash_width_m > 0.0):
+    ##      - margin_land = inside_mask & ~sink_crop & (dist_in_m <= 2.0 * cell_size_m)
+    ##      - If np.any(margin_land):  # skip outwash when ice margin has no land cells (e.g., all-ocean sheet)
+    ##          * Active apron: ~inside_mask & ~sink_crop & (dist_out_m > 0.0) & (dist_out_m <= outwash_width_m)
+    ##          * u_out = dist_out_m / outwash_width_m
+    ##          * apron_w = exp(-2.5 * u_out) * (1.0 - u_out)
+    ##          * margin_elev = float(np.median(surf_crop[margin_land]))
+    ##          * valley_w = np.clip(
+    ##                _inverted_smoothstep(margin_elev + 400.0, margin_elev - 100.0, surf_crop),
+    ##                0.15, 1.0
+    ##            )
+    ##          * outwash_raw[active] = outwash_thickness_m * intensity * apron_w[active] * valley_w[active]
+    ## 4. Mass-conservation cap:
+    ##      dep_m = (moraine_raw + outwash_raw).astype(np.float32)
+    ##      raw_vol = float(np.sum(dep_m)) * (cell_size_m ** 2)
+    ##      if scoured_volume_m3 > 0.0 and raw_vol > 1.25 * scoured_volume_m3:
+    ##          dep_m *= np.float32((1.25 * scoured_volume_m3) / raw_vol)
+    ## 5. surf_crop += dep_m; return dep_m.
+    raise NotImplementedError("_apply_moraine_outwash_crop is not implemented yet")
+
+
+# End Glaciation helpers -----------------------------------------------------------
+
+
+def glacierize(
+    glacial_province_gpkg: str | Path,
+    glacial_province_layer: str,
+    glaciation_epoch: int,
+    input_geology_raster_path: str | Path,
+    output_geology_raster_path: str | Path,
+    geology_z_resolution: int,
+    seed: int,
+    epoch_column: str = "glaciation_epoch",
+    input_surface_raster_path: str | Path | None = None,
+    output_surface_raster_path: str | Path | None = None,
+    ocean_mask_gpkg: str | Path | None = None,
+    ocean_mask_layer: str | None = None,
+    ocean_mask_name: str = "Ocean",
+    advance_deg: float = 180.0,
+    intensity: float = 1.0,
+    margin_spread_weight: float = 0.85,
+    topo_steer_weight: float = 0.45,
+    scour_depth_m: float = 180.0,
+    trough_depth_m: float = 220.0,
+    scour_anisotropy: float = 4.5,
+    smoothing_passes: int = 3,
+    scour_erodibility_by_rock: Mapping[int, float] | None = None,
+    drumlin_height_m: float = 45.0,
+    kettle_depth_m: float = 35.0,
+    drumlin_anisotropy: float = 4.0,
+    moraine_height_m: float = 110.0,
+    moraine_belt_width_m: float = 90_000.0,
+    moraine_n_bands: int = 2,
+    outwash_width_m: float = 80_000.0,
+    outwash_thickness_m: float = 45.0,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+    verbose: bool = True,
+) -> None:
+    """
+    Simulate one continental ice-sheet glaciation epoch on the 3D geology volume.
+
+    Loads user-defined ice-sheet extent polygon(s) for `glaciation_epoch` from
+    `glacial_province_gpkg` (minimal schema: `fid`, `epoch_column`, `geometry`),
+    dissolves overlapping polygons of the same epoch into one coherent ice
+    sheet, synthesizes a 2D ice-flow vector field (`_build_ice_flow_field`),
+    and applies three concentric glacial zones in geology space:
+        1. **Interior scour zone** (`_apply_glacial_scour_crop`): strips loose
+           regolith (`4`) and sedimentary cover (`1`) to unroof resistant
+           metamorphic shield bedrock (`2`), gouges flow-aligned troughs/fjords,
+           and rounds sharp pre-glacial peaks.
+        2. **Mid-belt drumlins & kettles** (`_apply_drumlin_kettle_crop`):
+           sculpts elongated till hills and shallow kettle-lake depressions.
+        3. **Marginal moraines & outwash plain** (`_apply_moraine_outwash_crop`):
+           deposits scalloped arcuate terminal/recessional moraines and an
+           exterior valley-hugging sandur apron (`_ROCK_REGOLITH = 4`), mass-
+           capped by upstream scoured rock volume.
+
+    Operates strictly in geology space; high-resolution DEM updates remain the
+    domain of `update_topography()`.
+
+    REQUIREMENTS FOR `update_topography()` COMPATIBILITY:
+        1. Continuous `float32` surface tracking: accepts an optional
+           `input_surface_raster_path` and writes `output_surface_raster_path`
+           (single-band `float32` matching the geology grid). Passing
+           `(surface_before, surface_after)` to `update_topography()` preserves
+           smooth `30–110 m` moraines, drumlins, and shallow kettle basins
+           without `100 m` voxel stair-stepping.
+        2. Preserve geology grid identity: writes the output 3D geology raster
+           with the exact `(n_z, height, width)`, `uint8` dtype, `CRS`, and
+           `Affine` transform of `input_geology_raster_path`.
+        3. Base-level ocean pinning: accepts optional `ocean_mask_gpkg` /
+           `ocean_mask_layer` / `ocean_mask_name` (`_rasterize_ocean_sink_mask`
+           selects `Type == "ocean"`) so marine cells remain pinned untouched.
+        4. Downstream `update_topography()` usage note: glacial scour creates
+           negative deltas while moraines/outwash create positive deltas, so
+           call `update_topography()` with `clamp_micro_relief_to_base=False`
+           and `fluvial_erosion_steps=0` (or `1` if light post-glacial meltwater
+           dissection is desired).
+
+    PARALLELIZATION & PERFORMANCE:
+        - Runs strictly on the padded crop around the dissolved ice-sheet
+          polygon using Numba CPU kernels (`_squared_edt_2d`,
+          `_extract_top_k_kernel`, `_diffusion_sweep_kernel`) and vectorized
+          extant noise functions (`~1–2 s` on a `5 km` dev grid; scales cleanly
+          across `n_workers` threads at `500 m` production resolution).
+
+    ARGS:
+        glacial_province_gpkg (str | Path): Path to the input GeoPackage
+            containing glacial extent polygons.
+        glacial_province_layer (str): Layer name inside
+            `glacial_province_gpkg` (e.g., `"20261226_glacial_province"`).
+        glaciation_epoch (int): Integer glaciation epoch to simulate.
+        input_geology_raster_path (str | Path): Path to the input 3D `uint8`
+            geology GeoTIFF.
+        output_geology_raster_path (str | Path): Destination path for the
+            glaciated 3D `uint8` geology GeoTIFF.
+        geology_z_resolution (int): Vertical slice thickness of the geology
+            raster in meters (`> 0`).
+        seed (int): Deterministic RNG seed for flow deflection, troughs,
+            drumlins, kettles, and moraine lobe warping.
+        epoch_column (str): Column name in `glacial_province_layer` storing the
+            integer glaciation epoch. Defaults to `"glaciation_epoch"`.
+        input_surface_raster_path (str | Path | None): Optional continuous
+            surface elevation GeoTIFF prior to glaciation. Resampled onto the
+            geology grid if needed; initialized from voxels when `None`.
+            Defaults to `None`.
+        output_surface_raster_path (str | Path | None): Optional destination
+            path for the glaciated single-band `float32` continuous surface
+            GeoTIFF. Defaults to `None`.
+        ocean_mask_gpkg (str | Path | None): Optional GeoPackage containing the
+            ocean polygon (`Type == "ocean"`). Must be paired with
+            `ocean_mask_layer`. Defaults to `None`.
+        ocean_mask_layer (str | None): Layer name inside `ocean_mask_gpkg`.
+            Defaults to `None`.
+        ocean_mask_name (str): Retained for signature parity with
+            `elevate_geology` / `run_erosion_epoch`; `_rasterize_ocean_sink_mask`
+            filters strictly by `Type == "ocean"`. Defaults to `"Ocean"`.
+        advance_deg (float): General compass bearing ice advances *toward* in
+            `[0.0, 360.0]` (`0°/360°=N`, `90°=E`, `180°=S`, `270°=W`). Defaults
+            to `180.0` (southward advance).
+        intensity (float): Positive magnitude multiplier (`>= 0.0`; `0.0`
+            copies input unchanged) scaling scour depth, drumlin/kettle relief,
+            moraine height, and outwash thickness. Defaults to `1.0`.
+        margin_spread_weight (float): Weight (`>= 0.0`) blending radial outward
+            margin flow near the snout. Defaults to `0.85`.
+        topo_steer_weight (float): Weight (`>= 0.0`) blending downhill
+            topographic valley steering. Defaults to `0.45`.
+        scour_depth_m (float): Baseline broad interior stripping depth in
+            meters (`>= 0.0`). Defaults to `180.0`.
+        trough_depth_m (float): Baseline flow-aligned trough/fjord gouge depth
+            in meters (`>= 0.0`). Defaults to `220.0`.
+        scour_anisotropy (float): Along-flow elongation ratio (`>= 1.0`) for
+            scour troughs. Defaults to `4.5`.
+        smoothing_passes (int): Peak-rounding diffusion sweeps inside the ice
+            sheet (`>= 0`). Defaults to `3`.
+        scour_erodibility_by_rock (Mapping[int, float] | None): Optional per-rock
+            glacial scour erodibility overrides keyed by rock code (`0`–`4`;
+            higher = more easily stripped). Missing keys default to
+            `_DEFAULT_GLACIAL_SCOUR_ERODIBILITY`. Defaults to `None`.
+        drumlin_height_m (float): Baseline mid-belt drumlin height in meters
+            (`>= 0.0`). Defaults to `45.0`.
+        kettle_depth_m (float): Baseline mid-belt kettle depression depth in
+            meters (`>= 0.0`). Defaults to `35.0`.
+        drumlin_anisotropy (float): Along-flow drumlin stretch ratio (`>= 1.0`).
+            Defaults to `4.0`.
+        moraine_height_m (float): Baseline outer terminal moraine peak height
+            in meters (`>= 0.0`). Defaults to `110.0`.
+        moraine_belt_width_m (float): Width of the marginal moraine zone inside
+            the rim in meters (`> 0.0`). Defaults to `90_000.0`.
+        moraine_n_bands (int): Number of arcuate terminal/recessional moraine
+            bands (`>= 1`). Defaults to `2`.
+        outwash_width_m (float): Exterior outwash plain reach beyond the snout
+            in meters (`>= 0.0`). Defaults to `80_000.0`.
+        outwash_thickness_m (float): Baseline outwash sandur thickness at the
+            snout in meters (`>= 0.0`). Defaults to `45.0`.
+        n_workers (int): Numba CPU worker threads (`>= 1`). Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length (`None` =
+            single full-grid pass). Defaults to `None`.
+        verbose (bool): If `True`, log timing, scoured volume, and rock counts
+            via `_log_sim(..., flush=True)`. Defaults to `True`.
+
+    RETURNS:
+        None: Writes the glaciated 3D `uint8` geology GeoTIFF to
+            `output_geology_raster_path` and, when provided, updated single-band
+            `float32` continuous surface GeoTIFF to `output_surface_raster_path`.
+
+    RAISES:
+        FileNotFoundError: If `glacial_province_gpkg`,
+            `input_geology_raster_path`, or any provided optional input raster
+            or ocean mask GeoPackage does not exist.
+        ValueError: If CRS values are missing or do not match (via
+            `cross_check_crs`); if geology grid validation fails; if the
+            dissolved ice-sheet geometry does not overlap the geology grid
+            (raised by `_crop_province_window`); if scalar parameters fail
+            bounds checks (`geology_z_resolution <= 0`, `intensity < 0`,
+            `advance_deg` outside `[0, 360]`, `moraine_n_bands < 1`,
+            `moraine_belt_width_m <= 0`, etc.); or if ocean mask args are
+            unpaired.
+
+    TESTS:
+        - Unit tests for `_load_glacial_epoch` (epoch filter, schema/CRS
+          validation), `_build_ice_flow_field` (unit length, advance_deg
+          direction, outward margin fan), `_eval_flow_aligned_noise`,
+          `_apply_glacial_scour_crop` (metamorphic resists scour vs sedimentary/
+          regolith, positive scoured volume), `_apply_drumlin_kettle_crop`,
+          `_apply_moraine_outwash_crop` (arcuate moraine + mass cap + exterior
+          outwash), `_sync_glacial_geology_crop`, and `glacierize` (empty epoch
+          or `intensity == 0.0` copies cleanly; ocean sinks stay pinned).
+        - Visual end-to-end validation via the dev runner notebook.
+    """
+    ## 1. Validate scalar parameters (geology_z_resolution > 0, intensity >= 0.0,
+    ##    0.0 <= advance_deg <= 360.0, weights >= 0.0, depths/heights/widths >= 0.0,
+    ##    scour_anisotropy >= 1.0, drumlin_anisotropy >= 1.0, smoothing_passes >= 0,
+    ##    moraine_belt_width_m > 0.0, moraine_n_bands >= 1, ocean_mask args paired),
+    ##    validate n_workers/tile_size via _validate_n_workers_tile_size, call _configure_numba(n_workers).
+    ## 2. Load & validate ice-sheet polygons for glaciation_epoch via
+    ##    glacial_gdf = _load_glacial_epoch(glacial_province_gpkg, glacial_province_layer,
+    ##                                      glaciation_epoch, epoch_column=epoch_column).
+    ## 3. Read 3D geology volume via extant _infer_geology_grid + _read_geology_volume + _validate_geology_grid;
+    ##    verify _north_up_square_pixels(geology_transform).
+    ## 4. Cross-check CRS alignment via cross_check_crs(glacial_gdf.crs, geology_crs) (else raise ValueError).
+    ## 5. Initialize continuous float32 surface_m via extant _resample_surface_to_geology (if input_surface_raster_path)
+    ##    else extant _surface_from_geology_volume(geology_volume, geology_z_resolution).
+    ## 6. Build ocean sink_mask (exact same pattern as elevate_geology / run_erosion_epoch):
+    ##      - If ocean_mask_gpkg is not None: verify CRS via cross_check_crs and call _rasterize_ocean_sink_mask(...)
+    ##      - Else: sink_mask = surface_m <= 0.0
+    ## 7. Merge _DEFAULT_GLACIAL_SCOUR_ERODIBILITY with scour_erodibility_by_rock (validate keys 0..4, values >= 0.0).
+    ## 8. If glacial_gdf.empty or intensity == 0.0:
+    ##      Skip glacial modification entirely (step 9 still writes the unchanged geology_volume
+    ##      and, when requested, the initialized surface_m as a clean copy).
+    ##    Else:
+    ##      a. Dissolve overlapping polygons of the same epoch into one coherent ice sheet:
+    ##           sheet_geom = unary_union(list(glacial_gdf.geometry))
+    ##      b. Crop window padded by max(outwash_width_m, 2.0 * cell_size_m) via extant _crop_province_window
+    ##         (raises ValueError if sheet_geom does not overlap the geology grid):
+    ##           r0, r1, c0, c1, grid_x, grid_y, inside_mask, _interior_w = _crop_province_window(
+    ##               sheet_geom, geology_affine, (height, width), margin_m=margin_m
+    ##           )
+    ##           vol_crop = geology_volume[:, r0:r1, c0:c1]
+    ##           surf_crop = surface_m[r0:r1, c0:c1]
+    ##           sink_crop = sink_mask[r0:r1, c0:c1]
+    ##      c. Compute finite inward & outward Euclidean margin distances:
+    ##           - If np.any(~inside_mask):
+    ##               # Normal case (including an ice sheet touching a northern/outer map edge):
+    ##               # unpadded _squared_edt_2d(~inside_mask) is finite everywhere AND does NOT
+    ##               # create a fake terminal moraine wall along the map edge where ice enters!
+    ##               dist_in_m = np.sqrt(_squared_edt_2d(~inside_mask)).astype(np.float32) * cell_size_m
+    ##           - Else (degenerate case: ice covers 100% of the crop):
+    ##               # Fall back to padded extant _distance_to_false_px so dist_in_m stays finite.
+    ##               dist_in_m = _distance_to_false_px(inside_mask) * cell_size_m
+    ##           - If np.any(inside_mask):
+    ##               dist_out_m = np.sqrt(_squared_edt_2d(inside_mask)).astype(np.float32) * cell_size_m
+    ##           - Else:
+    ##               dist_out_m = np.full(inside_mask.shape, np.float32(np.inf), dtype=np.float32)
+    ##           - d_norm = dist_in_m / max(float(np.max(dist_in_m)), cell_size_m)
+    ##      d. Build 2D unit ice-flow vector field:
+    ##           vx, vy = _build_ice_flow_field(
+    ##               surf_crop, inside_mask, dist_in_m, grid_x, grid_y,
+    ##               advance_deg=advance_deg, cell_size_m=cell_size_m,
+    ##               margin_spread_weight=margin_spread_weight,
+    ##               topo_steer_weight=topo_steer_weight, seed=seed,
+    ##           )
+    ##      e. Interior scour, trough gouging, peak rounding & immediate voxel strip:
+    ##           scoured_vol_m3 = _apply_glacial_scour_crop(
+    ##               vol_crop, surf_crop, sink_crop, inside_mask, d_norm,
+    ##               grid_x, grid_y, vx, vy, intensity=intensity,
+    ##               scour_depth_m=scour_depth_m, trough_depth_m=trough_depth_m,
+    ##               scour_anisotropy=scour_anisotropy, smoothing_passes=smoothing_passes,
+    ##               scour_erodibility_by_rock=merged_scour_lut,
+    ##               geology_xy_resolution=geology_xy_resolution,
+    ##               geology_z_resolution=geology_z_resolution,
+    ##               seed=seed, n_workers=n_workers, tile_size=tile_size,
+    ##           )
+    ##      f. Record surf_post_scour = surf_crop.copy(); run mid-belt drumlins/kettles and
+    ##         marginal moraines/outwash:
+    ##           _apply_drumlin_kettle_crop(
+    ##               surf_crop, sink_crop, inside_mask, d_norm, grid_x, grid_y, vx, vy,
+    ##               intensity=intensity, drumlin_height_m=drumlin_height_m,
+    ##               kettle_depth_m=kettle_depth_m, drumlin_anisotropy=drumlin_anisotropy, seed=seed,
+    ##           )
+    ##           _apply_moraine_outwash_crop(
+    ##               surf_crop, sink_crop, inside_mask, dist_in_m, dist_out_m, grid_x, grid_y,
+    ##               intensity=intensity, moraine_height_m=moraine_height_m,
+    ##               moraine_belt_width_m=moraine_belt_width_m, moraine_n_bands=moraine_n_bands,
+    ##               outwash_width_m=outwash_width_m, outwash_thickness_m=outwash_thickness_m,
+    ##               scoured_volume_m3=scoured_vol_m3, cell_size_m=cell_size_m, seed=seed,
+    ##           )
+    ##      g. Sync deposited till/moraines/outwash (rock 4) & excavated kettles (rock 0):
+    ##           _sync_glacial_geology_crop(
+    ##               vol_crop, surf_post_scour, surf_crop, geology_z_resolution,
+    ##               deposit_rock=_ROCK_REGOLITH,
+    ##           )
+    ## 9. Write updated 3D geology via extant _write_geology_volume(...) and optional continuous
+    ##    surface_m via extant _write_float32_raster(...).
+    ## 10. Log timing, scoured volume, max_z, and rock counts via extant _log_sim("glac:done", ..., verbose=verbose).
+    raise NotImplementedError("glacierize is not implemented yet")
+
+
+
 
 
 

@@ -12,12 +12,13 @@ import numpy as np
 import rasterio  # type: ignore[import-untyped]
 from geopandas import GeoDataFrame
 from matplotlib.cm import ScalarMappable
+from matplotlib.colorbar import Colorbar
 from matplotlib.colors import (
     BoundaryNorm,
     LightSource,
     ListedColormap,
+    LogNorm,
     Normalize,
-    PowerNorm,
 )
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
@@ -26,6 +27,7 @@ from pyproj import CRS
 from rasterio.warp import Resampling, reproject  # type: ignore[import-untyped]
 
 _GEOLOGY_DATUM_OFFSET_M = 5_000
+_LOG_ELEVATION_TICKS_M = (0.0, 100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0)
 _DEFAULT_GEOLOGY_PALETTE: dict[int, tuple[str, str]] = {
     0: ("Air", "#F2F2F2"),
     1: ("Sedimentary", "#E6D59B"),
@@ -160,6 +162,14 @@ def _plot_vector_masks(
     return ax
 
 
+def _set_log_elevation_colorbar_ticks(colorbar: Colorbar, vmax_m: float) -> None:
+    ticks_m = [tick for tick in _LOG_ELEVATION_TICKS_M if tick <= vmax_m]
+    if not ticks_m or ticks_m[-1] < vmax_m:
+        ticks_m.append(float(vmax_m))
+    colorbar.set_ticks([tick + 1.0 for tick in ticks_m])
+    colorbar.set_ticklabels([str(round(tick)) for tick in ticks_m])
+
+
 def visualize_topography(
     raster_path: str | Path,
     mask_paths: Sequence[str | Path] | None = None,
@@ -185,17 +195,20 @@ def visualize_topography(
 
     Optional diagnostic relief enhancements (all disabled by default for
     backward compatibility):
-        - `stretch_gamma < 1.0` (e.g., `0.55`): clamps display floor to
-          `vmin = 0.0` (`band_display = np.maximum(band_filled, 0.0)` so
-          fractional powers never yield `NaN`), sets
-          `vmax = max(1.0, float(np.nanmax(band_display)))`, and applies
-          `PowerNorm(gamma=stretch_gamma, vmin=0.0, vmax=vmax)` so `0–500 m`
-          foothills/nappes stay legible alongside `4,800 m` alpine peaks.
+        - `stretch_gamma != 1.0` (e.g., `0.55`): clamps display floor to
+          `0.0` (`band_display = np.maximum(band_filled, 0.0)`), sets
+          `vmax_m = max(1.0, float(np.nanmax(band_display)))`, and applies
+          `LogNorm(vmin=1.0, vmax=vmax_m + 1.0)` to `band_display + 1.0` so
+          lowland relief stays legible alongside `6,000–8,000 m` peaks. The
+          colorbar remains labeled in meters. The numeric `stretch_gamma`
+          value is unused beyond enabling this log stretch.
         - `hillshade=True`: renders via
           `matplotlib.colors.LightSource(azdeg=315, altdeg=35).shade_rgb(rgb,
           band_display, blend_mode="soft", vert_exag=3.0, dx=res_m, dy=res_m)`
           using the same `z <= 0` clamped `band_display` where
-          `rgb = cmap(norm(band_display))[..., :3]`, attaching the colorbar to
+          `rgb = cmap(norm(color_band))[..., :3]` and `color_band` is
+          `band_display + 1.0` under the log stretch, otherwise
+          `band_display`. The colorbar is attached to
           `ScalarMappable(norm=norm, cmap=cmap)`.
         - `flow_acc_raster_path`: nearest-neighbor reprojects `flow_acc_m2`
           onto the topography grid (`Resampling.nearest`) and overlays pixels
@@ -217,9 +230,9 @@ def visualize_topography(
         mask_color (str | Sequence[str]): Separate color (or per-mask colors)
             used to draw mask overlays. Defaults to dark steel-gray
             (`"#3B4B59"`).
-        stretch_gamma (float): [Planned] Positive gamma exponent for
-            hypsometric color scaling (`1.0` = linear; `< 1.0` expands
-            lowlands/foothills). Defaults to `1.0`.
+        stretch_gamma (float): Positive switch for hypsometric color scaling
+            (`1.0` = linear; any other value enables the log elevation
+            stretch). Defaults to `1.0`.
         hillshade (bool): [Planned] Whether to blend NW-lit shaded relief over
             the topography colormap. Defaults to `False`.
         flow_acc_raster_path (str | Path | None): [Planned] Optional path to
@@ -285,13 +298,15 @@ def visualize_topography(
         band_display = np.maximum(band_filled, 0.0)
     else:
         band_display = band_filled
+    color_band = band_display
+    vmax_m = 1.0
     if stretch_gamma != 1.0:
         finite = band_display[np.isfinite(band_display)]
-        vmax = 1.0 if finite.size == 0 else max(1.0, float(np.nanmax(finite)))
-        norm: PowerNorm | None = PowerNorm(
-            gamma=stretch_gamma,
-            vmin=0.0,
-            vmax=vmax,
+        vmax_m = 1.0 if finite.size == 0 else max(1.0, float(np.nanmax(finite)))
+        color_band = band_display + np.float32(1.0)
+        norm: LogNorm | None = LogNorm(
+            vmin=1.0,
+            vmax=vmax_m + 1.0,
         )
     else:
         norm = None
@@ -306,7 +321,8 @@ def visualize_topography(
                 vmax=float(np.nanmax(band_display)),
             )
         )
-        rgb = cmap_obj(display_norm(band_display))[..., :3]
+        shade_values = color_band if norm is not None else band_display
+        rgb = cmap_obj(display_norm(shade_values))[..., :3]
         shaded = LightSource(azdeg=315, altdeg=35).shade_rgb(
             rgb,
             band_display,
@@ -321,7 +337,7 @@ def visualize_topography(
             origin="upper",
             interpolation="nearest",
         )
-        figure.colorbar(
+        colorbar = figure.colorbar(
             ScalarMappable(norm=display_norm, cmap=cmap_obj),
             ax=ax,
             fraction=0.046,
@@ -329,14 +345,16 @@ def visualize_topography(
         )
     else:
         image = ax.imshow(
-            band_display if stretch_gamma != 1.0 else band,
+            color_band if stretch_gamma != 1.0 else band,
             cmap=cmap,
             extent=extent,
             origin="upper",
             interpolation="nearest",
             norm=norm,
         )
-        figure.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+        colorbar = figure.colorbar(image, ax=ax, fraction=0.046, pad=0.04)
+    if stretch_gamma != 1.0:
+        _set_log_elevation_colorbar_ticks(colorbar, vmax_m)
 
     if flow_acc_raster_path is not None:
         flow_path = Path(flow_acc_raster_path)
