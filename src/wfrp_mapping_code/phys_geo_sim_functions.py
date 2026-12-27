@@ -10090,3 +10090,66 @@ def update_topography(
         f"min={q[0]:.0f} p50={q[1]:.0f} p90={q[2]:.0f} p99={q[3]:.0f} max={q[4]:.0f}m",
         verbose=verbose,
     )
+
+
+
+##################################################################################################################
+##### VOLCANISM
+###################################################################################################################
+
+
+
+
+def run_volcanoes():
+    """
+    This function orchestrates the volcanism steps.
+
+    It takes the .gpkg with the magmatic provinces geometry and, based on province type, calls the appropriate functions to be applied in the region, updating the geology raster.
+    The function only operates in the "geology" space and does not update the topography: the latter remains the domain of update_topography().
+
+    REQUIREMENTS FOR `update_topography()` COMPATIBILITY:
+        1. Continuous `float32` surface tracking: accept an optional
+           `input_surface_raster_path` and write `output_surface_raster_path`
+           (single-band `float32` matching the geology grid, mirroring
+           `elevate_geology`). Passing `(surface_before, surface_after)` to
+           `update_topography` avoids `100 m` voxel Z-quantization terraces on
+           smooth domes, shields, and thin lava flows.
+        2. Preserve geology grid identity: the output 3D geology raster must
+           keep the exact `(n_z, height, width)`, `uint8` dtype, `CRS`, and
+           `Affine` transform of the input geology raster, using rock code `3`
+           (`_ROCK_VOLCANIC`) for emplaced volcanic/magmatic material.
+
+    SCALE & DOWNSTREAM USAGE NOTES:
+        - At `5 km` dev resolution, broad domes, shields, and large
+          stratovolcanoes (`20–60 km` base) upsample cleanly via cubic
+          interpolation; tiny `< 5 km` cinder cones smooth into low hummocks
+          until production resolutions (`500 m`–`1 km`).
+        - When calling `update_topography()` immediately after fresh volcanism,
+          set `fluvial_erosion_steps=0` (and optionally lower
+          `micro_relief_amplitude_m`) if fresh cones and basalt sheets should
+          remain undissected prior to an erosion epoch.
+
+
+    ARGS:
+        * magmatic_province_gpkg
+        * magmatic_province_poly
+        * geology_raster
+        * crs
+        * 
+
+    """
+    ## Load magmatic_province_poly filtered for a specific epoch (_load_magmatic_epoch)
+    ## Load geology raster (re-use geology load functions from uplift_geology:_read_geology_volume ?)
+    ## run cross_check_crs (this should be written to and loaded from cart_functions.py) [if not cross_check_crs(magmatic_province_gpkg, geology_raster) raise error]
+
+    
+    # if province_type == "hotspot":
+    #     _run_hotspot()
+    # elif province_type == "localized_extension":
+    #     _run_localized_extension()
+    # elif province_type == "post_collisional":
+    #     _run_post_collisional()
+    # else:
+    #     raise Wrong Magmatism type error
+
+    ## Sink the updated geology back to file

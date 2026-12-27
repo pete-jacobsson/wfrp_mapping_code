@@ -1,3 +1,25 @@
+# 2026-12-27-002
+GROK
+
+The current repository includes a complex simulation of tectonic uplift that is not necessarily intuitive to grasp. In order to make it more transparent, at leqast to me, we need a walkthrough the different elements of the functions, what they do - the purpose is to build an understanding of the contents of the black box.
+
+Could you please:
+* Read functions elevate_geology and update_topography
+* In the clean notebook 20261227_u-plift_review_notebook.ipynb add a markdown cell with a list of all dependencies and what they do
+* In the same notebook add a markdown cell for each of the two orchestrator functions providing an ASCII graphic of how their component functions interact with one another
+* Then add a cell per each compontent function decsribing what it does in plain language, in the underpinning equations, and summarize what changing its paramers will do and why. Accompny those cells by visualizations.
+
+
+
+# 2026-12-27-001
+Antigrav
+
+
+
+
+
+
+
 # 2026-12-26-009
 Antigrav
 

@@ -30,3 +30,12 @@ def read_crs(crs_file_path: str | Path) -> CRS:
     if not test_crs(crs_wkt):
         raise ValueError("Invalid CRS")
     return load_crs(crs_file_path)
+
+
+def cross_check_crs(crs_file_path_1, crs_file_path_2):
+    """
+    Takes the crs from two files and confirms whether they are the same
+
+    RETURNS:
+        is_same: bool
+    """
