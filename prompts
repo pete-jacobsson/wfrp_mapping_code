@@ -1,3 +1,20 @@
+# 2026-12-27-011
+Antigrav
+
+
+Please familiarize yourself with the project. When ready, I would like you to set up the destination runner notebook. Its purpose is to run the downscaled simulation through the entire pipeline. The notebook file is already present, but empty.
+
+One the technical side, most of the parameters should be tucked away into a .json file (please create) and loaded by the notebook.
+The exceptions are:
+1. parameters for setting up the dimensions of the ocean floor and the geology 3d box
+2. parameters controlling the length and intensity of erosion epochs.
+This way we have a 
+
+The process we want 
+
+
+
+
 # 2026-12-27-010
 Antigrav
 
