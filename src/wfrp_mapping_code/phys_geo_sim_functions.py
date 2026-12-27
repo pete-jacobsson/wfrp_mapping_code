@@ -26,6 +26,8 @@ from shapely.geometry.base import BaseGeometry  # type: ignore[import-untyped]
 from shapely.ops import unary_union  # type: ignore[import-untyped]
 from shapely.strtree import STRtree  # type: ignore[import-untyped]
 
+from wfrp_mapping_code.cart_functions import cross_check_crs
+
 #### CONSTANTS & utilities ###~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 _PERM_CACHE: dict[int, NDArray[np.int32]] = {}
@@ -10097,27 +10099,1659 @@ def update_topography(
 ##### VOLCANISM
 ###################################################################################################################
 
+_VALID_PROVINCE_TYPES = frozenset(
+    {"hotspot", "localized_extension", "post_collisional"}
+)
+_VALID_EDIFICE_PROFILES = frozenset(
+    {"shield", "cinder", "maar", "stratovolcano"}
+)
+_GEOLOGY_FLOOR_ELEV_M = -5_000.0
+_EDT_INF = 1.0e20
 
 
+def _inverted_smoothstep(
+    edge_high: float,
+    edge_low: float,
+    values: NDArray[np.float32],
+) -> NDArray[np.float32]:
+    return (
+        np.float32(1.0) - _smoothstep(edge_low, edge_high, values)
+    ).astype(np.float32)
 
-def run_volcanoes():
+
+@njit()
+def _edt_1d_squared(
+    cost: NDArray[np.float64],
+    dist: NDArray[np.float64],
+    sites: NDArray[np.int32],
+    bounds: NDArray[np.float64],
+) -> None:
+    n = cost.shape[0]
+    k = 0
+    sites[0] = 0
+    bounds[0] = -_EDT_INF
+    bounds[1] = _EDT_INF
+    for q in range(1, n):
+        while True:
+            site = sites[k]
+            split = (
+                (cost[q] + float(q * q)) - (cost[site] + float(site * site))
+            ) / (2.0 * float(q - site))
+            if split > bounds[k]:
+                break
+            k -= 1
+        k += 1
+        sites[k] = q
+        bounds[k] = split
+        bounds[k + 1] = _EDT_INF
+    k = 0
+    for q in range(n):
+        while bounds[k + 1] < float(q):
+            k += 1
+        site = sites[k]
+        delta = float(q - site)
+        dist[q] = delta * delta + cost[site]
+
+
+@njit()
+def _squared_edt_2d(
+    features: NDArray[np.bool_],
+) -> NDArray[np.float64]:
+    height, width = features.shape
+    grid = np.empty((height, width), dtype=np.float64)
+    for row in range(height):
+        for col in range(width):
+            grid[row, col] = 0.0 if features[row, col] else _EDT_INF
+    tmp = np.empty((height, width), dtype=np.float64)
+    col_cost = np.empty(height, dtype=np.float64)
+    col_dist = np.empty(height, dtype=np.float64)
+    col_sites = np.empty(height, dtype=np.int32)
+    col_bounds = np.empty(height + 1, dtype=np.float64)
+    for col in range(width):
+        for row in range(height):
+            col_cost[row] = grid[row, col]
+        _edt_1d_squared(col_cost, col_dist, col_sites, col_bounds)
+        for row in range(height):
+            tmp[row, col] = col_dist[row]
+    row_cost = np.empty(width, dtype=np.float64)
+    row_dist = np.empty(width, dtype=np.float64)
+    row_sites = np.empty(width, dtype=np.int32)
+    row_bounds = np.empty(width + 1, dtype=np.float64)
+    out = np.empty((height, width), dtype=np.float64)
+    for row in range(height):
+        for col in range(width):
+            row_cost[col] = tmp[row, col]
+        _edt_1d_squared(row_cost, row_dist, row_sites, row_bounds)
+        for col in range(width):
+            out[row, col] = row_dist[col]
+    return out
+
+
+def _distance_to_false_px(
+    inside_mask: NDArray[np.bool_],
+) -> NDArray[np.float32]:
+    padded = np.pad(inside_mask, 1, constant_values=False)
+    squared = _squared_edt_2d(np.logical_not(padded))
+    dist = np.sqrt(squared[1:-1, 1:-1]).astype(np.float32)
+    dist[~inside_mask] = np.float32(0.0)
+    return dist
+
+
+def _linestring_parts(geom: BaseGeometry) -> list[LineString]:
+    if geom.is_empty:
+        return []
+    if geom.geom_type == "LineString" and isinstance(geom, LineString):
+        return [geom]
+    if geom.geom_type in {"MultiLineString", "GeometryCollection"}:
+        parts: list[LineString] = []
+        for part in geom.geoms:
+            parts.extend(_linestring_parts(part))
+        return parts
+    return []
+
+
+@njit()
+def _spread_lava_flow_kernel(
+    surf_crop: NDArray[np.float32],
+    lava_added: NDArray[np.float32],
+    vents_r: NDArray[np.int32],
+    vents_c: NDArray[np.int32],
+    max_distance_m: float,
+    max_thickness_m: float,
+    budget_per_vent: float,
+    cell_size_m: float,
+    cooling_slope_drop_m_per_km: float,
+) -> None:
+    height, width = surf_crop.shape
+    n_cells = height * width
+    heap_elev = np.empty(n_cells, dtype=np.float32)
+    heap_idx = np.empty(n_cells, dtype=np.int32)
+    visited = np.zeros(n_cells, dtype=np.uint8)
+    cell_area_m2 = cell_size_m * cell_size_m
+    n_vents = vents_r.shape[0]
+    for vent_i in range(n_vents):
+        vr = int(vents_r[vent_i])
+        vc = int(vents_c[vent_i])
+        if vr < 0 or vr >= height or vc < 0 or vc >= width:
+            continue
+        visited[:] = 0
+        remaining_vol = budget_per_vent
+        start_idx = vr * width + vc
+        size = _min_heap_push(
+            heap_elev,
+            heap_idx,
+            0,
+            float(surf_crop[vr, vc]),
+            start_idx,
+        )
+        visited[start_idx] = 1
+        vent_elev = float(surf_crop[vr, vc])
+        while size > 0 and remaining_vol > 0.0:
+            size, _elev, idx = _min_heap_pop(heap_elev, heap_idx, size)
+            row = idx // width
+            col = idx - row * width
+            dist_m = math.hypot(float(row - vr), float(col - vc)) * cell_size_m
+            if dist_m > max_distance_m:
+                continue
+            if float(surf_crop[row, col]) <= 0.0:
+                continue
+            max_elev_here = vent_elev - cooling_slope_drop_m_per_km * (
+                dist_m / 1000.0
+            )
+            cap_t = max_thickness_m * max(0.0, 1.0 - dist_m / max_distance_m)
+            if dist_m > 0.0:
+                cool_cap = max(0.0, max_elev_here - float(surf_crop[row, col]))
+                cap_t = min(cap_t, cool_cap)
+            add_t = min(
+                max(0.0, cap_t - float(lava_added[row, col])),
+                remaining_vol / cell_area_m2,
+            )
+            lava_added[row, col] = np.float32(
+                float(lava_added[row, col]) + add_t
+            )
+            remaining_vol -= add_t * cell_area_m2
+            here_elev = float(surf_crop[row, col]) + float(
+                lava_added[row, col]
+            )
+            for d_row in (-1, 0, 1):
+                for d_col in (-1, 0, 1):
+                    if d_row == 0 and d_col == 0:
+                        continue
+                    n_row = row + d_row
+                    n_col = col + d_col
+                    if (
+                        n_row < 0
+                        or n_row >= height
+                        or n_col < 0
+                        or n_col >= width
+                    ):
+                        continue
+                    n_dist = (
+                        math.hypot(float(n_row - vr), float(n_col - vc))
+                        * cell_size_m
+                    )
+                    if n_dist > max_distance_m:
+                        continue
+                    n_idx = n_row * width + n_col
+                    if visited[n_idx] != 0:
+                        continue
+                    if float(surf_crop[n_row, n_col]) < here_elev:
+                        visited[n_idx] = 1
+                        size = _min_heap_push(
+                            heap_elev,
+                            heap_idx,
+                            size,
+                            float(surf_crop[n_row, n_col]),
+                            n_idx,
+                        )
+
+
+def _load_magmatic_epoch(
+    magmatic_province_gpkg: str | Path,
+    magmatic_province_layer: str,
+    volc_epoch: int,
+) -> GeoDataFrame:
     """
-    This function orchestrates the volcanism steps.
+    Load and validate magmatic province polygons for a single volcanic epoch.
 
-    It takes the .gpkg with the magmatic provinces geometry and, based on province type, calls the appropriate functions to be applied in the region, updating the geology raster.
-    The function only operates in the "geology" space and does not update the topography: the latter remains the domain of update_topography().
+    ARGS:
+        magmatic_province_gpkg (str | Path): Path to the input GeoPackage
+            containing magmatic province polygons.
+        magmatic_province_layer (str): Layer name inside
+            `magmatic_province_gpkg` (e.g., `"magmatic_provinces"`).
+        volc_epoch (int): Target volcanic epoch to filter on (`volc_epoch ==`
+            column value).
+
+    RETURNS:
+        GeoDataFrame: Filtered `GeoDataFrame` (reset 0-based index) containing
+            only valid `Polygon` / `MultiPolygon` rows for `volc_epoch`. May be
+            empty if no provinces belong to `volc_epoch`.
+
+    RAISES:
+        FileNotFoundError: If `magmatic_province_gpkg` does not exist.
+        ValueError: If the layer lacks a CRS; if required columns
+            (`"province_name"`, `"province_type"`, `"volc_epoch"`,
+            `"intensity"`, `"geometry"`) are missing; if any row for
+            `volc_epoch` has an unknown `province_type`, a non-positive
+            `intensity`, or a null / non-polygonal geometry.
+    """
+    gpkg_path = Path(magmatic_province_gpkg)
+    if not gpkg_path.exists():
+        raise FileNotFoundError(
+            f"Magmatic province GeoPackage does not exist: {gpkg_path}"
+        )
+    epoch_gdf = gpd.read_file(gpkg_path, layer=magmatic_province_layer)
+    if epoch_gdf.crs is None:
+        raise ValueError("magmatic province layer CRS is missing")
+    required = {
+        "province_name",
+        "province_type",
+        "volc_epoch",
+        "intensity",
+        "geometry",
+    }
+    if not required <= set(epoch_gdf.columns):
+        raise ValueError("magmatic province layer is missing required columns")
+    epoch_gdf = epoch_gdf.loc[
+        epoch_gdf["volc_epoch"] == volc_epoch
+    ].reset_index(drop=True)
+    for row in epoch_gdf.itertuples(index=False):
+        geom = row.geometry
+        if (
+            geom is None
+            or geom.is_empty
+            or geom.geom_type not in {"Polygon", "MultiPolygon"}
+        ):
+            raise ValueError(
+                "magmatic province geometry must be a Polygon or MultiPolygon"
+            )
+        ptype = str(row.province_type).strip()
+        if ptype not in _VALID_PROVINCE_TYPES:
+            raise ValueError(f"Unknown province_type: {ptype}")
+        try:
+            intensity = float(row.intensity)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("province intensity must be a positive finite number") from exc
+        if not math.isfinite(intensity) or intensity <= 0.0:
+            raise ValueError("province intensity must be a positive finite number")
+    return epoch_gdf
+
+
+def _crop_province_window(
+    province_geom: BaseGeometry,
+    transform: rasterio.Affine,
+    grid_shape: tuple[int, int],
+    margin_m: float,
+) -> tuple[
+    int,
+    int,
+    int,
+    int,
+    NDArray[np.float32],
+    NDArray[np.float32],
+    NDArray[np.bool_],
+    NDArray[np.float32],
+]:
+    """
+    Crop the geology grid around a province polygon and build its interior weight field.
+
+    Computes a padded bounding-box slice `(r0, r1, c0, c1)`, world-meter
+    coordinate grids `(grid_x, grid_y)` via `_tile_coordinate_grid`, a
+    rasterized polygon mask `inside_mask`, and a smooth normalized interior /
+    medial-axis distance weight `interior_weight` in `[0.0, 1.0]` using an
+    exact pure-Numba/NumPy 2-pass 1D squared Euclidean distance transform
+    (no external `scipy` dependency).
+
+    ARGS:
+        province_geom (BaseGeometry): Province `Polygon` or `MultiPolygon` in
+            the geology raster CRS (meters).
+        transform (rasterio.Affine): North-up square-pixel affine transform of
+            the geology grid.
+        grid_shape (tuple[int, int]): Full `(height, width)` of the geology
+            grid in pixels.
+        margin_m (float): Non-negative horizontal padding in meters added
+            around `province_geom.bounds` so downhill lava flows can spill
+            beyond the polygon edge.
+
+    RETURNS:
+        tuple[int, int, int, int, NDArray[np.float32], NDArray[np.float32], NDArray[np.bool_], NDArray[np.float32]]:
+            `(r0, r1, c0, c1, grid_x, grid_y, inside_mask, interior_weight)`
+            where `grid_x`, `grid_y`, `inside_mask`, and `interior_weight` all
+            have shape `(r1 - r0, c1 - c0)`. `interior_weight` is `0.0` outside
+            `inside_mask` and rises smoothly via `_smoothstep(0.0, 1.0, norm_d)`
+            to `1.0` at the deepest interior / medial axis.
+
+    RAISES:
+        ValueError: If `margin_m < 0.0`, `transform` is not north-up square
+            pixels, or the province does not overlap `grid_shape`.
+    """
+    if margin_m < 0.0:
+        raise ValueError("margin_m must be >= 0.0")
+    if not _north_up_square_pixels(transform):
+        raise ValueError("transform must be north-up square pixels")
+    cell_size_m = float(transform.a)
+    height, width = grid_shape
+    minx, miny, maxx, maxy = province_geom.bounds
+    c0 = max(
+        0,
+        math.floor((minx - margin_m - float(transform.c)) / cell_size_m),
+    )
+    c1 = min(
+        width,
+        math.ceil((maxx + margin_m - float(transform.c)) / cell_size_m),
+    )
+    r0 = max(
+        0,
+        math.floor((float(transform.f) - (maxy + margin_m)) / cell_size_m),
+    )
+    r1 = min(
+        height,
+        math.ceil((float(transform.f) - (miny - margin_m)) / cell_size_m),
+    )
+    if r0 >= r1 or c0 >= c1:
+        raise ValueError("province geometry falls outside geology grid")
+    grid_x, grid_y = _tile_coordinate_grid(
+        float(transform.c),
+        float(transform.f),
+        cell_size_m,
+        r0,
+        r1,
+        c0,
+        c1,
+    )
+    crop_transform = transform * rasterio.Affine.translation(c0, r0)
+    inside_mask = (
+        rasterize(
+            [(province_geom, 1)],
+            out_shape=(r1 - r0, c1 - c0),
+            transform=crop_transform,
+            fill=0,
+            all_touched=True,
+            dtype="uint8",
+        )
+        == 1
+    )
+    dist_m = _distance_to_false_px(inside_mask) * np.float32(cell_size_m)
+    scale = max(float(dist_m.max()), cell_size_m)
+    norm_d = (dist_m / np.float32(scale)).astype(np.float32)
+    interior_weight = _smoothstep(0.0, 1.0, norm_d)
+    interior_weight = np.where(
+        inside_mask, interior_weight, np.float32(0.0)
+    ).astype(np.float32)
+    return r0, r1, c0, c1, grid_x, grid_y, inside_mask, interior_weight
+
+
+def _apply_thermal_dome_crop(
+    vol_crop: NDArray[np.uint8],
+    surf_crop: NDArray[np.float32],
+    dome_height_m: NDArray[np.float32],
+    geology_z_resolution: int,
+    fill_rock: int = _ROCK_METAMORPHIC,
+) -> None:
+    """
+    Vertically arch host rock columns and continuous surface upward over a thermal plume.
+
+    Shifts existing stratigraphic columns upward by `dome_height_m` (filling
+    the bottom gap with `fill_rock`) and adds `dome_height_m` to `surf_crop` in
+    place so overlying sedimentary and metamorphic strata visibly dome over the
+    rising magmatic body.
+
+    ARGS:
+        vol_crop (NDArray[np.uint8]): Mutable cropped 3D `(n_z, h, w)` geology
+            array updated in-place.
+        surf_crop (NDArray[np.float32]): Mutable cropped 2D `(h, w)` continuous
+            surface elevation in meters updated in-place.
+        dome_height_m (NDArray[np.float32]): Non-negative 2D `(h, w)` thermal
+            uplift field in meters (cells with `<= 0.0` are untouched).
+        geology_z_resolution (int): Vertical voxel thickness in meters (`> 0`).
+        fill_rock (int): Rock code (`1`–`4`) written into bottom slices exposed
+            by upward column shift. Defaults to `_ROCK_METAMORPHIC` (`2`).
+    """
+    if vol_crop.ndim != 3:
+        raise ValueError("vol_crop must be a 3D array")
+    if (
+        surf_crop.shape != dome_height_m.shape
+        or surf_crop.shape != vol_crop.shape[1:]
+    ):
+        raise ValueError("dome crop arrays must share the same 2D shape")
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+    n_z = int(vol_crop.shape[0])
+    height, width = surf_crop.shape
+    z_res = float(geology_z_resolution)
+    for row in range(height):
+        for col in range(width):
+            dh = float(dome_height_m[row, col])
+            if dh <= 0.0:
+                continue
+            surf_crop[row, col] = np.float32(float(surf_crop[row, col]) + dh)
+            dk = round(dh / z_res)
+            if dk > 0:
+                for k in range(n_z - 1, -1, -1):
+                    if k >= dk:
+                        vol_crop[k, row, col] = vol_crop[k - dk, row, col]
+                    else:
+                        vol_crop[k, row, col] = np.uint8(fill_rock)
+            top_k = (
+                math.floor(
+                    (float(surf_crop[row, col]) - _GEOLOGY_FLOOR_ELEV_M) / z_res
+                )
+                - 1
+            )
+            top_k = min(max(top_k, -1), n_z - 1)
+            if top_k + 1 < n_z:
+                vol_crop[top_k + 1 :, row, col] = _ROCK_AIR
+
+
+def _emplace_subsurface_intrusion_crop(
+    vol_crop: NDArray[np.uint8],
+    surf_crop: NDArray[np.float32],
+    roof_elev_m: NDArray[np.float32],
+    base_elev_m: float | NDArray[np.float32],
+    geology_z_resolution: int,
+    mask: NDArray[np.bool_] | None = None,
+) -> None:
+    """
+    Emplace subsurface volcanic/magmatic rock (`_ROCK_VOLCANIC = 3`) inside a cropped volume.
+
+    Overwrites host voxels with `_ROCK_VOLCANIC` (`3`) strictly between
+    `base_elev_m` and `min(roof_elev_m, surf_crop)` without altering
+    `surf_crop`. One shared routine handles hotspot magma lenses,
+    post-collisional batholiths, extensional dike walls, and patchy mid-depth
+    sills.
+
+    ARGS:
+        vol_crop (NDArray[np.uint8]): Mutable cropped 3D `(n_z, h, w)` geology
+            array updated in-place.
+        surf_crop (NDArray[np.float32]): Read-only cropped 2D `(h, w)`
+            continuous surface elevation in meters (caps intrusion roof so no
+            air voxels are filled).
+        roof_elev_m (NDArray[np.float32]): 2D `(h, w)` target roof elevation in
+            meters (relative to datum `0 m`).
+        base_elev_m (float | NDArray[np.float32]): Scalar or 2D `(h, w)` base
+            elevation in meters (e.g., `_GEOLOGY_FLOOR_ELEV_M = -5000.0` for
+            batholiths/lenses/dikes, or a 2D sill floor for perched sills).
+        geology_z_resolution (int): Vertical voxel thickness in meters (`> 0`).
+        mask (NDArray[np.bool_] | None): Optional 2D `(h, w)` boolean mask
+            restricting emplacement to `True` cells. Defaults to `None` (all
+            cells in crop).
+    """
+    if vol_crop.ndim != 3:
+        raise ValueError("vol_crop must be a 3D array")
+    if roof_elev_m.shape != vol_crop.shape[1:] or surf_crop.shape != vol_crop.shape[1:]:
+        raise ValueError("intrusion crop arrays must share the same 2D shape")
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+    if mask is not None and mask.shape != vol_crop.shape[1:]:
+        raise ValueError("mask must match the crop shape")
+    if isinstance(base_elev_m, np.ndarray):
+        if base_elev_m.shape != vol_crop.shape[1:]:
+            raise ValueError("base_elev_m array must match the crop shape")
+        base_grid = np.asarray(base_elev_m, dtype=np.float32)
+    else:
+        base_grid = np.full(
+            vol_crop.shape[1:],
+            np.float32(base_elev_m),
+            dtype=np.float32,
+        )
+    n_z = int(vol_crop.shape[0])
+    height, width = surf_crop.shape
+    z_res = float(geology_z_resolution)
+    for row in range(height):
+        for col in range(width):
+            if mask is not None and not bool(mask[row, col]):
+                continue
+            max_solid_k = (
+                math.floor(
+                    (float(surf_crop[row, col]) - _GEOLOGY_FLOOR_ELEV_M) / z_res
+                )
+                - 1
+            )
+            max_solid_k = min(max(max_solid_k, -1), n_z - 1)
+            if max_solid_k < 0:
+                continue
+            eff_roof = min(float(roof_elev_m[row, col]), float(surf_crop[row, col]))
+            eff_base = float(base_grid[row, col])
+            if eff_roof <= eff_base:
+                continue
+            k0 = math.floor((eff_base - _GEOLOGY_FLOOR_ELEV_M) / z_res)
+            k0 = min(max(k0, 0), max_solid_k + 1)
+            k1 = math.ceil((eff_roof - _GEOLOGY_FLOOR_ELEV_M) / z_res)
+            k1 = min(max(k1, 0), max_solid_k + 1)
+            if k1 > k0:
+                vol_crop[k0:k1, row, col] = _ROCK_VOLCANIC
+
+
+def _select_volcanic_vents(
+    score_field: NDArray[np.float32],
+    inside_mask: NDArray[np.bool_],
+    count: int,
+    min_spacing_m: float,
+    cell_size_m: float,
+    seed: int,
+    jitter_frac: float = 0.08,
+) -> list[tuple[int, int]]:
+    """
+    Select deterministic, well-spaced volcanic vent `(row, col)` cells inside a province.
+
+    Ranks candidate cells inside `inside_mask` by `score_field` (plus small
+    seeded tie-breaking jitter) and greedily accepts up to `count` vents
+    separated by at least `min_spacing_m`.
+
+    ARGS:
+        score_field (NDArray[np.float32]): 2D `(h, w)` non-negative weakpoint
+            or core-height score array.
+        inside_mask (NDArray[np.bool_]): 2D `(h, w)` boolean polygon interior
+            mask restricting eligible vent cells.
+        count (int): Maximum number of vents to select (`>= 0`).
+        min_spacing_m (float): Minimum Euclidean center-to-center distance in
+            meters between any two accepted vents (`>= 0.0`).
+        cell_size_m (float): Horizontal cell resolution in meters (`> 0.0`).
+        seed (int): Deterministic RNG seed for tie-breaking jitter.
+        jitter_frac (float): Fractional tie-breaking jitter amplitude relative
+            to the in-mask score span (`>= 0.0`). Defaults to `0.08`.
+
+    RETURNS:
+        list[tuple[int, int]]: Selected crop-local `(row, col)` vent indices
+            ordered from highest to lowest score (length `0..count`).
+    """
+    if count < 0:
+        raise ValueError("count must be >= 0")
+    if min_spacing_m < 0.0:
+        raise ValueError("min_spacing_m must be >= 0.0")
+    if cell_size_m <= 0.0:
+        raise ValueError("cell_size_m must be > 0.0")
+    if jitter_frac < 0.0:
+        raise ValueError("jitter_frac must be >= 0.0")
+    if count == 0 or not bool(np.any(inside_mask)):
+        return []
+    candidates = inside_mask & (score_field > np.float32(0.0))
+    if not bool(np.any(candidates)):
+        candidates = inside_mask
+    rows, cols = np.nonzero(candidates)
+    scores = score_field[rows, cols].astype(np.float64)
+    rng = np.random.default_rng(seed)
+    span = max(float(scores.max() - scores.min()), 1e-6)
+    perturbed = scores + rng.uniform(0.0, jitter_frac * span, size=scores.shape)
+    order = np.argsort(-perturbed, kind="mergesort")
+    vents_rc: list[tuple[int, int]] = []
+    min_spacing_sq = min_spacing_m * min_spacing_m
+    cell_sq = cell_size_m * cell_size_m
+    for index in order:
+        row = int(rows[index])
+        col = int(cols[index])
+        far_enough = True
+        for vent_row, vent_col in vents_rc:
+            dist_sq = (
+                (row - vent_row) ** 2 + (col - vent_col) ** 2
+            ) * cell_sq
+            if dist_sq < min_spacing_sq:
+                far_enough = False
+                break
+        if far_enough:
+            vents_rc.append((row, col))
+        if len(vents_rc) == count:
+            break
+    return vents_rc
+
+
+def _punch_feeder_conduits_crop(
+    vol_crop: NDArray[np.uint8],
+    surf_crop: NDArray[np.float32],
+    vents_rc: Sequence[tuple[int, int]],
+    conduit_radius_m: float,
+    base_elev_m: float,
+    cell_size_m: float,
+    geology_z_resolution: int,
+    flare_factor: float = 1.5,
+) -> None:
+    """
+    Punch vertical or slightly flared magmatic feeder pipes (`_ROCK_VOLCANIC = 3`) to the surface.
+
+    Connects deep magma bodies at `base_elev_m` up to `surf_crop` at each vent
+    `(row, col)` in `vents_rc`, guaranteeing at least the center vent column is
+    always punched even when `conduit_radius_m < cell_size_m`.
+
+    ARGS:
+        vol_crop (NDArray[np.uint8]): Mutable cropped 3D `(n_z, h, w)` geology
+            array updated in-place.
+        surf_crop (NDArray[np.float32]): Read-only cropped 2D `(h, w)`
+            continuous surface elevation in meters.
+        vents_rc (Sequence[tuple[int, int]]): Crop-local `(row, col)` vent
+            locations.
+        conduit_radius_m (float): Base conduit radius at `base_elev_m` in
+            meters (`> 0.0`).
+        base_elev_m (float): Starting floor elevation of the feeder pipe in
+            meters (typically `_GEOLOGY_FLOOR_ELEV_M = -5000.0`).
+        cell_size_m (float): Horizontal cell resolution in meters (`> 0.0`).
+        geology_z_resolution (int): Vertical voxel thickness in meters (`> 0`).
+        flare_factor (float): Multiplier widening the conduit linearly toward
+            the surface (`>= 1.0`). Defaults to `1.5`.
+    """
+    if conduit_radius_m <= 0.0:
+        raise ValueError("conduit_radius_m must be > 0.0")
+    if cell_size_m <= 0.0:
+        raise ValueError("cell_size_m must be > 0.0")
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+    if flare_factor < 1.0:
+        raise ValueError("flare_factor must be >= 1.0")
+    n_z = int(vol_crop.shape[0])
+    height, width = surf_crop.shape
+    z_res = float(geology_z_resolution)
+    k0 = math.floor((base_elev_m - _GEOLOGY_FLOOR_ELEV_M) / z_res)
+    k0 = min(max(k0, 0), n_z - 1)
+    for vent_row, vent_col in vents_rc:
+        if (
+            vent_row < 0
+            or vent_row >= height
+            or vent_col < 0
+            or vent_col >= width
+        ):
+            continue
+        k1 = (
+            math.floor(
+                (float(surf_crop[vent_row, vent_col]) - _GEOLOGY_FLOOR_ELEV_M)
+                / z_res
+            )
+            - 1
+        )
+        k1 = min(max(k1, -1), n_z - 1)
+        if k1 < k0:
+            continue
+        span = max(k1 - k0, 1)
+        for k in range(k0, k1 + 1):
+            t = float(k - k0) / float(span)
+            radius_px = max(
+                0.5,
+                (conduit_radius_m * (1.0 + (flare_factor - 1.0) * t))
+                / cell_size_m,
+            )
+            reach = math.ceil(radius_px)
+            for row in range(vent_row - reach, vent_row + reach + 1):
+                if row < 0 or row >= height:
+                    continue
+                for col in range(vent_col - reach, vent_col + reach + 1):
+                    if col < 0 or col >= width:
+                        continue
+                    if math.hypot(row - vent_row, col - vent_col) > radius_px:
+                        continue
+                    if int(vol_crop[k, row, col]) == _ROCK_AIR:
+                        continue
+                    vol_crop[k, row, col] = _ROCK_VOLCANIC
+
+
+def _build_volcanic_edifice_crop(
+    surf_crop: NDArray[np.float32],
+    grid_x: NDArray[np.float32],
+    grid_y: NDArray[np.float32],
+    vent_xy: tuple[float, float],
+    height_m: float,
+    radius_m: float,
+    profile: Literal["shield", "cinder", "maar", "stratovolcano"],
+    seed: int,
+    caldera_depth_m: float = 0.0,
+    caldera_radius_frac: float = 0.18,
+    rib_strength: float = 0.0,
+) -> None:
+    """
+    Add a volcanic surface edifice (or excavate a maar crater) onto `surf_crop` in-place.
+
+    SUPPORTED PROFILES:
+        - `"shield"`: Broad, convex-top Hawaiian shield
+          `dh = height_m * (1 - u^2)^1.5`, with optional summit caldera
+          depression `-caldera_depth_m * (1 - (u / caldera_radius_frac)^2)` for
+          `u < caldera_radius_frac`.
+        - `"cinder"`: Compact, steep truncated cinder cone
+          `dh = height_m * (1 - u)^1.2` with a shallow `0.08 * height_m` summit
+          dimple for `u < 0.15`.
+        - `"maar"`: Excavated phreatomagmatic crater
+          `-height_m * (1 - (u / 0.45)^2)` for `u < 0.45` surrounded by a low
+          volcanic ejecta ring `+0.35 * height_m * sin(pi * (u - 0.45) / 0.55)^2`
+          for `0.45 <= u < 1.0`.
+        - `"stratovolcano"`: Steep concave composite cone
+          `dh = height_m * (1 - u)^1.85` modulated by seamless angular Perlin
+          radial ribs `1 + rib_strength * (2 * p_radial - 1) * sin(pi * u)`.
+
+    ARGS:
+        surf_crop (NDArray[np.float32]): Mutable cropped 2D `(h, w)` continuous
+            surface elevation in meters updated in-place.
+        grid_x (NDArray[np.float32]): 2D `(h, w)` world x-coordinates (meters).
+        grid_y (NDArray[np.float32]): 2D `(h, w)` world y-coordinates (meters).
+        vent_xy (tuple[float, float]): World `(x, y)` coordinates of the vent
+            center in meters.
+        height_m (float): Positive relief scale in meters (peak height for
+            cones/shields; crater excavation depth for `"maar"`).
+        radius_m (float): Outer footprint radius of the edifice in meters
+            (`> 0.0`).
+        profile (Literal["shield", "cinder", "maar", "stratovolcano"]):
+            Morphological profile to synthesize.
+        seed (int): Deterministic RNG seed used for angular Perlin ribbing on
+            `"stratovolcano"`.
+        caldera_depth_m (float): Optional summit caldera depression depth in
+            meters (used when `profile == "shield"`). Defaults to `0.0`.
+        caldera_radius_frac (float): Caldera radius as a fraction of `radius_m`
+            in `(0.0, 1.0)`. Defaults to `0.18`.
+        rib_strength (float): Fractional radial-gully modulation amplitude in
+            `[0.0, 0.6]` for `"stratovolcano"`. Defaults to `0.0`.
+    """
+    if profile not in _VALID_EDIFICE_PROFILES:
+        raise ValueError(f"Unknown edifice profile: {profile}")
+    if height_m < 0.0:
+        raise ValueError("height_m must be >= 0.0")
+    if radius_m <= 0.0:
+        raise ValueError("radius_m must be > 0.0")
+    if caldera_depth_m < 0.0:
+        raise ValueError("caldera_depth_m must be >= 0.0")
+    if not 0.0 < caldera_radius_frac < 1.0:
+        raise ValueError("caldera_radius_frac must be in (0.0, 1.0)")
+    if rib_strength < 0.0 or rib_strength > 0.6:
+        raise ValueError("rib_strength must be in [0.0, 0.6]")
+    if height_m == 0.0:
+        return
+    dx = grid_x - np.float32(vent_xy[0])
+    dy = grid_y - np.float32(vent_xy[1])
+    u = (np.hypot(dx, dy) / np.float32(radius_m)).astype(np.float32)
+    active = u < np.float32(1.0)
+    dh = np.zeros(surf_crop.shape, dtype=np.float32)
+    u_act = u[active]
+    if profile == "shield":
+        values = height_m * np.power(1.0 - np.square(u_act), 1.5)
+        if caldera_depth_m > 0.0:
+            in_caldera = u_act < np.float32(caldera_radius_frac)
+            bowl = caldera_depth_m * (
+                1.0 - np.square(u_act / np.float32(caldera_radius_frac))
+            )
+            values = np.where(in_caldera, values - bowl, values)
+        dh[active] = values.astype(np.float32)
+    elif profile == "cinder":
+        values = height_m * np.power(1.0 - u_act, 1.2)
+        in_dimple = u_act < np.float32(0.15)
+        dimple = 0.08 * height_m * (1.0 - np.square(u_act / np.float32(0.15)))
+        values = np.where(in_dimple, values - dimple, values)
+        dh[active] = values.astype(np.float32)
+    elif profile == "maar":
+        crater = u_act < np.float32(0.45)
+        crater_dh = -height_m * (
+            1.0 - np.square(u_act / np.float32(0.45))
+        )
+        ring_dh = (
+            0.35
+            * height_m
+            * np.square(
+                np.sin(np.pi * (u_act - np.float32(0.45)) / np.float32(0.55))
+            )
+        )
+        dh[active] = np.where(crater, crater_dh, ring_dh).astype(np.float32)
+    else:
+        values = height_m * np.power(1.0 - u_act, 1.85)
+        if rib_strength > 0.0:
+            theta = np.arctan2(dy, dx).astype(np.float32)
+            radial = perlin_noise_2d(
+                (np.float32(2.5) * np.cos(theta)).astype(np.float32),
+                (np.float32(2.5) * np.sin(theta)).astype(np.float32),
+                seed,
+            )
+            modulation = 1.0 + rib_strength * (2.0 * radial - 1.0) * np.sin(
+                np.pi * u
+            )
+            values = values * modulation[active]
+        dh[active] = values.astype(np.float32)
+    surf_crop[active] = (surf_crop[active] + dh[active]).astype(np.float32)
+
+
+def _spread_lava_flow_crop(
+    surf_crop: NDArray[np.float32],
+    vents_rc: Sequence[tuple[int, int]],
+    max_distance_m: float,
+    max_thickness_m: float,
+    volume_budget_m3: float,
+    cell_size_m: float,
+    cooling_slope_drop_m_per_km: float = 1.5,
+) -> None:
+    """
+    Spread finite-volume lava sheets downhill from vents across `surf_crop` in-place.
+
+    Uses a deterministic downhill priority-queue spill (D8 8-neighbor
+    connectivity, quenching at sea level `z <= 0 m` and bounded by
+    `max_distance_m` and `volume_budget_m3`) so fluid basalt ponds naturally in
+    low valleys and gullies rather than spreading uniformly uphill. Shared
+    across all three province types: long flood basalts (`hotspot`), short
+    gully lobes (`localized_extension`), and optional steep flank aprons
+    (`post_collisional`).
+
+    ARGS:
+        surf_crop (NDArray[np.float32]): Mutable cropped 2D `(h, w)` continuous
+            surface elevation in meters updated in-place.
+        vents_rc (Sequence[tuple[int, int]]): Crop-local `(row, col)` source
+            vent locations.
+        max_distance_m (float): Maximum Euclidean runout distance from a vent
+            in meters (`>= 0.0`; `0.0` disables flow).
+        max_thickness_m (float): Maximum lava sheet thickness near the vent in
+            meters (`>= 0.0`; tapers linearly to `0.0` at `max_distance_m`).
+        volume_budget_m3 (float): Total erupted lava volume in cubic meters
+            split evenly across `vents_rc` (`>= 0.0`).
+        cell_size_m (float): Horizontal cell resolution in meters (`> 0.0`).
+        cooling_slope_drop_m_per_km (float): Minimum downslope elevation drop
+            per km required to keep lava mobile (`>= 0.0`). Defaults to `1.5`.
+    """
+    if (
+        max_distance_m < 0.0
+        or max_thickness_m < 0.0
+        or volume_budget_m3 < 0.0
+        or cooling_slope_drop_m_per_km < 0.0
+    ):
+        raise ValueError("lava-flow parameters must be non-negative")
+    if cell_size_m <= 0.0:
+        raise ValueError("cell_size_m must be > 0.0")
+    if (
+        not vents_rc
+        or max_distance_m <= 0.0
+        or max_thickness_m <= 0.0
+        or volume_budget_m3 <= 0.0
+    ):
+        return
+    lava_added = np.zeros_like(surf_crop, dtype=np.float32)
+    vents_r = np.asarray([vent[0] for vent in vents_rc], dtype=np.int32)
+    vents_c = np.asarray([vent[1] for vent in vents_rc], dtype=np.int32)
+    _spread_lava_flow_kernel(
+        np.ascontiguousarray(surf_crop, dtype=np.float32),
+        lava_added,
+        vents_r,
+        vents_c,
+        float(max_distance_m),
+        float(max_thickness_m),
+        float(volume_budget_m3) / float(len(vents_rc)),
+        float(cell_size_m),
+        float(cooling_slope_drop_m_per_km),
+    )
+    surf_crop += lava_added
+
+
+def _sync_volcanic_surface_crop(
+    vol_crop: NDArray[np.uint8],
+    surf_before_m: NDArray[np.float32],
+    surf_after_m: NDArray[np.float32],
+    geology_z_resolution: int,
+    min_change_m: float = 1.0,
+) -> None:
+    """
+    Sync cropped 3D geology voxels to updated continuous volcanic surface elevation.
+
+    Only updates columns whose elevation changed by more than `min_change_m`
+    (preventing `100 m` quantization artifacts on untouched terrain):
+        - Raised columns (`top_k_after > top_k_before`, cones/shields/flows):
+          fills newly added solid slices with `_ROCK_VOLCANIC` (`3`).
+        - Excavated columns (`top_k_after < top_k_before`, calderas/maars):
+          clears excavated slices to `_ROCK_AIR` (`0`).
+
+    ARGS:
+        vol_crop (NDArray[np.uint8]): Mutable cropped 3D `(n_z, h, w)` geology
+            array updated in-place.
+        surf_before_m (NDArray[np.float32]): Cropped 2D `(h, w)` surface
+            elevation in meters prior to volcanic edifice/flow emplacement.
+        surf_after_m (NDArray[np.float32]): Cropped 2D `(h, w)` surface
+            elevation in meters after volcanic emplacement.
+        geology_z_resolution (int): Vertical voxel thickness in meters (`> 0`).
+        min_change_m (float): Minimum `|surf_after_m - surf_before_m|` in
+            meters required to trigger a voxel column update. Defaults to `1.0`.
+    """
+    if vol_crop.ndim != 3:
+        raise ValueError("vol_crop must be a 3D array")
+    if (
+        surf_before_m.shape != vol_crop.shape[1:]
+        or surf_after_m.shape != vol_crop.shape[1:]
+    ):
+        raise ValueError("surface crops must match the geology crop shape")
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+    n_z = int(vol_crop.shape[0])
+    top_k_before = np.empty(surf_before_m.shape, dtype=np.int16)
+    _extract_top_k_kernel(
+        np.ascontiguousarray(vol_crop, dtype=np.uint8),
+        top_k_before,
+        _ROCK_AIR,
+    )
+    height, width = surf_before_m.shape
+    z_res = float(geology_z_resolution)
+    for row in range(height):
+        for col in range(width):
+            if abs(
+                float(surf_after_m[row, col]) - float(surf_before_m[row, col])
+            ) <= min_change_m:
+                continue
+            top_k_after = (
+                math.floor(
+                    (float(surf_after_m[row, col]) - _GEOLOGY_FLOOR_ELEV_M)
+                    / z_res
+                )
+                - 1
+            )
+            top_k_after = min(max(top_k_after, -1), n_z - 1)
+            prev_k = int(top_k_before[row, col])
+            if top_k_after > prev_k:
+                vol_crop[prev_k + 1 : top_k_after + 1, row, col] = _ROCK_VOLCANIC
+            elif top_k_after < prev_k:
+                vol_crop[top_k_after + 1 : prev_k + 1, row, col] = _ROCK_AIR
+
+
+def _run_hotspot(
+    geology_volume: NDArray[np.uint8],
+    surface_m: NDArray[np.float32],
+    province_geom: BaseGeometry,
+    intensity: float,
+    transform: rasterio.Affine,
+    geology_z_resolution: int,
+    seed: int,
+    dome_height_m: float = 350.0,
+    shield_height_m: float = 900.0,
+    shield_radius_m: float = 80_000.0,
+    caldera_depth_m: float = 220.0,
+    flow_distance_m: float = 140_000.0,
+    flow_thickness_m: float = 180.0,
+) -> None:
+    """
+    Emplace a mantle-plume hotspot province (broad dome, shield/caldera, and downhill flood basalts).
+
+    GEOLOGICAL PROCESS:
+        A deep thermal plume gently swells the crust across a broad, rounded or
+        elliptical province, emplacing a wide dome-shaped subsurface magma lens
+        (`volc = 3`). Magma breaks to the surface through one dominant central
+        vent (plus optional secondary flank vents) to build a broad, low-angle
+        shield volcano—optionally with a collapsed summit caldera—and spills
+        fluid basalt sheets downhill into surrounding valleys and basins.
+
+    EXPECTED OUTCOME:
+        - Immediate topography: broad, gently rising crustal swell topped by a
+          wide low-angle shield edifice (and optional summit depression), with
+          smooth, flat-topped basalt tongues filling adjacent low ground.
+        - Subsurface cross-sections (`datum` / `-500 m`): wide circular or
+          elliptical magmatic core (`3`) framed by gently arched host strata.
+        - After future erosion: thin basalt flows resist incision and invert
+          into flat-topped mesas/plateaus; the deep magma lens unroofs into a
+          broad resistant crystalline massif.
+
+    ARGS:
+        geology_volume (NDArray[np.uint8]): Mutable 3D `(n_z, height, width)`
+            geology array updated in-place within the province crop.
+        surface_m (NDArray[np.float32]): Mutable 2D `(height, width)`
+            continuous surface elevation in meters updated in-place.
+        province_geom (BaseGeometry): Polygon / MultiPolygon footprint of the
+            hotspot province in the geology raster CRS (meters).
+        intensity (float): Positive magnitude multiplier scaling thermal dome
+            height, shield relief, magma-lens roof height, and flood-basalt
+            reach.
+        transform (rasterio.Affine): North-up affine transform of the geology
+            grid.
+        geology_z_resolution (int): Vertical voxel thickness in meters.
+        seed (int): Deterministic RNG seed for Perlin warping and vent layout.
+        dome_height_m (float): Baseline thermal dome uplift at `intensity=1.0`
+            in meters. Defaults to `350.0`.
+        shield_height_m (float): Baseline primary shield peak height at
+            `intensity=1.0` in meters. Defaults to `900.0`.
+        shield_radius_m (float): Primary shield outer radius in meters.
+            Defaults to `80_000.0`.
+        caldera_depth_m (float): Summit caldera depression depth in meters
+            (`0.0` disables caldera). Defaults to `220.0`.
+        flow_distance_m (float): Baseline downhill flood-basalt runout distance
+            in meters (scaled by `sqrt(intensity)`). Defaults to `140_000.0`.
+        flow_thickness_m (float): Baseline flood-basalt sheet thickness in
+            meters (scaled by `intensity`). Defaults to `180.0`.
+    """
+    cell_size_m = float(transform.a)
+    eff_flow_dist = flow_distance_m * math.sqrt(intensity)
+    r0, r1, c0, c1, grid_x, grid_y, inside_mask, interior_w = (
+        _crop_province_window(
+            province_geom,
+            transform,
+            (int(surface_m.shape[0]), int(surface_m.shape[1])),
+            margin_m=eff_flow_dist,
+        )
+    )
+    vol_crop = geology_volume[:, r0:r1, c0:c1]
+    surf_crop = surface_m[r0:r1, c0:c1]
+    wx, wy = apply_domain_warp(
+        grid_x,
+        grid_y,
+        seed,
+        frequency=5.0e-6,
+        warp_strength=40_000.0,
+    )
+    core_w = (
+        interior_w
+        * (
+            np.float32(0.65)
+            + np.float32(0.35)
+            * perlin_noise_2d(wx * np.float32(6.0e-6), wy * np.float32(6.0e-6), seed + 10)
+        )
+    ).astype(np.float32)
+    _apply_thermal_dome_crop(
+        vol_crop,
+        surf_crop,
+        dome_height_m=(dome_height_m * intensity * core_w).astype(np.float32),
+        geology_z_resolution=geology_z_resolution,
+    )
+    surf_before_edifice = surf_crop.copy()
+    lens_roof_m = (
+        surf_crop
+        - (
+            np.float32(1_800.0)
+            - np.float32(1_500.0) * core_w * np.float32(min(intensity, 1.5))
+        )
+    ).astype(np.float32)
+    _emplace_subsurface_intrusion_crop(
+        vol_crop,
+        surf_crop,
+        roof_elev_m=lens_roof_m,
+        base_elev_m=_GEOLOGY_FLOOR_ELEV_M,
+        geology_z_resolution=geology_z_resolution,
+        mask=inside_mask,
+    )
+    n_vents = min(3, max(1, round(1.0 + 0.5 * math.sqrt(intensity))))
+    vents_rc = _select_volcanic_vents(
+        core_w,
+        inside_mask,
+        count=n_vents,
+        min_spacing_m=0.6 * shield_radius_m,
+        cell_size_m=cell_size_m,
+        seed=seed + 20,
+    )
+    _punch_feeder_conduits_crop(
+        vol_crop,
+        surf_crop,
+        vents_rc,
+        conduit_radius_m=0.12 * shield_radius_m,
+        base_elev_m=_GEOLOGY_FLOOR_ELEV_M,
+        cell_size_m=cell_size_m,
+        geology_z_resolution=geology_z_resolution,
+    )
+    for idx, (vr, vc) in enumerate(vents_rc):
+        scale = 1.0 if idx == 0 else 0.55
+        _build_volcanic_edifice_crop(
+            surf_crop,
+            grid_x,
+            grid_y,
+            vent_xy=(float(grid_x[vr, vc]), float(grid_y[vr, vc])),
+            height_m=shield_height_m * intensity * scale,
+            radius_m=shield_radius_m * (1.0 if idx == 0 else 0.65),
+            profile="shield",
+            seed=seed + 30 + idx,
+            caldera_depth_m=caldera_depth_m * intensity if idx == 0 else 0.0,
+        )
+    volume_budget_m3 = (
+        math.pi
+        * (0.5 * eff_flow_dist) ** 2
+        * (flow_thickness_m * intensity)
+        * 0.35
+    )
+    _spread_lava_flow_crop(
+        surf_crop,
+        vents_rc,
+        max_distance_m=eff_flow_dist,
+        max_thickness_m=flow_thickness_m * intensity,
+        volume_budget_m3=volume_budget_m3,
+        cell_size_m=cell_size_m,
+    )
+    _sync_volcanic_surface_crop(
+        vol_crop,
+        surf_before_edifice,
+        surf_crop,
+        geology_z_resolution,
+    )
+
+
+def _run_localized_extension(
+    geology_volume: NDArray[np.uint8],
+    surface_m: NDArray[np.float32],
+    province_geom: BaseGeometry,
+    intensity: float,
+    transform: rasterio.Affine,
+    geology_z_resolution: int,
+    seed: int,
+    fracture_frequency: float = 1.5e-5,
+    cone_height_m: float = 350.0,
+    cone_radius_m: float = 18_000.0,
+    maar_prob: float = 0.2,
+    flow_distance_m: float = 35_000.0,
+    flow_thickness_m: float = 90.0,
+) -> None:
+    """
+    Emplace an intraplate extensional volcanic field (dike/sill web, cinder cones, maars, short flows).
+
+    GEOLOGICAL PROCESS:
+        Localized crustal stretching or strike-slip pull-apart fractures older
+        continental crust across an irregular or rounded province (analogous to
+        the Massif Central or Eifel). Magma injects upward along a polygonal
+        fracture network as medium-depth dikes and patchy sills (`volc = 3`),
+        breaking to the surface at fracture nodes and intersections as clusters
+        of modest cinder cones, occasional cratered maars, and short downhill
+        lava lobes without strong regional doming.
+
+    EXPECTED OUTCOME:
+        - Immediate topography: uneven, bumpy volcanic field dotted with
+          clustered modest cones, occasional shallow maar craters, and short
+          patchy lava tongues draped over lightly disturbed host terrain.
+        - Subsurface cross-sections (`datum` / `-500 m`): braided, web-like
+          dike walls and patchy horizontal sill lenses (`3`) cutting cleanly
+          through surrounding sedimentary/metamorphic rock.
+        - After future erosion: loose cones wear down first, leaving resistant
+          linear dike ridges, volcanic plugs/necks, and small capped hills
+          standing proud above eroded plains.
+
+    ARGS:
+        geology_volume (NDArray[np.uint8]): Mutable 3D `(n_z, height, width)`
+            geology array updated in-place within the province crop.
+        surface_m (NDArray[np.float32]): Mutable 2D `(height, width)`
+            continuous surface elevation in meters updated in-place.
+        province_geom (BaseGeometry): Polygon / MultiPolygon footprint of the
+            extensional field in the geology raster CRS (meters).
+        intensity (float): Positive magnitude multiplier scaling dike density,
+            vent count, cone height, and short lava lobe reach.
+        transform (rasterio.Affine): North-up affine transform of the geology
+            grid.
+        geology_z_resolution (int): Vertical voxel thickness in meters.
+        seed (int): Deterministic RNG seed for Worley/Perlin fracture patterns
+            and vent sampling.
+        fracture_frequency (float): Spatial frequency (cycles/m) of the Worley
+            extensional fracture network. Defaults to `1.5e-5`.
+        cone_height_m (float): Baseline cinder-cone height (and maar excavation
+            scale) in meters at `intensity=1.0`. Defaults to `350.0`.
+        cone_radius_m (float): Baseline cinder/maar radius in meters. Defaults
+            to `18_000.0`.
+        maar_prob (float): Fraction of sampled vents in `[0.0, 1.0]` formed as
+            excavated maar craters instead of cinder cones. Defaults to `0.2`.
+        flow_distance_m (float): Baseline short lava lobe runout distance in
+            meters. Defaults to `35_000.0`.
+        flow_thickness_m (float): Baseline short lava lobe thickness in meters.
+            Defaults to `90.0`.
+    """
+    cell_size_m = float(transform.a)
+    eff_flow_dist = flow_distance_m * math.sqrt(intensity)
+    r0, r1, c0, c1, grid_x, grid_y, inside_mask, edge_taper = (
+        _crop_province_window(
+            province_geom,
+            transform,
+            (int(surface_m.shape[0]), int(surface_m.shape[1])),
+            margin_m=eff_flow_dist,
+        )
+    )
+    vol_crop = geology_volume[:, r0:r1, c0:c1]
+    surf_crop = surface_m[r0:r1, c0:c1]
+    surf_before = surf_crop.copy()
+    wx, wy = apply_domain_warp(
+        grid_x,
+        grid_y,
+        seed,
+        frequency=8.0e-6,
+        warp_strength=25_000.0,
+    )
+    fracture_edges = worley_noise_2d(
+        wx * np.float32(fracture_frequency),
+        wy * np.float32(fracture_frequency),
+        seed + 1,
+        distance_mode="f2_minus_f1",
+    )
+    fracture_nodes = worley_noise_2d(
+        wx * np.float32(fracture_frequency),
+        wy * np.float32(fracture_frequency),
+        seed + 1,
+        distance_mode="f1",
+    )
+    dike_score = (
+        _inverted_smoothstep(0.18, 0.0, fracture_edges) * edge_taper
+    ).astype(np.float32)
+    node_score = (
+        (np.float32(1.0) - np.clip(fracture_nodes, 0.0, 1.0)) * np.float32(0.5)
+        + dike_score * np.float32(0.5)
+    ).astype(np.float32)
+    dike_roof_m = (
+        surf_crop
+        - (
+            np.float32(1_600.0)
+            - np.float32(1_500.0) * dike_score * np.float32(min(intensity, 1.5))
+        )
+    ).astype(np.float32)
+    _emplace_subsurface_intrusion_crop(
+        vol_crop,
+        surf_crop,
+        roof_elev_m=dike_roof_m,
+        base_elev_m=_GEOLOGY_FLOOR_ELEV_M,
+        geology_z_resolution=geology_z_resolution,
+        mask=inside_mask & (dike_score > np.float32(0.25)),
+    )
+    sill_patch = (
+        perlin_noise_2d(
+            wx * np.float32(1.2e-5),
+            wy * np.float32(1.2e-5),
+            seed + 2,
+        )
+        * edge_taper
+    ).astype(np.float32)
+    sill_base_m = (surf_crop - np.float32(1_100.0)).astype(np.float32)
+    sill_top_m = (surf_crop - np.float32(750.0)).astype(np.float32)
+    _emplace_subsurface_intrusion_crop(
+        vol_crop,
+        surf_crop,
+        roof_elev_m=sill_top_m,
+        base_elev_m=sill_base_m,
+        geology_z_resolution=geology_z_resolution,
+        mask=inside_mask & (sill_patch > np.float32(0.45)),
+    )
+    area_km2 = float(province_geom.area) / 1.0e6
+    n_vents = max(
+        2,
+        min(25, round((area_km2 / 8_000.0) * math.sqrt(intensity))),
+    )
+    vents_rc = _select_volcanic_vents(
+        node_score,
+        inside_mask,
+        count=n_vents,
+        min_spacing_m=1.25 * cone_radius_m,
+        cell_size_m=cell_size_m,
+        seed=seed + 20,
+    )
+    _punch_feeder_conduits_crop(
+        vol_crop,
+        surf_crop,
+        vents_rc,
+        conduit_radius_m=0.2 * cone_radius_m,
+        base_elev_m=_GEOLOGY_FLOOR_ELEV_M,
+        cell_size_m=cell_size_m,
+        geology_z_resolution=geology_z_resolution,
+        flare_factor=1.2,
+    )
+    rng = np.random.default_rng(seed + 30)
+    non_maar_vents: list[tuple[int, int]] = []
+    for idx, (vr, vc) in enumerate(vents_rc):
+        is_maar = float(rng.random()) < maar_prob
+        h_scale = float(rng.uniform(0.6, 1.2))
+        r_scale = float(rng.uniform(0.75, 1.2))
+        _build_volcanic_edifice_crop(
+            surf_crop,
+            grid_x,
+            grid_y,
+            vent_xy=(float(grid_x[vr, vc]), float(grid_y[vr, vc])),
+            height_m=(
+                cone_height_m * 0.45
+                if is_maar
+                else cone_height_m * intensity * h_scale
+            ),
+            radius_m=cone_radius_m * r_scale,
+            profile="maar" if is_maar else "cinder",
+            seed=seed + 40 + idx,
+        )
+        if not is_maar:
+            non_maar_vents.append((vr, vc))
+    top_vents_rc = non_maar_vents[: max(1, len(non_maar_vents) // 3)]
+    volume_budget_m3 = (
+        len(top_vents_rc)
+        * math.pi
+        * (0.45 * eff_flow_dist) ** 2
+        * (flow_thickness_m * intensity)
+        * 0.25
+    )
+    _spread_lava_flow_crop(
+        surf_crop,
+        top_vents_rc,
+        max_distance_m=eff_flow_dist,
+        max_thickness_m=flow_thickness_m * intensity,
+        volume_budget_m3=volume_budget_m3,
+        cell_size_m=cell_size_m,
+    )
+    _sync_volcanic_surface_crop(
+        vol_crop,
+        surf_before,
+        surf_crop,
+        geology_z_resolution,
+    )
+
+
+def _apply_spine_weakpoint_bias(
+    weakpoint_score: NDArray[np.float32],
+    spines_gdf: GeoDataFrame,
+    province_geom: BaseGeometry,
+    transform: rasterio.Affine,
+    crop_window: tuple[int, int, int, int],
+    cell_size_m: float,
+) -> NDArray[np.float32]:
+    working = spines_gdf
+    if "generation" in working.columns:
+        working = working.loc[working["generation"] <= 1]
+    clipped_lines: list[LineString] = []
+    for geom in working.geometry:
+        if geom is None or geom.is_empty:
+            continue
+        if geom.geom_type not in {"LineString", "MultiLineString"}:
+            continue
+        clipped_lines.extend(
+            _linestring_parts(geom.intersection(province_geom))
+        )
+    if not clipped_lines:
+        return weakpoint_score
+    r0, r1, c0, c1 = crop_window
+    crop_transform = transform * rasterio.Affine.translation(c0, r0)
+    out_shape = (r1 - r0, c1 - c0)
+    spine_bias = np.zeros(out_shape, dtype=np.float32)
+    line_mask = (
+        rasterize(
+            [(line, 1) for line in clipped_lines],
+            out_shape=out_shape,
+            transform=crop_transform,
+            fill=0,
+            all_touched=True,
+            dtype="uint8",
+        )
+        == 1
+    )
+    spine_bias[line_mask] = np.float32(0.25)
+    junction_geoms: list[BaseGeometry] = []
+    for i, line_i in enumerate(clipped_lines):
+        for line_j in clipped_lines[i + 1 :]:
+            for point in _collect_points(line_i.intersection(line_j)):
+                if province_geom.intersects(point):
+                    junction_geoms.append(point.buffer(1.0 * cell_size_m))
+    if junction_geoms:
+        junction_mask = (
+            rasterize(
+                [(geom, 1) for geom in junction_geoms],
+                out_shape=out_shape,
+                transform=crop_transform,
+                fill=0,
+                all_touched=True,
+                dtype="uint8",
+            )
+            == 1
+        )
+        spine_bias[junction_mask] = np.float32(0.50)
+    return (weakpoint_score * (np.float32(1.0) + spine_bias)).astype(np.float32)
+
+
+def _run_post_collisional(
+    geology_volume: NDArray[np.uint8],
+    surface_m: NDArray[np.float32],
+    province_geom: BaseGeometry,
+    intensity: float,
+    transform: rasterio.Affine,
+    geology_z_resolution: int,
+    seed: int,
+    spines_gdf: GeoDataFrame | None = None,
+    batholith_depth_m: float = 400.0,
+    arch_height_m: float = 180.0,
+    cone_height_m: float = 1_400.0,
+    cone_radius_m: float = 28_000.0,
+    min_vent_spacing_m: float = 90_000.0,
+    breakout_threshold: float = 0.5,
+) -> None:
+    """
+    Emplace a post-collisional mountain magmatic belt (deep batholith + sparse tall stratovolcanoes).
+
+    GEOLOGICAL PROCESS:
+        Slab breakoff or lithospheric delamination beneath an existing
+        continental collision belt injects buoyant magma along a narrow,
+        elongated province sitting atop or beside a mountain range (analogous
+        to Eastern Anatolia, the Caucasus, or Iran). Most magma stalls at depth
+        as an elongated, undulating granitic/magmatic batholith (`volc = 3`),
+        while sparse, widely spaced conduits break through at structural
+        weakpoints to build towering, isolated stratovolcanoes perched on the
+        high range or adjacent intermontane plateau.
+
+    EXPECTED OUTCOME:
+        - Immediate topography: a few prominent, widely spaced conical peaks
+          (Ararat / Elbrus style) rising dramatically above the surrounding
+          mountain belt, while most of the province surface remains intact
+          sedimentary or metamorphic mountain rock.
+        - Subsurface cross-sections (`datum` / `-500 m`): a continuous,
+          undulating ribbon of magmatic batholith (`3`) running beneath the
+          range, connected by narrow vertical pipes to the surface cones.
+        - After future uplift & erosion: stratovolcanoes weather into jagged
+          volcanic spires, and the buried batholith unroofs into a resistant,
+          craggy crystalline core along the mountain backbone.
+
+    ARGS:
+        geology_volume (NDArray[np.uint8]): Mutable 3D `(n_z, height, width)`
+            geology array updated in-place within the province crop.
+        surface_m (NDArray[np.float32]): Mutable 2D `(height, width)`
+            continuous surface elevation in meters updated in-place.
+        province_geom (BaseGeometry): Narrow, elongated Polygon / MultiPolygon
+            footprint following the mountain belt in the geology CRS (meters).
+        intensity (float): Positive magnitude multiplier scaling batholith roof
+            height, vent count, and stratovolcano edifice height. Values below
+            `breakout_threshold` emplace a purely buried batholith with no
+            surface cones.
+        transform (rasterio.Affine): North-up affine transform of the geology
+            grid.
+        geology_z_resolution (int): Vertical voxel thickness in meters.
+        seed (int): Deterministic RNG seed for batholith undulation, weakpoint
+            selection, and radial stratovolcano ribbing.
+        spines_gdf (GeoDataFrame | None): Optional mountain spine layer (same
+            CRS) used to multiplicatively bias sparse conduit breakouts toward
+            major spine corridors (`generation <= 1` clipped to `province_geom`,
+            `×1.25`) and their interior junctions (`1 * cell_size_m` buffer,
+            `×1.50`). Defaults to `None`.
+        batholith_depth_m (float): Minimum burial depth below `surface_m` of
+            the batholith roof peak at `intensity=1.0` in meters. Defaults to
+            `400.0`.
+        arch_height_m (float): Subtle thermal arching uplift over the batholith
+            medial axis in meters. Defaults to `180.0`.
+        cone_height_m (float): Baseline towering stratovolcano height in meters
+            at `intensity=1.0`. Defaults to `1_400.0`.
+        cone_radius_m (float): Baseline stratovolcano base radius in meters.
+            Defaults to `28_000.0`.
+        min_vent_spacing_m (float): Minimum separation in meters between
+            isolated stratovolcanoes. Defaults to `90_000.0`.
+        breakout_threshold (float): Minimum `intensity` required for surface
+            stratovolcano breakouts; below this threshold only the buried
+            batholith is emplaced. Defaults to `0.5`.
+    """
+    cell_size_m = float(transform.a)
+    apron_margin_m = 1.5 * cone_radius_m
+    r0, r1, c0, c1, grid_x, grid_y, inside_mask, medial_w = (
+        _crop_province_window(
+            province_geom,
+            transform,
+            (int(surface_m.shape[0]), int(surface_m.shape[1])),
+            margin_m=apron_margin_m,
+        )
+    )
+    vol_crop = geology_volume[:, r0:r1, c0:c1]
+    surf_crop = surface_m[r0:r1, c0:c1]
+    wx, wy = apply_domain_warp(
+        grid_x,
+        grid_y,
+        seed,
+        frequency=5.0e-6,
+        warp_strength=30_000.0,
+    )
+    roof_undulation = ridged_multifractal(
+        wx,
+        wy,
+        seed + 1,
+        frequency=1.0e-5,
+        octaves=3,
+    )
+    depth_to_roof = batholith_depth_m + (
+        1.0 - medial_w * (0.6 + 0.4 * roof_undulation)
+    ) * 1_600.0
+    batholith_roof_m = (surf_crop - depth_to_roof).astype(np.float32)
+    _apply_thermal_dome_crop(
+        vol_crop,
+        surf_crop,
+        dome_height_m=(
+            arch_height_m * min(intensity, 1.5) * medial_w
+        ).astype(np.float32),
+        geology_z_resolution=geology_z_resolution,
+    )
+    surf_before_edifice = surf_crop.copy()
+    _emplace_subsurface_intrusion_crop(
+        vol_crop,
+        surf_crop,
+        roof_elev_m=batholith_roof_m,
+        base_elev_m=_GEOLOGY_FLOOR_ELEV_M,
+        geology_z_resolution=geology_z_resolution,
+        mask=inside_mask,
+    )
+    if intensity < breakout_threshold:
+        return
+    weakpoint_score = (
+        medial_w
+        * (np.float32(0.5) + np.float32(0.5) * roof_undulation)
+        * perlin_noise_2d(
+            wx * np.float32(8.0e-6),
+            wy * np.float32(8.0e-6),
+            seed + 2,
+        )
+    ).astype(np.float32)
+    if spines_gdf is not None and not spines_gdf.empty:
+        weakpoint_score = _apply_spine_weakpoint_bias(
+            weakpoint_score,
+            spines_gdf,
+            province_geom,
+            transform,
+            (r0, r1, c0, c1),
+            cell_size_m,
+        )
+    approx_length_m = max(float(province_geom.length) * 0.5, min_vent_spacing_m)
+    n_vents = max(
+        1,
+        min(
+            6,
+            round(
+                (approx_length_m / (1.8 * min_vent_spacing_m))
+                * math.sqrt(intensity)
+            ),
+        ),
+    )
+    vents_rc = _select_volcanic_vents(
+        weakpoint_score,
+        inside_mask,
+        count=n_vents,
+        min_spacing_m=min_vent_spacing_m,
+        cell_size_m=cell_size_m,
+        seed=seed + 20,
+    )
+    _punch_feeder_conduits_crop(
+        vol_crop,
+        surf_crop,
+        vents_rc,
+        conduit_radius_m=0.18 * cone_radius_m,
+        base_elev_m=_GEOLOGY_FLOOR_ELEV_M,
+        cell_size_m=cell_size_m,
+        geology_z_resolution=geology_z_resolution,
+        flare_factor=1.3,
+    )
+    rng = np.random.default_rng(seed + 30)
+    for idx, (vr, vc) in enumerate(vents_rc):
+        h_scale = float(rng.uniform(0.75, 1.15))
+        _build_volcanic_edifice_crop(
+            surf_crop,
+            grid_x,
+            grid_y,
+            vent_xy=(float(grid_x[vr, vc]), float(grid_y[vr, vc])),
+            height_m=cone_height_m * intensity * h_scale,
+            radius_m=cone_radius_m * float(rng.uniform(0.85, 1.15)),
+            profile="stratovolcano",
+            seed=seed + 40 + idx,
+            rib_strength=0.22,
+        )
+    apron_dist_m = 1.15 * cone_radius_m
+    apron_vol_m3 = (
+        len(vents_rc)
+        * math.pi
+        * (0.5 * apron_dist_m) ** 2
+        * (120.0 * intensity)
+        * 0.2
+    )
+    _spread_lava_flow_crop(
+        surf_crop,
+        vents_rc,
+        max_distance_m=apron_dist_m,
+        max_thickness_m=120.0 * intensity,
+        volume_budget_m3=apron_vol_m3,
+        cell_size_m=cell_size_m,
+        cooling_slope_drop_m_per_km=4.0,
+    )
+    _sync_volcanic_surface_crop(
+        vol_crop,
+        surf_before_edifice,
+        surf_crop,
+        geology_z_resolution,
+    )
+
+
+def _infer_geology_grid(
+    geology_raster_path: str | Path,
+) -> tuple[int, tuple[float, float, float, float]]:
+    raster_path = Path(geology_raster_path)
+    if not raster_path.exists():
+        raise FileNotFoundError(f"Geology raster does not exist: {raster_path}")
+    with rasterio.open(raster_path) as dataset:
+        xy_resolution = round(abs(float(dataset.transform.a)))
+        bounds = dataset.bounds
+        bbox = (
+            float(bounds.left),
+            float(bounds.bottom),
+            float(bounds.right),
+            float(bounds.top),
+        )
+    return xy_resolution, bbox
+
+
+def run_volcanoes(
+    magmatic_province_gpkg: str | Path,
+    magmatic_province_layer: str,
+    volc_epoch: int,
+    input_geology_raster_path: str | Path,
+    output_geology_raster_path: str | Path,
+    geology_z_resolution: int,
+    seed: int,
+    input_surface_raster_path: str | Path | None = None,
+    output_surface_raster_path: str | Path | None = None,
+    spines_gpkg_path: str | Path | None = None,
+    spines_layer: str | None = None,
+    intensity_scale: float = 1.0,
+    hotspot_dome_height_m: float = 350.0,
+    hotspot_shield_height_m: float = 900.0,
+    hotspot_shield_radius_m: float = 80_000.0,
+    hotspot_caldera_depth_m: float = 220.0,
+    hotspot_flow_distance_m: float = 140_000.0,
+    hotspot_flow_thickness_m: float = 180.0,
+    extension_fracture_frequency: float = 1.5e-5,
+    extension_cone_height_m: float = 350.0,
+    extension_cone_radius_m: float = 18_000.0,
+    extension_maar_prob: float = 0.2,
+    extension_flow_distance_m: float = 35_000.0,
+    extension_flow_thickness_m: float = 90.0,
+    post_collisional_batholith_depth_m: float = 400.0,
+    post_collisional_arch_height_m: float = 180.0,
+    post_collisional_cone_height_m: float = 1_400.0,
+    post_collisional_cone_radius_m: float = 28_000.0,
+    post_collisional_min_vent_spacing_m: float = 90_000.0,
+    post_collisional_breakout_threshold: float = 0.5,
+    n_workers: int = 1,
+    verbose: bool = True,
+) -> None:
+    """
+    Orchestrate one volcanic epoch across all magmatic provinces on the 3D geology volume.
+
+    Loads manually defined magmatic province polygons for `volc_epoch`, cross-
+    checks CRS alignment against the input geology raster, dispatches each
+    province to its type-specific generator (`_run_hotspot`,
+    `_run_localized_extension`, or `_run_post_collisional`), and writes the
+    updated 3D `uint8` geology raster and optional continuous `float32` surface
+    elevation raster to disk. Operates strictly in geology space; high-
+    resolution DEM updates remain the domain of `update_topography()`.
 
     REQUIREMENTS FOR `update_topography()` COMPATIBILITY:
-        1. Continuous `float32` surface tracking: accept an optional
-           `input_surface_raster_path` and write `output_surface_raster_path`
+        1. Continuous `float32` surface tracking: accepts an optional
+           `input_surface_raster_path` and writes `output_surface_raster_path`
            (single-band `float32` matching the geology grid, mirroring
            `elevate_geology`). Passing `(surface_before, surface_after)` to
            `update_topography` avoids `100 m` voxel Z-quantization terraces on
            smooth domes, shields, and thin lava flows.
-        2. Preserve geology grid identity: the output 3D geology raster must
-           keep the exact `(n_z, height, width)`, `uint8` dtype, `CRS`, and
-           `Affine` transform of the input geology raster, using rock code `3`
-           (`_ROCK_VOLCANIC`) for emplaced volcanic/magmatic material.
+        2. Preserve geology grid identity: writes the output 3D geology raster
+           with the exact `(n_z, height, width)`, `uint8` dtype, `CRS`, and
+           `Affine` transform of `input_geology_raster_path`, using rock code
+           `3` (`_ROCK_VOLCANIC`) for emplaced volcanic/magmatic material.
 
     SCALE & DOWNSTREAM USAGE NOTES:
         - At `5 km` dev resolution, broad domes, shields, and large
@@ -10129,27 +11763,261 @@ def run_volcanoes():
           `micro_relief_amplitude_m`) if fresh cones and basalt sheets should
           remain undissected prior to an erosion epoch.
 
-
     ARGS:
-        * magmatic_province_gpkg
-        * magmatic_province_poly
-        * geology_raster
-        * crs
-        * 
+        magmatic_province_gpkg (str | Path): Path to the input GeoPackage
+            containing magmatic province polygons.
+        magmatic_province_layer (str): Layer name inside
+            `magmatic_province_gpkg` (e.g., `"magmatic_provinces"`).
+        volc_epoch (int): Volcanic epoch to simulate (filters `volc_epoch`
+            column).
+        input_geology_raster_path (str | Path): Path to the input 3D `uint8`
+            geology GeoTIFF.
+        output_geology_raster_path (str | Path): Destination path for the
+            updated 3D `uint8` geology GeoTIFF.
+        geology_z_resolution (int): Vertical slice thickness of the geology
+            raster in meters (`> 0`).
+        seed (int): Base RNG seed for deterministic volcanism (each province
+            receives a unique deterministic offset derived from `seed` and its
+            row index).
+        input_surface_raster_path (str | Path | None): Optional continuous
+            surface elevation GeoTIFF prior to this volcanic epoch (e.g.,
+            `surface_epoch_1.tif` from `elevate_geology`). Resampled to the
+            geology grid if needed; when `None`, initialized from
+            `input_geology_raster_path` via `_surface_from_geology_volume`.
+            Defaults to `None`.
+        output_surface_raster_path (str | Path | None): Optional destination
+            path for the updated single-band `float32` continuous surface
+            GeoTIFF on the geology grid. Defaults to `None`.
+        spines_gpkg_path (str | Path | None): Optional GeoPackage containing
+            mountain spines used to multiplicatively bias `post_collisional`
+            vent breakouts toward clipped major spine corridors (`×1.25`) and
+            their interior junctions (`×1.50`). Must be paired with
+            `spines_layer`. Defaults to `None`.
+        spines_layer (str | None): Layer name inside `spines_gpkg_path`.
+            Defaults to `None`.
+        intensity_scale (float): Global positive multiplier applied to each
+            province's `intensity` attribute (`effective = intensity *
+            intensity_scale`). Defaults to `1.0`.
+        hotspot_dome_height_m (float): Baseline hotspot thermal dome height in
+            meters. Defaults to `350.0`.
+        hotspot_shield_height_m (float): Baseline hotspot primary shield height
+            in meters. Defaults to `900.0`.
+        hotspot_shield_radius_m (float): Hotspot primary shield outer radius in
+            meters. Defaults to `80_000.0`.
+        hotspot_caldera_depth_m (float): Hotspot summit caldera depression
+            depth in meters. Defaults to `220.0`.
+        hotspot_flow_distance_m (float): Baseline hotspot flood-basalt runout
+            distance in meters. Defaults to `140_000.0`.
+        hotspot_flow_thickness_m (float): Baseline hotspot flood-basalt sheet
+            thickness in meters. Defaults to `180.0`.
+        extension_fracture_frequency (float): Spatial frequency (cycles/m) of
+            Worley fracture walls in `localized_extension` provinces. Defaults
+            to `1.5e-5`.
+        extension_cone_height_m (float): Baseline cinder-cone height / maar
+            scale in meters. Defaults to `350.0`.
+        extension_cone_radius_m (float): Baseline cinder/maar radius in meters.
+            Defaults to `18_000.0`.
+        extension_maar_prob (float): Probability in `[0.0, 1.0]` that an
+            extensional vent forms a maar crater instead of a cinder cone.
+            Defaults to `0.2`.
+        extension_flow_distance_m (float): Baseline short lava lobe runout
+            distance in meters. Defaults to `35_000.0`.
+        extension_flow_thickness_m (float): Baseline short lava lobe thickness
+            in meters. Defaults to `90.0`.
+        post_collisional_batholith_depth_m (float): Minimum burial depth of the
+            batholith roof peak below surface in meters. Defaults to `400.0`.
+        post_collisional_arch_height_m (float): Subtle thermal arching uplift
+            over the batholith axis in meters. Defaults to `180.0`.
+        post_collisional_cone_height_m (float): Baseline stratovolcano height
+            in meters. Defaults to `1_400.0`.
+        post_collisional_cone_radius_m (float): Baseline stratovolcano base
+            radius in meters. Defaults to `28_000.0`.
+        post_collisional_min_vent_spacing_m (float): Minimum separation between
+            isolated stratovolcanoes in meters. Defaults to `90_000.0`.
+        post_collisional_breakout_threshold (float): Minimum effective
+            intensity required for surface stratovolcano breakouts. Defaults to
+            `0.5`.
+        n_workers (int): Numba worker thread count (`>= 1`). Defaults to `1`.
+        verbose (bool): If `True`, log per-province progress and timing via
+            `_log_sim(..., flush=True)`. Defaults to `True`.
 
+    RETURNS:
+        None: Writes updated 3D `uint8` geology GeoTIFF to
+            `output_geology_raster_path` and, when provided, updated single-band
+            `float32` continuous surface GeoTIFF to `output_surface_raster_path`.
+
+    RAISES:
+        FileNotFoundError: If `magmatic_province_gpkg`,
+            `input_geology_raster_path`, or any provided optional input raster
+            or spine file does not exist.
+        ValueError: If CRS values are missing or do not match (via
+            `cross_check_crs`); if geology grid validation fails; if
+            `geology_z_resolution <= 0`, `intensity_scale <= 0`, `n_workers < 1`,
+            or any province row fails schema / `province_type` validation; or if
+            only one of `spines_gpkg_path` / `spines_layer` is supplied.
+
+    TESTS:
+        - Unit tests for `_load_magmatic_epoch`, `_crop_province_window`,
+          `_apply_thermal_dome_crop`, `_emplace_subsurface_intrusion_crop`,
+          `_select_volcanic_vents`, `_punch_feeder_conduits_crop`,
+          `_build_volcanic_edifice_crop`, `_spread_lava_flow_crop`, and
+          `_sync_volcanic_surface_crop`
+        - Visual end-to-end validation via the dev runner notebook
     """
-    ## Load magmatic_province_poly filtered for a specific epoch (_load_magmatic_epoch)
-    ## Load geology raster (re-use geology load functions from uplift_geology:_read_geology_volume ?)
-    ## run cross_check_crs (this should be written to and loaded from cart_functions.py) [if not cross_check_crs(magmatic_province_gpkg, geology_raster) raise error]
-
-    
-    # if province_type == "hotspot":
-    #     _run_hotspot()
-    # elif province_type == "localized_extension":
-    #     _run_localized_extension()
-    # elif province_type == "post_collisional":
-    #     _run_post_collisional()
-    # else:
-    #     raise Wrong Magmatism type error
-
-    ## Sink the updated geology back to file
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+    if intensity_scale <= 0.0:
+        raise ValueError("intensity_scale must be > 0.0")
+    if n_workers < 1:
+        raise ValueError("n_workers must be >= 1")
+    spines_path_set = spines_gpkg_path is not None
+    spines_layer_set = spines_layer is not None
+    if spines_path_set != spines_layer_set:
+        raise ValueError(
+            "spines_gpkg_path and spines_layer must be supplied together"
+        )
+    _configure_numba(n_workers)
+    t_start = time.perf_counter()
+    provinces_gdf = _load_magmatic_epoch(
+        magmatic_province_gpkg,
+        magmatic_province_layer,
+        volc_epoch,
+    )
+    geology_xy_resolution, geology_bbox = _infer_geology_grid(
+        input_geology_raster_path
+    )
+    geology_volume, geology_crs, geology_transform = _read_geology_volume(
+        input_geology_raster_path,
+        geology_xy_resolution,
+        geology_z_resolution,
+        geology_bbox,
+    )
+    geology_volume = np.ascontiguousarray(geology_volume, dtype=np.uint8)
+    height = int(geology_volume.shape[1])
+    width = int(geology_volume.shape[2])
+    _validate_geology_grid((height, width), geology_xy_resolution, geology_bbox)
+    if not _north_up_square_pixels(geology_transform):
+        raise ValueError("geology raster must use north-up square pixels")
+    affine = cast(rasterio.Affine, geology_transform)
+    if provinces_gdf.crs is None or not bool(
+        cross_check_crs(  # type: ignore[no-untyped-call]
+            provinces_gdf.crs,
+            geology_crs,
+        )
+    ):
+        raise ValueError("CRS values are missing or do not match")
+    spines_gdf: GeoDataFrame | None = None
+    if spines_gpkg_path is not None and spines_layer is not None:
+        spine_path = Path(spines_gpkg_path)
+        if not spine_path.exists():
+            raise FileNotFoundError(
+                f"Spine GeoPackage does not exist: {spine_path}"
+            )
+        spines_gdf = gpd.read_file(spine_path, layer=spines_layer)
+        if spines_gdf.crs is None or not bool(
+            cross_check_crs(  # type: ignore[no-untyped-call]
+                spines_gdf.crs,
+                geology_crs,
+            )
+        ):
+            raise ValueError("CRS values are missing or do not match")
+    if input_surface_raster_path is not None:
+        surface_path = Path(input_surface_raster_path)
+        if not surface_path.exists():
+            raise FileNotFoundError(
+                f"Raster does not exist: {surface_path}"
+            )
+        surface_m = _resample_surface_to_geology(
+            input_surface_raster_path,
+            geology_crs,
+            geology_transform,
+            (height, width),
+        )
+    else:
+        surface_m = _surface_from_geology_volume(
+            geology_volume,
+            geology_z_resolution,
+        )
+    for idx, row in provinces_gdf.iterrows():
+        eff_intensity = float(row["intensity"]) * intensity_scale
+        prov_seed = int(seed) + 1009 * (int(idx) + 1)
+        ptype = str(row["province_type"]).strip()
+        _log_sim(
+            "volc:province",
+            (
+                f"{int(idx) + 1}/{len(provinces_gdf)} {row['province_name']} "
+                f"({ptype}, intensity={eff_intensity:.2f})"
+            ),
+            verbose=verbose,
+        )
+        if ptype == "hotspot":
+            _run_hotspot(
+                geology_volume,
+                surface_m,
+                row.geometry,
+                eff_intensity,
+                affine,
+                geology_z_resolution,
+                prov_seed,
+                dome_height_m=hotspot_dome_height_m,
+                shield_height_m=hotspot_shield_height_m,
+                shield_radius_m=hotspot_shield_radius_m,
+                caldera_depth_m=hotspot_caldera_depth_m,
+                flow_distance_m=hotspot_flow_distance_m,
+                flow_thickness_m=hotspot_flow_thickness_m,
+            )
+        elif ptype == "localized_extension":
+            _run_localized_extension(
+                geology_volume,
+                surface_m,
+                row.geometry,
+                eff_intensity,
+                affine,
+                geology_z_resolution,
+                prov_seed,
+                fracture_frequency=extension_fracture_frequency,
+                cone_height_m=extension_cone_height_m,
+                cone_radius_m=extension_cone_radius_m,
+                maar_prob=extension_maar_prob,
+                flow_distance_m=extension_flow_distance_m,
+                flow_thickness_m=extension_flow_thickness_m,
+            )
+        elif ptype == "post_collisional":
+            _run_post_collisional(
+                geology_volume,
+                surface_m,
+                row.geometry,
+                eff_intensity,
+                affine,
+                geology_z_resolution,
+                prov_seed,
+                spines_gdf=spines_gdf,
+                batholith_depth_m=post_collisional_batholith_depth_m,
+                arch_height_m=post_collisional_arch_height_m,
+                cone_height_m=post_collisional_cone_height_m,
+                cone_radius_m=post_collisional_cone_radius_m,
+                min_vent_spacing_m=post_collisional_min_vent_spacing_m,
+                breakout_threshold=post_collisional_breakout_threshold,
+            )
+        else:
+            raise ValueError(f"Unknown province_type: {ptype}")
+    _write_geology_volume(
+        output_geology_raster_path,
+        geology_volume,
+        geology_crs,
+        geology_transform,
+    )
+    if output_surface_raster_path is not None:
+        _write_float32_raster(
+            output_surface_raster_path,
+            surface_m,
+            geology_crs,
+            geology_transform,
+        )
+    n_volcanic = int(np.count_nonzero(geology_volume == _ROCK_VOLCANIC))
+    elapsed = time.perf_counter() - t_start
+    _log_sim(
+        "volc:done",
+        f"elapsed={elapsed:.2f}s volcanic_voxels={n_volcanic}",
+        verbose=verbose,
+    )

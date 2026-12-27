@@ -39,3 +39,11 @@ def cross_check_crs(crs_file_path_1, crs_file_path_2):
     RETURNS:
         is_same: bool
     """
+    if crs_file_path_1 is None or crs_file_path_2 is None:
+        return False
+    try:
+        return CRS.from_user_input(crs_file_path_1) == CRS.from_user_input(
+            crs_file_path_2
+        )
+    except (CRSError, TypeError, ValueError):
+        return False
