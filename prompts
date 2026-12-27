@@ -1,3 +1,27 @@
+# 2026-12-26-009
+Antigrav
+
+
+We will push volcanism first. What are the actual shapes of volcanic provinces? Are they long and thin following geologic faults? Are they more round? Circular? Why are there no volcanoes in the Alps despite orogenesis still happening.
+
+Once you have provided a short summary on this, please move onto the next question: what is a good process for modelling the weakpoints in different types of volcanic provinces. All perlin, all cellular automata? Or are there some logical classifications and combinations?
+
+
+
+
+# 2026-12-26-008
+Antigrav
+
+
+Actually, if my feeling is correct, before we start working on the erosion engine, we need to do some volcanism work. 
+
+The core idea behind volcanic epochs is that volcanic rock percolates close to the surface in the user-defined volcanic provinces and, at fault lines breaks to the surface.
+
+Before we continue is this model correct? Please be as objective and honest as you can.
+
+
+
+
 # 2026-12-26-007
 Antigrav
 
