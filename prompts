@@ -28,6 +28,10 @@ The process we want is as follows:
 Each uplift involves the generation of spines.
 We should have a visualization at the end of each epoch to see the evolution of the terriotry we are simulating.
 
+The target file is 20261227_phys_geo_pt1_e2e
+
+You can use 20261223_phys_geo_dev_runner as reference.
+
 
 
 # 2026-12-27-010

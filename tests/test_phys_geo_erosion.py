@@ -2,11 +2,13 @@
 
 from pathlib import Path
 
+import geopandas as gpd  # type: ignore[import-untyped]
 import numpy as np
 import pytest
 import rasterio  # type: ignore[import-untyped]
 from pyproj import CRS
 from rasterio.transform import from_origin  # type: ignore[import-untyped]
+from shapely.geometry import Polygon  # type: ignore[import-untyped]
 
 from wfrp_mapping_code.phys_geo_sim_functions import (
     _DEFAULT_EROSION_EPOCH_K,
@@ -28,6 +30,7 @@ from wfrp_mapping_code.phys_geo_sim_functions import (
     _tile_coordinate_grid,
     _write_float32_raster,
     _write_geology_volume,
+    make_ocean_floor,
     run_erosion_epoch,
 )
 
@@ -514,3 +517,155 @@ def test_polynomial_smooth_max_zero_floor() -> None:
     blended = float(_polynomial_smooth_max(100.0, 100.0, 150.0))
     assert blended > 100.0
     assert blended == pytest.approx(125.0)
+
+
+def test_make_ocean_floor_coastal_taper(tmp_path: Path) -> None:
+    bbox = (0.0, 0.0, 300_000.0, 100_000.0)
+    res = 5_000.0
+    ocean_gpkg = tmp_path / "ocean.gpkg"
+    ocean_poly = Polygon(
+        [(0.0, 0.0), (50_000.0, 0.0), (50_000.0, 100_000.0), (0.0, 100_000.0)]
+    )
+    gpd.GeoDataFrame(
+        {"Type": ["ocean"]},
+        geometry=[ocean_poly],
+        crs=CRS_CODE,
+    ).to_file(ocean_gpkg, layer="water_bodies", driver="GPKG")
+
+    tapered_path = tmp_path / "ocean_tapered.tif"
+    make_ocean_floor(
+        ocean_floor_raster_path=tapered_path,
+        ocean_floor_raster_crs=CRS_CODE,
+        ocean_floor_raster_resolution=res,
+        ocean_floor_raster_bbox=bbox,
+        seed=5,
+        max_amplitude=250.0,
+        ocean_mask_gpkg=ocean_gpkg,
+        ocean_mask_layer="water_bodies",
+        coastal_taper_width_m=150_000.0,
+        coastal_headland_variation=0.5,
+        n_workers=1,
+    )
+    with rasterio.open(tapered_path) as dataset:
+        arr = np.asarray(dataset.read(1), dtype=np.int16)
+    # Western 10 columns are ocean -> 0 m; near-coast band stays lower than deep interior.
+    assert np.all(arr[:, :10] == 0)
+    near_coast_mean = float(np.mean(arr[:, 10:14]))
+    interior_mean = float(np.mean(arr[:, 45:]))
+    assert near_coast_mean < interior_mean
+
+    with pytest.raises(ValueError, match="paired"):
+        make_ocean_floor(
+            ocean_floor_raster_path=tmp_path / "bad.tif",
+            ocean_floor_raster_crs=CRS_CODE,
+            ocean_floor_raster_resolution=res,
+            ocean_floor_raster_bbox=bbox,
+            seed=5,
+            max_amplitude=250.0,
+            ocean_mask_gpkg=ocean_gpkg,
+        )
+    with pytest.raises(ValueError, match="coastal_taper_width_m"):
+        make_ocean_floor(
+            ocean_floor_raster_path=tmp_path / "bad2.tif",
+            ocean_floor_raster_crs=CRS_CODE,
+            ocean_floor_raster_resolution=res,
+            ocean_floor_raster_bbox=bbox,
+            seed=5,
+            max_amplitude=250.0,
+            coastal_taper_width_m=-10.0,
+        )
+    with pytest.raises(ValueError, match="coastal_taper_power"):
+        make_ocean_floor(
+            ocean_floor_raster_path=tmp_path / "bad3.tif",
+            ocean_floor_raster_crs=CRS_CODE,
+            ocean_floor_raster_resolution=res,
+            ocean_floor_raster_bbox=bbox,
+            seed=5,
+            max_amplitude=250.0,
+            coastal_taper_power=0.0,
+        )
+
+    # Higher coastal_taper_power (> 1) keeps the near-coast band lower/wider.
+    steep_path = tmp_path / "ocean_steep.tif"
+    make_ocean_floor(
+        ocean_floor_raster_path=steep_path,
+        ocean_floor_raster_crs=CRS_CODE,
+        ocean_floor_raster_resolution=res,
+        ocean_floor_raster_bbox=bbox,
+        seed=5,
+        max_amplitude=250.0,
+        ocean_mask_gpkg=ocean_gpkg,
+        ocean_mask_layer="water_bodies",
+        coastal_taper_width_m=150_000.0,
+        coastal_taper_power=0.6,
+        coastal_headland_variation=0.0,
+        n_workers=1,
+    )
+    wide_path = tmp_path / "ocean_wide.tif"
+    make_ocean_floor(
+        ocean_floor_raster_path=wide_path,
+        ocean_floor_raster_crs=CRS_CODE,
+        ocean_floor_raster_resolution=res,
+        ocean_floor_raster_bbox=bbox,
+        seed=5,
+        max_amplitude=250.0,
+        ocean_mask_gpkg=ocean_gpkg,
+        ocean_mask_layer="water_bodies",
+        coastal_taper_width_m=150_000.0,
+        coastal_taper_power=1.5,
+        coastal_headland_variation=0.0,
+        n_workers=1,
+    )
+    with rasterio.open(steep_path) as ds_s, rasterio.open(wide_path) as ds_w:
+        arr_s = np.asarray(ds_s.read(1), dtype=np.float32)
+        arr_w = np.asarray(ds_w.read(1), dtype=np.float32)
+    assert float(np.mean(arr_w[:, 10:20])) < float(np.mean(arr_s[:, 10:20]))
+
+
+def test_floodplain_deposition_prevents_raised_riverbed_ridges() -> None:
+    h, w = 20, 24
+    volume = np.zeros((N_Z, h, w), dtype=np.uint8)
+    # Tall western mountain draining onto a gently graded eastern lowland plain -> ocean edge.
+    surface = np.full((h, w), 100.0, dtype=np.float32)
+    surface[:, :5] = 2_000.0
+    surface[:, 5] = 600.0
+    surface[:, 6:] = np.linspace(18.0, 0.0, w - 6, dtype=np.float32)[None, :]
+    for r in range(h):
+        for c in range(w):
+            top_k = max(0, int((surface[r, c] + 5_000.0) // Z_RES) - 1)
+            volume[: top_k + 1, r, c] = _ROCK_SEDIMENTARY
+    sink = np.zeros((h, w), dtype=np.bool_)
+    sink[:, -1] = True
+    precip = np.ones((h, w), dtype=np.float32)
+
+    cur_vol = volume
+    cur_surf = surface.copy()
+    for _ in range(5):
+        cur_vol, cur_surf, _fa = _make_erosion_step(
+            cur_vol,
+            cur_surf,
+            sink,
+            precip,
+            XY_RES,
+            Z_RES,
+            dt_step=0.25,
+            erosion_k_by_rock=_DEFAULT_EROSION_EPOCH_K,
+            hillslope_diffusivity_m2=0.0,
+            deposition_slope_deg=0.6,
+            sediment_deposition_frac=0.35,
+            talus_relaxation_passes=0,
+            deposit_regolith=True,
+        )
+    # On the lowland plain (cols 10..21, past the mountain-front apron), alluvial
+    # deposition should spread smoothly without piling into raised 1-pixel ridges.
+    plain = cur_surf[2:-2, 10:-2]
+    dep_mask = plain > surface[2:-2, 10:-2] + np.float32(0.5)
+    assert bool(np.any(dep_mask))
+    padded = np.pad(cur_surf, 1, mode="edge")
+    local_mean = np.zeros((h, w), dtype=np.float32)
+    for dr in range(3):
+        for dc in range(3):
+            local_mean += padded[dr : dr + h, dc : dc + w]
+    local_mean /= np.float32(9.0)
+    excess = plain - local_mean[2:-2, 10:-2]
+    assert float(np.max(excess[dep_mask])) < 6.0

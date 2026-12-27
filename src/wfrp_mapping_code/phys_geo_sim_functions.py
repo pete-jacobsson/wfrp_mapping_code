@@ -997,8 +997,8 @@ def seamount_noise(
     return np.asarray(gated, dtype=np.float32)
 
 
-_SWELL_WAVELENGTH_M = 10_000.0
-_SWELL_AMPLITUDE_M = 20.0
+_SWELL_WAVELENGTH_M = 75_000.0
+_SWELL_AMPLITUDE_M = 22.0
 _SWELL_OCTAVES = 3
 _SWELL_SEED_OFFSET = 500
 
@@ -1063,6 +1063,12 @@ def make_ocean_floor(
     seamount_gain: float = 0.5,
     seamount_method: Literal["billow", "worley"] = "billow",
     seamount_weight: float = 0.15,
+    ocean_mask_gpkg: str | Path | None = None,
+    ocean_mask_layer: str | None = None,
+    ocean_mask_name: str = "Ocean",
+    coastal_taper_width_m: float = 220_000.0,
+    coastal_taper_power: float = 1.4,
+    coastal_headland_variation: float = 0.55,
     n_workers: int = 1,
     tile_size: int = 512,
 ) -> None:
@@ -1224,6 +1230,29 @@ def make_ocean_floor(
             seamounts (`"billow"` or `"worley"`). Defaults to `"billow"`.
         seamount_weight (float): Blend weight applied to the seamount layer.
             Defaults to `0.15`.
+        ocean_mask_gpkg (str | Path | None): Optional GeoPackage containing the
+            ocean polygon (`Type == "ocean"`). When paired with
+            `ocean_mask_layer` and `coastal_taper_width_m > 0`, zeroes ocean
+            cells and tapers land elevation smoothly from `0 m` at the coast
+            inland over `coastal_taper_width_m` (avoiding universal shoreline
+            step cliffs). Defaults to `None`.
+        ocean_mask_layer (str | None): Layer name inside `ocean_mask_gpkg`.
+            Must be paired with `ocean_mask_gpkg`. Defaults to `None`.
+        ocean_mask_name (str): Retained for signature parity with downstream
+            simulation functions (`_rasterize_ocean_sink_mask` selects
+            `Type == "ocean"`). Defaults to `"Ocean"`.
+        coastal_taper_width_m (float): Nominal inland distance in meters
+            (`>= 0.0`) over which coastal elevation ramps from `0 m` to full
+            interior relief when `ocean_mask_gpkg` is provided (`0.0` disables
+            tapering). Defaults to `220_000.0`.
+        coastal_taper_power (float): Exponent (`> 0.0`) shaping the coastal
+            ramp `clip(d / W_eff, 0, 1) ** coastal_taper_power`. Values `< 1`
+            rise sharply near shore; values `> 1` (e.g. `1.4`) produce wider,
+            gentler coastal lowlands. Defaults to `1.4`.
+        coastal_headland_variation (float): Low-frequency Perlin modulation
+            strength in `[0.0, 1.0]` varying the effective coastal ramp width
+            between gentle alluvial bays and steeper coastal headlands.
+            Defaults to `0.55`.
         n_workers (int): Number of worker threads (CPU cores) used to process
             tiles concurrently via `ThreadPoolExecutor`. Use `1` for sequential
             execution. Defaults to `1`.
@@ -1254,6 +1283,14 @@ def make_ocean_floor(
         raise ValueError("n_workers must be >= 1")
     if tile_size < 1:
         raise ValueError("tile_size must be >= 1")
+    if (ocean_mask_gpkg is None) != (ocean_mask_layer is None):
+        raise ValueError("ocean mask args must be paired")
+    if coastal_taper_width_m < 0.0:
+        raise ValueError("coastal_taper_width_m must be >= 0.0")
+    if coastal_taper_power <= 0.0:
+        raise ValueError("coastal_taper_power must be > 0.0")
+    if coastal_headland_variation < 0.0 or coastal_headland_variation > 1.0:
+        raise ValueError("coastal_headland_variation must be in [0.0, 1.0]")
 
     minx, miny, maxx, maxy = ocean_floor_raster_bbox
     if maxx <= minx or maxy <= miny:
@@ -1428,15 +1465,6 @@ def make_ocean_floor(
     for row0, row1, col0, col1, tile_swell in swell_results:
         swell_m[row0:row1, col0:col1] = tile_swell
 
-    scaled = np.clip(
-        scaled + swell_m,
-        np.float32(0.0),
-        np.float32(max_amplitude),
-    ).astype(np.float32)
-    raster = np.rint(scaled).astype(np.int16)
-
-    output_path = Path(ocean_floor_raster_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     crs = CRS.from_user_input(ocean_floor_raster_crs)
     transform = from_origin(
         minx,
@@ -1444,6 +1472,153 @@ def make_ocean_floor(
         ocean_floor_raster_resolution,
         ocean_floor_raster_resolution,
     )
+
+    taper_applied = False
+    if ocean_mask_gpkg is not None:
+        mask_path = Path(ocean_mask_gpkg)
+        if not mask_path.exists():
+            raise FileNotFoundError(f"Ocean mask does not exist: {mask_path}")
+        mask_gdf = gpd.read_file(mask_path, layer=ocean_mask_layer)
+        if mask_gdf.crs is None or not bool(
+            cross_check_crs(  # type: ignore[no-untyped-call]
+                mask_gdf.crs,
+                crs,
+            )
+        ):
+            raise ValueError("CRS values are missing or do not match")
+        ocean_mask = _rasterize_ocean_sink_mask(
+            ocean_mask_gpkg,
+            ocean_mask_layer,
+            ocean_mask_name,
+            crs,
+            transform,
+            (height, width),
+        )
+        if coastal_taper_width_m > 0.0 and bool(np.any(ocean_mask)):
+            taper_applied = True
+            _configure_numba(n_workers)
+            dist_inland_m = (
+                np.sqrt(_squared_edt_2d(ocean_mask)).astype(np.float32)
+                * np.float32(ocean_floor_raster_resolution)
+            )
+            taper = np.empty((height, width), dtype=np.float32)
+            headland_var = float(coastal_headland_variation)
+            taper_w = float(coastal_taper_width_m)
+
+            def _evaluate_taper_tile(
+                tile: tuple[int, int, int, int],
+            ) -> tuple[int, int, int, int, NDArray[np.float32]]:
+                row0, row1, col0, col1 = tile
+                d_tile = dist_inland_m[row0:row1, col0:col1]
+                if headland_var > 0.0:
+                    gx, gy = _tile_coordinate_grid(
+                        minx,
+                        maxy,
+                        ocean_floor_raster_resolution,
+                        row0,
+                        row1,
+                        col0,
+                        col1,
+                    )
+                    hp = perlin_noise_2d(
+                        (gx * np.float32(2.5e-6)).astype(np.float32),
+                        (gy * np.float32(2.5e-6)).astype(np.float32),
+                        seed + 600,
+                    )
+                    p_mid = perlin_noise_2d(
+                        (gx * np.float32(7.0e-6)).astype(np.float32),
+                        (gy * np.float32(7.0e-6)).astype(np.float32),
+                        seed + 601,
+                    )
+                    p_fine = perlin_noise_2d(
+                        (gx * np.float32(1.8e-5)).astype(np.float32),
+                        (gy * np.float32(1.8e-5)).astype(np.float32),
+                        seed + 602,
+                    )
+                    eff_w = np.maximum(
+                        np.float32(0.25 * taper_w),
+                        np.float32(taper_w)
+                        * (
+                            np.float32(1.0)
+                            + np.float32(headland_var)
+                            * (np.float32(1.5) * hp - np.float32(0.65))
+                        ),
+                    ).astype(np.float32)
+                    # Multi-scale Perlin warp on inland distance (faded to 0 at shore)
+                    # bends coastal contours into sinuous valleys & spurs instead of
+                    # straight parallel ramp normals.
+                    shore_gate = _smoothstep(0.0, 40_000.0, d_tile)
+                    warp_signed = (
+                        np.float32(0.65)
+                        * (np.float32(2.0) * p_mid - np.float32(1.0))
+                        + np.float32(0.35)
+                        * (np.float32(2.0) * p_fine - np.float32(1.0))
+                    ).astype(np.float32)
+                    d_warp = (
+                        np.float32(0.38 * taper_w * headland_var)
+                        * shore_gate
+                        * warp_signed
+                    ).astype(np.float32)
+                    d_eff = np.maximum(
+                        np.float32(0.0),
+                        d_tile + d_warp,
+                    ).astype(np.float32)
+                else:
+                    eff_w = np.full(
+                        d_tile.shape,
+                        np.float32(taper_w),
+                        dtype=np.float32,
+                    )
+                    d_eff = d_tile
+                u_tile = np.clip(
+                    d_eff / eff_w,
+                    np.float32(0.0),
+                    np.float32(1.0),
+                ).astype(np.float32)
+                tile_taper = np.power(
+                    u_tile,
+                    np.float32(coastal_taper_power),
+                ).astype(np.float32)
+                return row0, row1, col0, col1, tile_taper
+
+            if n_workers == 1:
+                taper_results = [_evaluate_taper_tile(tile) for tile in tiles]
+            else:
+                with ThreadPoolExecutor(max_workers=n_workers) as executor:
+                    taper_results = list(
+                        executor.map(_evaluate_taper_tile, tiles)
+                    )
+            for row0, row1, col0, col1, tile_taper in taper_results:
+                taper[row0:row1, col0:col1] = tile_taper
+            scaled_tapered = (scaled * taper).astype(np.float32)
+            # Apply continental swell AFTER tapering (faded only over the final
+            # 20 km to the beach) so rolling hills steer coastal streams into
+            # dendritic basins instead of straight perpendicular rills.
+            beach_fade = _smoothstep(0.0, 20_000.0, dist_inland_m)
+            coastal_floor = (np.float32(0.20) * scaled_tapered).astype(
+                np.float32
+            )
+            scaled = np.clip(
+                np.maximum(
+                    coastal_floor,
+                    scaled_tapered + swell_m * beach_fade,
+                ),
+                np.float32(0.0),
+                np.float32(max_amplitude),
+            ).astype(np.float32)
+            scaled[ocean_mask] = np.float32(0.0)
+
+    if not taper_applied:
+        scaled = np.clip(
+            scaled + swell_m,
+            np.float32(0.0),
+            np.float32(max_amplitude),
+        ).astype(np.float32)
+
+    raster = np.rint(scaled).astype(np.int16)
+
+    output_path = Path(ocean_floor_raster_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     with rasterio.open(
         output_path,
         "w",
@@ -7578,6 +7753,10 @@ def _sediment_route_kernel(
     sink_flat: NDArray[np.bool_],
     eff_sink_flat: NDArray[np.bool_],
     basin_spill_flat: NDArray[np.float32],
+    height: int,
+    width: int,
+    drow: NDArray[np.int32],
+    dcol: NDArray[np.int32],
     slope_thresh: float,
     deposition_frac: float,
 ) -> None:
@@ -7612,6 +7791,34 @@ def _sediment_route_kernel(
                 float(z_new[receiver]) + dist * slope_thresh - float(z_new[idx])
             )
             max_fill = max(max_fill, 0.0)
+            # Cap in-channel aggradation against surrounding lateral bank height
+            # (+1.5 m max natural levee) so rivers fill incised valleys without
+            # piling into raised ridges above flat plains.
+            row = idx // width
+            col = idx - row * width
+            bank_sum = 0.0
+            bank_cnt = 0
+            for neigh in range(8):
+                n_row = row + int(drow[neigh])
+                n_col = col + int(dcol[neigh])
+                if (
+                    n_row < 0
+                    or n_row >= height
+                    or n_col < 0
+                    or n_col >= width
+                ):
+                    continue
+                n_idx = n_row * width + n_col
+                if n_idx == receiver or sink_flat[n_idx]:
+                    continue
+                bank_sum += float(z_new[n_idx])
+                bank_cnt += 1
+            if bank_cnt > 0:
+                bank_cap = (
+                    (bank_sum / float(bank_cnt)) + 1.5 - float(z_new[idx])
+                )
+                bank_cap = max(bank_cap, 0.0)
+                max_fill = min(max_fill, bank_cap)
             dep = float(sed_load[idx]) * deposition_frac
             dep = min(dep, max_fill)
             z_new[idx] = np.float32(float(z_new[idx]) + dep)
@@ -7619,6 +7826,49 @@ def _sediment_route_kernel(
         sed_load[receiver] = np.float32(
             float(sed_load[receiver]) + float(sed_load[idx])
         )
+
+
+def _spread_floodplain_deposition(
+    z_pre_dep: NDArray[np.float32],
+    z_new: NDArray[np.float32],
+    sinks: NDArray[np.bool_],
+    basin_spill_m: NDArray[np.float32],
+    n_passes: int = 3,
+    coeff: float = 0.22,
+    tile_size: int | None = None,
+) -> NDArray[np.float32]:
+    """Spread newly deposited alluvial sediment laterally across valley floors."""
+    dep_a = np.ascontiguousarray(
+        np.maximum(np.float32(0.0), z_new - z_pre_dep),
+        dtype=np.float32,
+    )
+    dep_a[sinks] = np.float32(0.0)
+    if float(np.max(dep_a)) <= 0.0 or n_passes <= 0:
+        return z_new
+    height, width = z_new.shape
+    dep_b = np.empty_like(dep_a)
+    for _pass in range(n_passes):
+        for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
+            _diffusion_sweep_kernel(
+                dep_a,
+                dep_b,
+                sinks,
+                float(coeff),
+                row0,
+                row1,
+                col0,
+                col1,
+            )
+        dep_a, dep_b = dep_b, dep_a
+    dep_a[sinks] = np.float32(0.0)
+    spread = (z_pre_dep + dep_a).astype(np.float32)
+    in_basin = np.isfinite(basin_spill_m)
+    if bool(np.any(in_basin)):
+        spread[in_basin] = np.minimum(
+            spread[in_basin],
+            np.maximum(z_pre_dep[in_basin], basin_spill_m[in_basin]),
+        )
+    return np.ascontiguousarray(spread, dtype=np.float32)
 
 
 @njit(parallel=True)
@@ -7933,8 +8183,19 @@ def _apply_fluvial_erosion_step(
             sinks.reshape(-1),
             effective_sink_mask.reshape(-1),
             basin_spill_m.reshape(-1),
+            height,
+            width,
+            _D8_DROW,
+            _D8_DCOL,
             math.tan(math.radians(deposition_slope_deg)),
             float(sediment_deposition_frac),
+        )
+        z_new = _spread_floodplain_deposition(
+            z_pre_dep,
+            z_new,
+            sinks,
+            basin_spill_m,
+            tile_size=tile_size,
         )
 
     z_new[sinks] = np.minimum(z_new[sinks], np.float32(0.0))
@@ -12022,71 +12283,6 @@ def run_volcanoes(
                 breakout_threshold=post_collisional_breakout_threshold,
             )
         else:
-            raise ValueError(f"Unknown province_type: {ptype}")
-    _write_geology_volume(
-        output_geology_raster_path,
-        geology_volume,
-        geology_crs,
-        geology_transform,
-    )
-    if output_surface_raster_path is not None:
-        _write_float32_raster(
-            output_surface_raster_path,
-            surface_m,
-            geology_crs,
-            geology_transform,
-        )
-    n_volcanic = int(np.count_nonzero(geology_volume == _ROCK_VOLCANIC))
-    elapsed = time.perf_counter() - t_start
-    _log_sim(
-        "volc:done",
-        f"elapsed={elapsed:.2f}s volcanic_voxels={n_volcanic}",
-        verbose=verbose,
-    )
-
-
-
-#####################################################################################
-### EROSION EPOCHS
-#####################################################################################
-
-_VALID_CLIMATE_MODES = frozenset({"uniform", "perlin", "orographic"})
-_DEFAULT_EROSION_EPOCH_K: dict[int, float] = {
-    _ROCK_AIR: 0.0,
-    _ROCK_SEDIMENTARY: 4.0,
-    _ROCK_METAMORPHIC: 0.65,
-    _ROCK_VOLCANIC: 1.2,
-    _ROCK_REGOLITH: 9.6,
-}
-
-# Erosion helpers ------------------------------------------------------------------
-
-
-def _sample_wind_azimuth(
-    wind_direction: tuple[float, float],
-    rng: np.random.Generator,
-) -> float:
-    """
-    Sample a meteorological wind azimuth (degrees in `[0.0, 360.0)`) from an inclusive compass arc.
-
-    Uses the meteorological "wind blowing FROM" convention (`0°/360° = N`,
-    `90° = E`, `180° = S`, `270° = W`). Supports fixed angles (`min == max`),
-    full-circle random (`(0.0, 360.0)`), standard intervals (`min < max`, e.g.,
-    `(300.0, 330.0)` for north-westerlies), and wrap-around intervals across
-    due north (`min > max`, e.g., `(340.0, 20.0)` for northerlies).
-
-    ARGS:
-        wind_direction (tuple[float, float]): `(min_deg, max_deg)` compass
-            bounds in `[0.0, 360.0]`.
-        rng (np.random.Generator): Seeded NumPy random generator.
-
-    RETURNS:
-        float: Sampled wind azimuth in `[0.0, 360.0)`.
-
-    RAISES:
-        ValueError: If `wind_direction` is not a 2-tuple of finite angles in
-            `[0.0, 360.0]`.
-    """
     ## 1. Validate len(wind_direction) == 2 and both values are finite in [0.0, 360.0].
     ## 2. min_deg, max_deg = float(wind_direction[0]), float(wind_direction[1]).
     ## 3. If min_deg == max_deg:
@@ -12887,8 +13083,19 @@ def _make_erosion_step(
             sinks.reshape(-1),
             effective_sink_mask.reshape(-1),
             basin_spill_m.reshape(-1),
+            height,
+            width,
+            _D8_DROW,
+            _D8_DCOL,
             math.tan(math.radians(deposition_slope_deg)),
             float(sediment_deposition_frac),
+        )
+        z_new = _spread_floodplain_deposition(
+            z_pre_dep,
+            z_new,
+            sinks,
+            basin_spill_m,
+            tile_size=tile_size,
         )
 
     z_final = np.ascontiguousarray(z_new, dtype=np.float32)
