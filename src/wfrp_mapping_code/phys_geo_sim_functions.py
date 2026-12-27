@@ -13782,7 +13782,29 @@ def _load_glacial_epoch(
     ## 5. Filter epoch_gdf = gdf.loc[gdf[epoch_column] == glaciation_epoch].reset_index(drop=True).
     ## 6. Validate each row's geometry is not None, not empty, and geom_type in {"Polygon", "MultiPolygon"}.
     ## 7. Return epoch_gdf.
-    raise NotImplementedError("_load_glacial_epoch is not implemented yet")
+    gpkg_path = Path(glacial_province_gpkg)
+    if not gpkg_path.exists():
+        raise FileNotFoundError(
+            f"Glacial province GeoPackage does not exist: {gpkg_path}"
+        )
+    epoch_gdf = gpd.read_file(gpkg_path, layer=glacial_province_layer)
+    if epoch_gdf.crs is None:
+        raise ValueError("glacial province layer CRS is missing")
+    if epoch_column not in epoch_gdf.columns or "geometry" not in epoch_gdf.columns:
+        raise ValueError("glacial province layer is missing required columns")
+    epoch_gdf = epoch_gdf.loc[
+        epoch_gdf[epoch_column] == glaciation_epoch
+    ].reset_index(drop=True)
+    for geom in epoch_gdf.geometry:
+        if (
+            geom is None
+            or geom.is_empty
+            or geom.geom_type not in {"Polygon", "MultiPolygon"}
+        ):
+            raise ValueError(
+                "glacial province geometry must be a Polygon or MultiPolygon"
+            )
+    return epoch_gdf
 
 
 def _build_ice_flow_field(
@@ -13860,7 +13882,116 @@ def _build_ice_flow_field(
     ##      vx_rot = vx_raw * np.cos(angle_rad) - vy_raw * np.sin(angle_rad)
     ##      vy_rot = vx_raw * np.sin(angle_rad) + vy_raw * np.cos(angle_rad)
     ## 8. Normalize (vx_rot, vy_rot) to unit length (fallback to (adv_x, adv_y) where norm < 1e-6) and return.
-    raise NotImplementedError("_build_ice_flow_field is not implemented yet")
+    shape = surf_crop.shape
+    if (
+        inside_mask.shape != shape
+        or dist_in_m.shape != shape
+        or grid_x.shape != shape
+        or grid_y.shape != shape
+    ):
+        raise ValueError("ice-flow inputs must share the same 2D shape")
+    if cell_size_m <= 0.0:
+        raise ValueError("cell_size_m must be > 0.0")
+    if not math.isfinite(advance_deg):
+        raise ValueError("advance_deg must be finite")
+    if margin_spread_weight < 0.0 or topo_steer_weight < 0.0:
+        raise ValueError("ice-flow weights must be >= 0.0")
+
+    adv_x = math.sin(math.radians(advance_deg))
+    adv_y = math.cos(math.radians(advance_deg))
+    dist_scale = max(float(np.max(dist_in_m)), float(cell_size_m))
+    d_norm = (dist_in_m / np.float32(dist_scale)).astype(np.float32)
+    margin_w = _inverted_smoothstep(0.35, 0.0, d_norm)
+    margin_w = np.where(inside_mask, margin_w, np.float32(0.0)).astype(np.float32)
+
+    d_dx = np.gradient(dist_in_m, cell_size_m, axis=1)
+    d_dy = -np.gradient(dist_in_m, cell_size_m, axis=0)
+    out_x = (-d_dx).astype(np.float32)
+    out_y = (-d_dy).astype(np.float32)
+    out_norm = np.hypot(out_x, out_y).astype(np.float32)
+    out_ok = out_norm > np.float32(1.0e-6)
+    out_x = np.divide(
+        out_x,
+        out_norm,
+        out=np.zeros_like(out_x),
+        where=out_ok,
+    ).astype(np.float32)
+    out_y = np.divide(
+        out_y,
+        out_norm,
+        out=np.zeros_like(out_y),
+        where=out_ok,
+    ).astype(np.float32)
+
+    smoothed = np.asarray(surf_crop, dtype=np.float32).copy()
+    for _pass in range(4):
+        padded = np.pad(smoothed, 1, mode="edge")
+        smoothed = (
+            (
+                padded[1:-1, 1:-1]
+                + padded[:-2, 1:-1]
+                + padded[2:, 1:-1]
+                + padded[1:-1, :-2]
+                + padded[1:-1, 2:]
+            )
+            / np.float32(5.0)
+        ).astype(np.float32)
+    dz_dx = np.gradient(smoothed, cell_size_m, axis=1)
+    dz_dy = -np.gradient(smoothed, cell_size_m, axis=0)
+    slope = np.hypot(dz_dx, dz_dy).astype(np.float32)
+    gate = np.minimum(np.float32(1.0), slope / np.float32(0.03)).astype(np.float32)
+    steer_x = (-dz_dx).astype(np.float32)
+    steer_y = (-dz_dy).astype(np.float32)
+    steer_norm = np.hypot(steer_x, steer_y).astype(np.float32)
+    steer_ok = steer_norm > np.float32(1.0e-6)
+    steer_x = np.divide(
+        steer_x,
+        steer_norm,
+        out=np.zeros_like(steer_x),
+        where=steer_ok,
+    ).astype(np.float32)
+    steer_y = np.divide(
+        steer_y,
+        steer_norm,
+        out=np.zeros_like(steer_y),
+        where=steer_ok,
+    ).astype(np.float32)
+
+    vx_raw = (
+        np.float32(adv_x)
+        + np.float32(margin_spread_weight) * margin_w * out_x
+        + np.float32(topo_steer_weight) * gate * steer_x
+    ).astype(np.float32)
+    vy_raw = (
+        np.float32(adv_y)
+        + np.float32(margin_spread_weight) * margin_w * out_y
+        + np.float32(topo_steer_weight) * gate * steer_y
+    ).astype(np.float32)
+
+    noise_x = (grid_x * np.float32(2.5e-6)).astype(np.float32)
+    noise_y = (grid_y * np.float32(2.5e-6)).astype(np.float32)
+    perlin = perlin_noise_2d(noise_x, noise_y, seed)
+    angle_rad = np.radians((np.float32(2.0) * perlin - np.float32(1.0)) * np.float32(15.0))
+    cos_a = np.cos(angle_rad).astype(np.float32)
+    sin_a = np.sin(angle_rad).astype(np.float32)
+    vx_rot = (vx_raw * cos_a - vy_raw * sin_a).astype(np.float32)
+    vy_rot = (vx_raw * sin_a + vy_raw * cos_a).astype(np.float32)
+
+    flow_norm = np.hypot(vx_rot, vy_rot).astype(np.float32)
+    flow_ok = flow_norm >= np.float32(1.0e-6)
+    vx = np.divide(
+        vx_rot,
+        flow_norm,
+        out=np.full(vx_rot.shape, np.float32(adv_x), dtype=np.float32),
+        where=flow_ok,
+    ).astype(np.float32)
+    vy = np.divide(
+        vy_rot,
+        flow_norm,
+        out=np.full(vy_rot.shape, np.float32(adv_y), dtype=np.float32),
+        where=flow_ok,
+    ).astype(np.float32)
+    return vx, vy
 
 
 def _eval_flow_aligned_noise(
@@ -13907,7 +14038,38 @@ def _eval_flow_aligned_noise(
     ##      - "perlin": return perlin_noise_2d(u, v, seed)
     ##      - "ridged": return ridged_multifractal(u, v, seed, frequency=1.0, octaves=3)
     ##      - "worley_f1": return np.clip(worley_noise_2d(u, v, seed, distance_mode="f1"), 0.0, 1.0)
-    raise NotImplementedError("_eval_flow_aligned_noise is not implemented yet")
+    if mode not in _VALID_FLOW_NOISE_MODES:
+        raise ValueError("mode is not one of the supported flow-noise modes")
+    if frequency <= 0.0:
+        raise ValueError("frequency must be > 0.0")
+    if anisotropy < 1.0:
+        raise ValueError("anisotropy must be >= 1.0")
+    shape = grid_x.shape
+    if (
+        grid_y.shape != shape
+        or vx.shape != shape
+        or vy.shape != shape
+        or grid_x.ndim != 2
+    ):
+        raise ValueError("flow-aligned noise inputs must share the same 2D shape")
+    grid_x_f = np.asarray(grid_x, dtype=np.float32)
+    grid_y_f = np.asarray(grid_y, dtype=np.float32)
+    vx_f = np.asarray(vx, dtype=np.float32)
+    vy_f = np.asarray(vy, dtype=np.float32)
+    s_along = grid_x_f * vx_f + grid_y_f * vy_f
+    s_across = -grid_x_f * vy_f + grid_y_f * vx_f
+    u = ((s_along / np.float32(anisotropy)) * np.float32(frequency)).astype(np.float32)
+    v = (s_across * np.float32(frequency)).astype(np.float32)
+    if mode == "perlin":
+        return perlin_noise_2d(u, v, seed)
+    if mode == "ridged":
+        return ridged_multifractal(u, v, seed, frequency=1.0, octaves=3)
+    clipped = np.clip(
+        worley_noise_2d(u, v, seed, distance_mode="f1"),
+        np.float32(0.0),
+        np.float32(1.0),
+    )
+    return np.asarray(clipped, dtype=np.float32)
 
 
 def _sync_glacial_geology_crop(
@@ -13955,7 +14117,44 @@ def _sync_glacial_geology_crop(
     ##          vol_crop[top_k_after + 1 : prev_k + 1, r, c] = _ROCK_AIR
     ##      - Elif top_k_after > prev_k:
     ##          vol_crop[prev_k + 1 : top_k_after + 1, r, c] = deposit_rock
-    raise NotImplementedError("_sync_glacial_geology_crop is not implemented yet")
+    if vol_crop.ndim != 3:
+        raise ValueError("vol_crop must be a 3D array")
+    if (
+        surf_before_m.shape != vol_crop.shape[1:]
+        or surf_after_m.shape != vol_crop.shape[1:]
+    ):
+        raise ValueError("surface crops must match the geology crop shape")
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+    if deposit_rock not in _VALID_ROCK_TYPES:
+        raise ValueError("deposit_rock must be a valid rock code")
+    n_z = int(vol_crop.shape[0])
+    top_k_before = np.empty(surf_before_m.shape, dtype=np.int16)
+    _extract_top_k_kernel(
+        np.ascontiguousarray(vol_crop, dtype=np.uint8),
+        top_k_before,
+        _ROCK_AIR,
+    )
+    height, width = surf_before_m.shape
+    z_res = float(geology_z_resolution)
+    for row in range(height):
+        for col in range(width):
+            if abs(
+                float(surf_after_m[row, col]) - float(surf_before_m[row, col])
+            ) <= min_change_m:
+                continue
+            top_k_after = (
+                math.floor(
+                    (float(surf_after_m[row, col]) - _GEOLOGY_FLOOR_ELEV_M) / z_res
+                )
+                - 1
+            )
+            top_k_after = min(max(top_k_after, -1), n_z - 1)
+            prev_k = int(top_k_before[row, col])
+            if top_k_after < prev_k:
+                vol_crop[top_k_after + 1 : prev_k + 1, row, col] = _ROCK_AIR
+            elif top_k_after > prev_k:
+                vol_crop[prev_k + 1 : top_k_after + 1, row, col] = deposit_rock
 
 
 def _apply_glacial_scour_crop(
@@ -14057,7 +14256,81 @@ def _apply_glacial_scour_crop(
     ## 8. Sync stripped voxels immediately:
     ##      _sync_glacial_geology_crop(vol_crop, surf_before, surf_crop, geology_z_resolution)
     ## 9. Return float(np.sum(np.maximum(0.0, surf_before - surf_crop))) * (float(geology_xy_resolution) ** 2).
-    raise NotImplementedError("_apply_glacial_scour_crop is not implemented yet")
+    _configure_numba(n_workers)
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    surf_before = surf_crop.copy()
+    erod_lut = np.zeros(5, dtype=np.float32)
+    for rock_code in range(5):
+        if rock_code not in scour_erodibility_by_rock:
+            raise ValueError("scour_erodibility_by_rock must include rock codes 0..4")
+        coeff = float(scour_erodibility_by_rock[rock_code])
+        if coeff < 0.0:
+            raise ValueError("scour_erodibility_by_rock values must be >= 0")
+        erod_lut[rock_code] = np.float32(coeff)
+
+    height, width = surf_crop.shape
+    top_k = np.empty((height, width), dtype=np.int16)
+    surface_rock = np.empty((height, width), dtype=np.uint8)
+    vol_contig = np.ascontiguousarray(vol_crop, dtype=np.uint8)
+    _extract_top_k_kernel(vol_contig, top_k, _ROCK_AIR)
+    _extract_surface_rock_kernel(vol_contig, top_k, surface_rock, _ROCK_AIR)
+
+    active_land = inside_mask & ~sink_crop
+    scour_w = _smoothstep(0.20, 0.55, np.asarray(d_norm, dtype=np.float32))
+    scour_w = (scour_w * active_land.astype(np.float32)).astype(np.float32)
+    trough_n = _eval_flow_aligned_noise(
+        grid_x,
+        grid_y,
+        vx,
+        vy,
+        frequency=1.8e-5,
+        anisotropy=scour_anisotropy,
+        mode="ridged",
+        seed=seed + 11,
+    )
+    erod = erod_lut[surface_rock]
+    dz_scour = (
+        (np.float32(scour_depth_m) + np.float32(trough_depth_m) * trough_n)
+        * np.float32(intensity)
+        * scour_w
+        * erod
+    ).astype(np.float32)
+    dz_cap = np.float32(3.0 * (scour_depth_m + trough_depth_m) * intensity)
+    dz_scour = np.minimum(dz_scour, dz_cap).astype(np.float32)
+    surf_crop -= dz_scour
+
+    if smoothing_passes > 0:
+        pin_mask = np.ascontiguousarray(~active_land, dtype=np.bool_)
+        pin_mask[0, :] = True
+        pin_mask[-1, :] = True
+        pin_mask[:, 0] = True
+        pin_mask[:, -1] = True
+        z_a = np.ascontiguousarray(surf_crop, dtype=np.float32)
+        z_b = np.empty_like(z_a)
+        for _pass in range(smoothing_passes):
+            for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
+                _diffusion_sweep_kernel(
+                    z_a,
+                    z_b,
+                    pin_mask,
+                    0.18,
+                    row0,
+                    row1,
+                    col0,
+                    col1,
+                )
+            z_a, z_b = z_b, z_a
+        surf_crop[:, :] = z_a
+
+    surf_crop[sink_crop] = surf_before[sink_crop]
+    _sync_glacial_geology_crop(
+        vol_crop,
+        surf_before,
+        surf_crop,
+        geology_z_resolution,
+    )
+    lowered = np.maximum(np.float32(0.0), surf_before - surf_crop)
+    return float(np.sum(lowered)) * (float(geology_xy_resolution) ** 2)
 
 
 def _apply_drumlin_kettle_crop(
@@ -14117,7 +14390,48 @@ def _apply_drumlin_kettle_crop(
     ##      kettle_cut = kettle_depth_m * intensity * belt_w * _inverted_smoothstep(0.35, 0.0, kettle_f1)
     ## 4. delta_mid = (drumlin_h - kettle_cut).astype(np.float32)
     ## 5. surf_crop += delta_mid; return delta_mid.
-    raise NotImplementedError("_apply_drumlin_kettle_crop is not implemented yet")
+    d_norm_f = np.asarray(d_norm, dtype=np.float32)
+    land = (inside_mask & ~sink_crop).astype(np.float32)
+    belt_w = (
+        _smoothstep(0.10, 0.25, d_norm_f)
+        * _inverted_smoothstep(0.60, 0.35, d_norm_f)
+        * land
+    ).astype(np.float32)
+    drum_n = _eval_flow_aligned_noise(
+        grid_x,
+        grid_y,
+        vx,
+        vy,
+        frequency=3.5e-5,
+        anisotropy=drumlin_anisotropy,
+        mode="perlin",
+        seed=seed + 21,
+    )
+    drumlin_h = (
+        np.float32(drumlin_height_m)
+        * np.float32(intensity)
+        * belt_w
+        * np.power(drum_n, np.float32(1.5))
+    ).astype(np.float32)
+    kettle_f1 = _eval_flow_aligned_noise(
+        grid_x,
+        grid_y,
+        vx,
+        vy,
+        frequency=2.5e-5,
+        anisotropy=max(1.5, drumlin_anisotropy * 0.5),
+        mode="worley_f1",
+        seed=seed + 22,
+    )
+    kettle_cut = (
+        np.float32(kettle_depth_m)
+        * np.float32(intensity)
+        * belt_w
+        * _inverted_smoothstep(0.35, 0.0, kettle_f1)
+    ).astype(np.float32)
+    delta_mid = np.asarray(drumlin_h - kettle_cut, dtype=np.float32)
+    surf_crop += delta_mid
+    return delta_mid
 
 
 def _apply_moraine_outwash_crop(
@@ -14206,7 +14520,101 @@ def _apply_moraine_outwash_crop(
     ##      if scoured_volume_m3 > 0.0 and raw_vol > 1.25 * scoured_volume_m3:
     ##          dep_m *= np.float32((1.25 * scoured_volume_m3) / raw_vol)
     ## 5. surf_crop += dep_m; return dep_m.
-    raise NotImplementedError("_apply_moraine_outwash_crop is not implemented yet")
+    moraine_raw = np.zeros(surf_crop.shape, dtype=np.float32)
+    outwash_raw = np.zeros(surf_crop.shape, dtype=np.float32)
+    grid_x_f = np.asarray(grid_x, dtype=np.float32)
+    grid_y_f = np.asarray(grid_y, dtype=np.float32)
+    if moraine_height_m > 0.0 and moraine_belt_width_m > 0.0:
+        p_warp = perlin_noise_2d(
+            (grid_x_f * np.float32(4.0e-6)).astype(np.float32),
+            (grid_y_f * np.float32(4.0e-6)).astype(np.float32),
+            seed + 31,
+        )
+        d_warped = (
+            dist_in_m
+            + (np.float32(2.0) * p_warp - np.float32(1.0))
+            * np.float32(0.25 * moraine_belt_width_m)
+        ).astype(np.float32)
+        active = (
+            inside_mask
+            & ~sink_crop
+            & (d_warped > np.float32(0.0))
+            & (d_warped <= np.float32(moraine_belt_width_m))
+        )
+        u = np.clip(
+            d_warped / np.float32(moraine_belt_width_m),
+            np.float32(0.0),
+            np.float32(1.0),
+        ).astype(np.float32)
+        bands = (
+            np.power(
+                np.float32(0.5)
+                * (
+                    np.float32(1.0)
+                    - np.cos(
+                        np.float32(2.0 * math.pi * moraine_n_bands) * u
+                    )
+                ),
+                np.float32(1.5),
+            )
+            * (np.float32(1.0) - np.float32(0.55) * u)
+        ).astype(np.float32)
+        breach_w = (
+            np.float32(0.35)
+            + np.float32(0.65)
+            * perlin_noise_2d(
+                (grid_x_f * np.float32(1.2e-5)).astype(np.float32),
+                (grid_y_f * np.float32(1.2e-5)).astype(np.float32),
+                seed + 32,
+            )
+        ).astype(np.float32)
+        moraine_raw[active] = (
+            np.float32(moraine_height_m)
+            * np.float32(intensity)
+            * bands[active]
+            * breach_w[active]
+        ).astype(np.float32)
+
+    if outwash_thickness_m > 0.0 and outwash_width_m > 0.0:
+        margin_land = (
+            inside_mask
+            & ~sink_crop
+            & (dist_in_m <= np.float32(2.0 * cell_size_m))
+        )
+        if bool(np.any(margin_land)):
+            active_apron = (
+                ~inside_mask
+                & ~sink_crop
+                & (dist_out_m > np.float32(0.0))
+                & (dist_out_m <= np.float32(outwash_width_m))
+            )
+            u_out = (dist_out_m / np.float32(outwash_width_m)).astype(np.float32)
+            apron_w = (
+                np.exp(np.float32(-2.5) * u_out) * (np.float32(1.0) - u_out)
+            ).astype(np.float32)
+            margin_elev = float(np.median(surf_crop[margin_land]))
+            valley_w = np.clip(
+                _inverted_smoothstep(
+                    margin_elev + 400.0,
+                    margin_elev - 100.0,
+                    np.asarray(surf_crop, dtype=np.float32),
+                ),
+                np.float32(0.15),
+                np.float32(1.0),
+            ).astype(np.float32)
+            outwash_raw[active_apron] = (
+                np.float32(outwash_thickness_m)
+                * np.float32(intensity)
+                * apron_w[active_apron]
+                * valley_w[active_apron]
+            ).astype(np.float32)
+
+    dep_m = (moraine_raw + outwash_raw).astype(np.float32)
+    raw_vol = float(np.sum(dep_m)) * (float(cell_size_m) ** 2)
+    if scoured_volume_m3 > 0.0 and raw_vol > 1.25 * scoured_volume_m3:
+        dep_m *= np.float32((1.25 * scoured_volume_m3) / raw_vol)
+    surf_crop += dep_m
+    return dep_m
 
 
 # End Glaciation helpers -----------------------------------------------------------
@@ -14484,7 +14892,261 @@ def glacierize(
     ## 9. Write updated 3D geology via extant _write_geology_volume(...) and optional continuous
     ##    surface_m via extant _write_float32_raster(...).
     ## 10. Log timing, scoured volume, max_z, and rock counts via extant _log_sim("glac:done", ..., verbose=verbose).
-    raise NotImplementedError("glacierize is not implemented yet")
+    t_start = time.perf_counter()
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+    if intensity < 0.0:
+        raise ValueError("intensity must be >= 0.0")
+    if not math.isfinite(advance_deg) or advance_deg < 0.0 or advance_deg > 360.0:
+        raise ValueError("advance_deg must be in [0.0, 360.0]")
+    if margin_spread_weight < 0.0 or topo_steer_weight < 0.0:
+        raise ValueError("ice-flow weights must be >= 0.0")
+    if (
+        scour_depth_m < 0.0
+        or trough_depth_m < 0.0
+        or drumlin_height_m < 0.0
+        or kettle_depth_m < 0.0
+        or moraine_height_m < 0.0
+        or outwash_width_m < 0.0
+        or outwash_thickness_m < 0.0
+    ):
+        raise ValueError("glacial depths, heights, and widths must be >= 0.0")
+    if scour_anisotropy < 1.0 or drumlin_anisotropy < 1.0:
+        raise ValueError("anisotropy values must be >= 1.0")
+    if smoothing_passes < 0:
+        raise ValueError("smoothing_passes must be >= 0")
+    if moraine_belt_width_m <= 0.0:
+        raise ValueError("moraine_belt_width_m must be > 0.0")
+    if moraine_n_bands < 1:
+        raise ValueError("moraine_n_bands must be >= 1")
+    if (ocean_mask_gpkg is None) != (ocean_mask_layer is None):
+        raise ValueError("ocean mask args must be paired")
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    _configure_numba(n_workers)
+
+    glacial_gdf = _load_glacial_epoch(
+        glacial_province_gpkg,
+        glacial_province_layer,
+        glaciation_epoch,
+        epoch_column=epoch_column,
+    )
+    geology_xy_resolution, geology_bbox = _infer_geology_grid(
+        input_geology_raster_path
+    )
+    geology_volume, geology_crs, geology_transform = _read_geology_volume(
+        input_geology_raster_path,
+        geology_xy_resolution,
+        geology_z_resolution,
+        geology_bbox,
+    )
+    geology_volume = np.ascontiguousarray(geology_volume, dtype=np.uint8)
+    height = int(geology_volume.shape[1])
+    width = int(geology_volume.shape[2])
+    _validate_geology_grid((height, width), geology_xy_resolution, geology_bbox)
+    if not _north_up_square_pixels(geology_transform):
+        raise ValueError("geology raster must use north-up square pixels")
+    geology_affine = cast(rasterio.Affine, geology_transform)
+    if glacial_gdf.crs is None or not bool(
+        cross_check_crs(  # type: ignore[no-untyped-call]
+            glacial_gdf.crs,
+            geology_crs,
+        )
+    ):
+        raise ValueError("CRS values are missing or do not match")
+
+    if input_surface_raster_path is not None:
+        surface_path = Path(input_surface_raster_path)
+        if not surface_path.exists():
+            raise FileNotFoundError(f"Raster does not exist: {surface_path}")
+        surface_m = _resample_surface_to_geology(
+            input_surface_raster_path,
+            geology_crs,
+            geology_transform,
+            (height, width),
+        )
+    else:
+        surface_m = _surface_from_geology_volume(
+            geology_volume,
+            geology_z_resolution,
+        )
+    surface_m = np.ascontiguousarray(surface_m, dtype=np.float32)
+
+    if ocean_mask_gpkg is not None:
+        mask_path = Path(ocean_mask_gpkg)
+        if not mask_path.exists():
+            raise FileNotFoundError(f"Ocean mask does not exist: {mask_path}")
+        mask_gdf = gpd.read_file(mask_path, layer=ocean_mask_layer)
+        if mask_gdf.crs is None or not bool(
+            cross_check_crs(  # type: ignore[no-untyped-call]
+                mask_gdf.crs,
+                geology_crs,
+            )
+        ):
+            raise ValueError("CRS values are missing or do not match")
+        sink_mask = _rasterize_ocean_sink_mask(
+            ocean_mask_gpkg,
+            ocean_mask_layer,
+            ocean_mask_name,
+            geology_crs,
+            geology_transform,
+            (height, width),
+        )
+    else:
+        sink_mask = surface_m <= np.float32(0.0)
+    sink_mask = np.ascontiguousarray(sink_mask, dtype=np.bool_)
+
+    merged_scour_lut = dict(_DEFAULT_GLACIAL_SCOUR_ERODIBILITY)
+    if scour_erodibility_by_rock is not None:
+        for rock_code, coeff in scour_erodibility_by_rock.items():
+            if int(rock_code) not in _VALID_ROCK_TYPES:
+                raise ValueError("scour_erodibility_by_rock keys must be in 0..4")
+            if float(coeff) < 0.0:
+                raise ValueError("scour_erodibility_by_rock values must be >= 0")
+            merged_scour_lut[int(rock_code)] = float(coeff)
+
+    scoured_vol_m3 = 0.0
+    if not glacial_gdf.empty and intensity > 0.0:
+        sheet_geom = unary_union(list(glacial_gdf.geometry))
+        cell_size_m = float(geology_xy_resolution)
+        margin_m = max(float(outwash_width_m), 2.0 * cell_size_m)
+        r0, r1, c0, c1, grid_x, grid_y, inside_mask, _interior_w = (
+            _crop_province_window(
+                sheet_geom,
+                geology_affine,
+                (height, width),
+                margin_m=margin_m,
+            )
+        )
+        vol_crop = geology_volume[:, r0:r1, c0:c1]
+        surf_crop = surface_m[r0:r1, c0:c1]
+        sink_crop = sink_mask[r0:r1, c0:c1]
+        if bool(np.any(~inside_mask)):
+            dist_in_m = (
+                np.sqrt(_squared_edt_2d(~inside_mask)).astype(np.float32)
+                * np.float32(cell_size_m)
+            )
+        else:
+            dist_in_m = (
+                _distance_to_false_px(inside_mask) * np.float32(cell_size_m)
+            ).astype(np.float32)
+        if bool(np.any(inside_mask)):
+            dist_out_m = (
+                np.sqrt(_squared_edt_2d(inside_mask)).astype(np.float32)
+                * np.float32(cell_size_m)
+            )
+        else:
+            dist_out_m = np.full(
+                inside_mask.shape,
+                np.float32(np.inf),
+                dtype=np.float32,
+            )
+        d_norm = (
+            dist_in_m
+            / np.float32(max(float(np.max(dist_in_m)), cell_size_m))
+        ).astype(np.float32)
+        vx, vy = _build_ice_flow_field(
+            surf_crop,
+            inside_mask,
+            dist_in_m,
+            grid_x,
+            grid_y,
+            advance_deg=advance_deg,
+            cell_size_m=cell_size_m,
+            margin_spread_weight=margin_spread_weight,
+            topo_steer_weight=topo_steer_weight,
+            seed=seed,
+        )
+        scoured_vol_m3 = _apply_glacial_scour_crop(
+            vol_crop,
+            surf_crop,
+            sink_crop,
+            inside_mask,
+            d_norm,
+            grid_x,
+            grid_y,
+            vx,
+            vy,
+            intensity=intensity,
+            scour_depth_m=scour_depth_m,
+            trough_depth_m=trough_depth_m,
+            scour_anisotropy=scour_anisotropy,
+            smoothing_passes=smoothing_passes,
+            scour_erodibility_by_rock=merged_scour_lut,
+            geology_xy_resolution=geology_xy_resolution,
+            geology_z_resolution=geology_z_resolution,
+            seed=seed,
+            n_workers=n_workers,
+            tile_size=tile_size,
+        )
+        surf_post_scour = surf_crop.copy()
+        _apply_drumlin_kettle_crop(
+            surf_crop,
+            sink_crop,
+            inside_mask,
+            d_norm,
+            grid_x,
+            grid_y,
+            vx,
+            vy,
+            intensity=intensity,
+            drumlin_height_m=drumlin_height_m,
+            kettle_depth_m=kettle_depth_m,
+            drumlin_anisotropy=drumlin_anisotropy,
+            seed=seed,
+        )
+        _apply_moraine_outwash_crop(
+            surf_crop,
+            sink_crop,
+            inside_mask,
+            dist_in_m,
+            dist_out_m,
+            grid_x,
+            grid_y,
+            intensity=intensity,
+            moraine_height_m=moraine_height_m,
+            moraine_belt_width_m=moraine_belt_width_m,
+            moraine_n_bands=moraine_n_bands,
+            outwash_width_m=outwash_width_m,
+            outwash_thickness_m=outwash_thickness_m,
+            scoured_volume_m3=scoured_vol_m3,
+            cell_size_m=cell_size_m,
+            seed=seed,
+        )
+        _sync_glacial_geology_crop(
+            vol_crop,
+            surf_post_scour,
+            surf_crop,
+            geology_z_resolution,
+            deposit_rock=_ROCK_REGOLITH,
+        )
+
+    _write_geology_volume(
+        output_geology_raster_path,
+        geology_volume,
+        geology_crs,
+        geology_transform,
+    )
+    if output_surface_raster_path is not None:
+        _write_float32_raster(
+            output_surface_raster_path,
+            surface_m,
+            geology_crs,
+            geology_transform,
+        )
+    rock_counts = [
+        int(np.count_nonzero(geology_volume == rock_code))
+        for rock_code in range(5)
+    ]
+    _log_sim(
+        "glac:done",
+        (
+            f"t={time.perf_counter() - t_start:.2f}s "
+            f"scoured={scoured_vol_m3:.3e}m3 "
+            f"max_z={float(np.max(surface_m)):.0f}m "
+            f"rocks={rock_counts}"
+        ),
+        verbose=verbose,
+    )
 
 
 
