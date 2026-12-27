@@ -12028,55 +12028,1701 @@ def run_volcanoes(
 ### EROSION EPOCHS
 #####################################################################################
 
+_VALID_CLIMATE_MODES = frozenset({"uniform", "perlin", "orographic"})
+_DEFAULT_EROSION_EPOCH_K: dict[int, float] = {
+    _ROCK_AIR: 0.0,
+    _ROCK_SEDIMENTARY: 4.0,
+    _ROCK_METAMORPHIC: 0.65,
+    _ROCK_VOLCANIC: 1.2,
+    _ROCK_REGOLITH: 9.6,
+}
+
 # Erosion helpers ------------------------------------------------------------------
 
 
+def _sample_wind_azimuth(
+    wind_direction: tuple[float, float],
+    rng: np.random.Generator,
+) -> float:
+    """
+    Sample a meteorological wind azimuth (degrees in `[0.0, 360.0)`) from an inclusive compass arc.
+
+    Uses the meteorological "wind blowing FROM" convention (`0°/360° = N`,
+    `90° = E`, `180° = S`, `270° = W`). Supports fixed angles (`min == max`),
+    full-circle random (`(0.0, 360.0)`), standard intervals (`min < max`, e.g.,
+    `(300.0, 330.0)` for north-westerlies), and wrap-around intervals across
+    due north (`min > max`, e.g., `(340.0, 20.0)` for northerlies).
+
+    ARGS:
+        wind_direction (tuple[float, float]): `(min_deg, max_deg)` compass
+            bounds in `[0.0, 360.0]`.
+        rng (np.random.Generator): Seeded NumPy random generator.
+
+    RETURNS:
+        float: Sampled wind azimuth in `[0.0, 360.0)`.
+
+    RAISES:
+        ValueError: If `wind_direction` is not a 2-tuple of finite angles in
+            `[0.0, 360.0]`.
+    """
+    ## 1. Validate len(wind_direction) == 2 and both values are finite in [0.0, 360.0].
+    ## 2. min_deg, max_deg = float(wind_direction[0]), float(wind_direction[1]).
+    ## 3. If min_deg == max_deg:
+    ##      return min_deg % 360.0
+    ## 4. If (min_deg == 0.0 and max_deg == 360.0) or (max_deg - min_deg >= 360.0):
+    ##      return float(rng.uniform(0.0, 360.0)) % 360.0
+    ## 5. If min_deg < max_deg:
+    ##      return float(rng.uniform(min_deg, max_deg)) % 360.0
+    ## 6. Wrap-around arc (min_deg > max_deg, crossing 360°/0°):
+    ##      span = (360.0 - min_deg) + max_deg
+    ##      return (min_deg + float(rng.uniform(0.0, span))) % 360.0
+    if len(wind_direction) != 2:
+        raise ValueError("wind_direction must be a 2-tuple of finite angles")
+    min_deg = float(wind_direction[0])
+    max_deg = float(wind_direction[1])
+    if (
+        not math.isfinite(min_deg)
+        or not math.isfinite(max_deg)
+        or min_deg < 0.0
+        or min_deg > 360.0
+        or max_deg < 0.0
+        or max_deg > 360.0
+    ):
+        raise ValueError("wind_direction angles must be finite and in [0.0, 360.0]")
+    if min_deg == max_deg:
+        return min_deg % 360.0
+    if (min_deg == 0.0 and max_deg == 360.0) or (max_deg - min_deg >= 360.0):
+        return float(rng.uniform(0.0, 360.0)) % 360.0
+    if min_deg < max_deg:
+        return float(rng.uniform(min_deg, max_deg)) % 360.0
+    span = (360.0 - min_deg) + max_deg
+    return (min_deg + float(rng.uniform(0.0, span))) % 360.0
 
 
+@njit()
+def _orographic_advection_kernel(
+    surface_m: NDArray[np.float32],
+    sink_mask: NDArray[np.bool_],
+    wind_azimuth_deg: float,
+    cell_size_m: float,
+    orographic_precip_scale: float,
+    background_drying_per_km: float = 0.00025,
+    recharge_rate_over_water: float = 0.35,
+) -> NDArray[np.float32]:
+    """
+    Compute raw 2D orographic precipitation via a single upwind-to-downwind moisture sweep.
+
+    Pure-array Numba `@njit` leaf kernel (no Python objects inside the sweep)
+    implementing lightweight semi-Lagrangian moisture transport and upwind
+    orographic condensation:
+        - **North-up coordinate convention:** `row` increases southward (`-y`),
+          `col` increases eastward (`+x`). Air blowing *from* meteorological
+          azimuth `theta = radians(wind_azimuth_deg)` travels *toward*
+          `drow = +cos(theta)`, `dcol = -sin(theta)` (e.g., `270°` west wind
+          moves east: `drow = 0, dcol = +1`; `315°` NW wind moves SE:
+          `drow = +0.707, dcol = +0.707`).
+        - **Upwind traversal & weights:** Sweeps `row` in `+1` (`0..H-1`) if
+          `drow >= 0` else `-1` (`H-1..0`), and `col` in `+1` if `dcol >= 0`
+          else `-1`. Interpolates upwind moisture `m_up` and elevation `z_up`
+          from the two upwind cardinal neighbors with weights
+          `w_r = |drow| / (|drow| + |dcol|)` and
+          `w_c = |dcol| / (|drow| + |dcol|)`, and effective travel step
+          `ds_m = cell_size_m / (|drow| + |dcol|)`.
+        - **Moisture recharge over water:** On ocean/sink cells (`sink_mask` or
+          `surface_m <= 0.0`), moisture recharges toward saturation:
+          `M[r, c] = min(1.0, m_up + recharge_rate_over_water * (1.0 - m_up))`
+          and `precip_raw[r, c] = 0.4 * M[r, c]`. Inflow raster boundaries enter
+          at `m_up = 1.0`, `z_up = max(0.0, surface_m[r, c])`.
+        - **Resolution-independent land condensation & rain shadow:** On land,
+          upwind ascent `dz = max(0.0, surface_m[r, c] - z_up)` and upwind
+          slope `slope_up = dz / ds_m` drive:
+            * `precip_raw[r, c] = m_up * (0.4 + 20.0 * slope_up)`
+            * `M[r, c] = max(0.05, m_up * exp(-orographic_precip_scale * dz - background_drying_per_km * (ds_m / 1000.0)))`
+          Windward mountain flanks receive enhanced rainfall (`2–4×` flat
+          coast) while depleting `M` so leeward flanks and continental
+          interiors sit in dry rain shadows (`M -> 0.05–0.25`).
+
+    ARGS:
+        surface_m (NDArray[np.float32]): 2D `(height, width)` continuous
+            surface elevation in meters.
+        sink_mask (NDArray[np.bool_]): 2D `(height, width)` base-level ocean
+            sink mask (`True` = moisture-recharging open water; does NOT
+            include inland outer borders).
+        wind_azimuth_deg (float): Meteorological azimuth (degrees, blowing
+            *from*) in `[0.0, 360.0)`.
+        cell_size_m (float): Horizontal cell spacing in meters (`> 0.0`).
+        orographic_precip_scale (float): Upwind ascent rainout coefficient in
+            `1 / m` (`>= 0.0`; `0.0008` depletes ~55% of moisture across a
+            `1,000 m` barrier).
+        background_drying_per_km (float): Continental background moisture
+            decay rate per km (`>= 0.0`). Defaults to `0.00025`.
+        recharge_rate_over_water (float): Per-cell fractional recharge toward
+            `M = 1.0` over ocean/water cells in `(0.0, 1.0]`. Defaults to
+            `0.35`.
+
+    RETURNS:
+        NDArray[np.float32]: Unnormalized positive 2D `(height, width)` raw
+            precipitation rate array.
+    """
+    ## 1. Compute theta = math.radians(wind_azimuth_deg), drow = math.cos(theta), dcol = -math.sin(theta).
+    ## 2. norm = abs(drow) + abs(dcol); w_r = abs(drow) / norm; w_c = abs(dcol) / norm;
+    ##    ds_m = cell_size_m / norm; ds_km = ds_m / 1000.0.
+    ## 3. Determine traversal order:
+    ##      row_step = 1 if drow >= 0.0 else -1 (start 0 -> height-1, else height-1 -> 0)
+    ##      col_step = 1 if dcol >= 0.0 else -1 (start 0 -> width-1, else width-1 -> 0)
+    ## 4. Allocate moisture = np.ones((height, width), dtype=np.float32) and
+    ##    precip_raw = np.empty((height, width), dtype=np.float32).
+    ## 5. Sweep (r, c) in upwind -> downwind order (single @njit pass, ~10 ms on 960x1040):
+    ##      - Look up upwind neighbors (r - row_step, c) and (r, c - col_step);
+    ##        out-of-bounds neighbor defaults to moisture=1.0, elev=max(0.0, surface_m[r, c]).
+    ##      - m_up = w_r * m_row + w_c * m_col; z_up = w_r * z_row + w_c * z_col.
+    ##      - If sink_mask[r, c] or surface_m[r, c] <= 0.0:
+    ##          m_here = min(1.0, m_up + recharge_rate_over_water * (1.0 - m_up))
+    ##          moisture[r, c] = m_here
+    ##          precip_raw[r, c] = 0.4 * m_here
+    ##      - Else:
+    ##          dz = max(0.0, float(surface_m[r, c]) - z_up)
+    ##          slope_up = dz / ds_m
+    ##          precip_raw[r, c] = m_up * (0.4 + 20.0 * slope_up)
+    ##          decay = math.exp(-(orographic_precip_scale * dz + background_drying_per_km * ds_km))
+    ##          moisture[r, c] = max(0.05, m_up * decay)
+    ## 6. Return precip_raw.
+    height, width = surface_m.shape
+    theta = math.radians(wind_azimuth_deg)
+    drow = math.cos(theta)
+    dcol = -math.sin(theta)
+    norm = abs(drow) + abs(dcol)
+    if norm <= 0.0:
+        norm = 1.0
+    w_r = abs(drow) / norm
+    w_c = abs(dcol) / norm
+    ds_m = cell_size_m / norm
+    ds_km = ds_m / 1000.0
+    row_step = 1 if drow >= 0.0 else -1
+    col_step = 1 if dcol >= 0.0 else -1
+    row_start = 0 if row_step > 0 else height - 1
+    row_stop = height if row_step > 0 else -1
+    col_start = 0 if col_step > 0 else width - 1
+    col_stop = width if col_step > 0 else -1
+
+    moisture = np.ones((height, width), dtype=np.float32)
+    precip_raw = np.empty((height, width), dtype=np.float32)
+    for row in range(row_start, row_stop, row_step):
+        prev_row = row - row_step
+        for col in range(col_start, col_stop, col_step):
+            prev_col = col - col_step
+            z_here = float(surface_m[row, col])
+            if 0 <= prev_row < height:
+                m_row = float(moisture[prev_row, col])
+                z_row = float(surface_m[prev_row, col])
+            else:
+                m_row = 1.0
+                z_row = max(0.0, z_here)
+            if 0 <= prev_col < width:
+                m_col = float(moisture[row, prev_col])
+                z_col = float(surface_m[row, prev_col])
+            else:
+                m_col = 1.0
+                z_col = max(0.0, z_here)
+            m_up = w_r * m_row + w_c * m_col
+            z_up = w_r * z_row + w_c * z_col
+            if sink_mask[row, col] or z_here <= 0.0:
+                m_here = min(
+                    1.0,
+                    m_up + recharge_rate_over_water * (1.0 - m_up),
+                )
+                moisture[row, col] = np.float32(m_here)
+                precip_raw[row, col] = np.float32(0.4 * m_here)
+            else:
+                dz = max(0.0, z_here - z_up)
+                slope_up = dz / ds_m
+                precip_raw[row, col] = np.float32(
+                    m_up * (0.4 + 20.0 * slope_up)
+                )
+                decay = math.exp(
+                    -(
+                        orographic_precip_scale * dz
+                        + background_drying_per_km * ds_km
+                    )
+                )
+                moisture[row, col] = np.float32(max(0.05, m_up * decay))
+    return precip_raw
+
+
+def _set_erosion_climate(
+    surface_m: NDArray[np.float32],
+    sink_mask: NDArray[np.bool_],
+    transform: rasterio.Affine,
+    wind_azimuth_deg: float,
+    climate_mode: Literal["uniform", "perlin", "orographic"],
+    precip_factor_range: tuple[float, float],
+    orographic_precip_scale: float,
+    perlin_amplitude: float,
+    perlin_frequency: float,
+    seed: int,
+) -> NDArray[np.float32]:
+    """
+    Generate a normalized 2D precipitation multiplier field for one erosion step.
+
+    Produces a positive `float32` grid `precip_factor` (mean `≈ 1.0` over land
+    cells `~sink_mask`, clamped to `precip_factor_range`) that weights local
+    runoff and downstream river discharge inside `_make_erosion_step`:
+        - `"uniform"`: All `1.0` (spatially uniform rainfall).
+        - `"perlin"`: Low-frequency 2D Perlin erosion provinces
+          `1.0 + perlin_amplitude * (2 * p - 1)` using extant `perlin_noise_2d`
+          and `_tile_coordinate_grid`.
+        - `"orographic"`: Lightweight upwind→downwind moisture advection via
+          `_orographic_advection_kernel`, modulated by optional Perlin
+          storm-track variance (`±perlin_amplitude`).
+
+    ARGS:
+        surface_m (NDArray[np.float32]): 2D `(height, width)` continuous
+            surface elevation in meters.
+        sink_mask (NDArray[np.bool_]): 2D `(height, width)` base-level ocean
+            sink mask (does NOT include inland outer borders).
+        transform (rasterio.Affine): North-up square-pixel affine transform of
+            the geology grid.
+        wind_azimuth_deg (float): Meteorological azimuth (degrees, blowing
+            *from*) for `"orographic"` mode.
+        climate_mode (Literal["uniform", "perlin", "orographic"]): Climate
+            precipitation model to evaluate.
+        precip_factor_range (tuple[float, float]): `(p_min, p_max)` clamp
+            bounds with `0.0 < p_min <= p_max`.
+        orographic_precip_scale (float): Upwind ascent rainout coefficient
+            (`>= 0.0`) passed to `_orographic_advection_kernel`.
+        perlin_amplitude (float): Fractional Perlin modulation amplitude in
+            `[0.0, 0.8]` (applied in `"perlin"` and `"orographic"` modes).
+        perlin_frequency (float): Spatial frequency (cycles/m) of the climate
+            Perlin field (`> 0.0` when `perlin_amplitude > 0.0`).
+        seed (int): Deterministic RNG seed for Perlin storm-track variance.
+
+    RETURNS:
+        NDArray[np.float32]: 2D `(height, width)` precipitation multiplier
+            clamped to `[p_min, p_max]` (land mean `≈ 1.0` prior to clamping).
+
+    RAISES:
+        ValueError: If `climate_mode` is unsupported, `precip_factor_range` is
+            invalid, `perlin_amplitude` is outside `[0.0, 0.8]`, or `transform`
+            is not north-up square pixels.
+    """
+    ## 1. Validate climate_mode in _VALID_CLIMATE_MODES, _north_up_square_pixels(transform),
+    ##    0.0 < p_min <= p_max, orographic_precip_scale >= 0.0, 0.0 <= perlin_amplitude <= 0.8.
+    ## 2. If climate_mode == "uniform":
+    ##      return np.ones(surface_m.shape, dtype=np.float32)
+    ## 3. Build world coordinate grid (gx, gy) via extant _tile_coordinate_grid(
+    ##        transform.c, transform.f, float(transform.a), 0, height, 0, width
+    ##    ) when perlin_amplitude > 0.0 or climate_mode == "perlin".
+    ## 4. Evaluate raw precipitation field:
+    ##      - If climate_mode == "perlin":
+    ##          p = perlin_noise_2d(gx * perlin_frequency, gy * perlin_frequency, seed)
+    ##          raw = 1.0 + perlin_amplitude * (2.0 * p - 1.0)
+    ##      - Elif climate_mode == "orographic":
+    ##          raw = _orographic_advection_kernel(
+    ##              surface_m, sink_mask, wind_azimuth_deg,
+    ##              cell_size_m=float(transform.a),
+    ##              orographic_precip_scale=orographic_precip_scale,
+    ##          )
+    ##          if perlin_amplitude > 0.0:
+    ##              p = perlin_noise_2d(gx * perlin_frequency, gy * perlin_frequency, seed)
+    ##              raw = raw * (1.0 + perlin_amplitude * (2.0 * p - 1.0))
+    ##      if np.any(land):
+    ##          land_mean = float(np.mean(raw[land]))
+    ##          if land_mean > 1e-6: raw = raw / land_mean
+    ## 6. Clamp to precip_factor_range:
+    ##      return np.clip(raw, p_min, p_max).astype(np.float32)
+    if climate_mode not in _VALID_CLIMATE_MODES:
+        raise ValueError("climate_mode is unsupported")
+    if not _north_up_square_pixels(transform):
+        raise ValueError("transform must use north-up square pixels")
+    p_min = float(precip_factor_range[0])
+    p_max = float(precip_factor_range[1])
+    if not (0.0 < p_min <= p_max):
+        raise ValueError("precip_factor_range is invalid")
+    if orographic_precip_scale < 0.0:
+        raise ValueError("orographic_precip_scale must be >= 0.0")
+    if perlin_amplitude < 0.0 or perlin_amplitude > 0.8:
+        raise ValueError("perlin_amplitude must be in [0.0, 0.8]")
+    if climate_mode == "uniform":
+        return np.ones(surface_m.shape, dtype=np.float32)
+
+    height, width = surface_m.shape
+    affine = cast(rasterio.Affine, transform)
+    gx: NDArray[np.float32] | None = None
+    gy: NDArray[np.float32] | None = None
+    if perlin_amplitude > 0.0 or climate_mode == "perlin":
+        gx, gy = _tile_coordinate_grid(
+            float(affine.c),
+            float(affine.f),
+            float(affine.a),
+            0,
+            height,
+            0,
+            width,
+        )
+    if climate_mode == "perlin":
+        if gx is None or gy is None:
+            raise ValueError("perlin climate grid was not built")
+        noise = perlin_noise_2d(
+            (gx * np.float32(perlin_frequency)).astype(np.float32),
+            (gy * np.float32(perlin_frequency)).astype(np.float32),
+            seed,
+        )
+        raw = np.asarray(
+            1.0 + perlin_amplitude * (2.0 * noise - 1.0),
+            dtype=np.float32,
+        )
+    else:
+        raw = _orographic_advection_kernel(
+            surface_m,
+            sink_mask,
+            wind_azimuth_deg,
+            cell_size_m=float(affine.a),
+            orographic_precip_scale=orographic_precip_scale,
+        )
+        if perlin_amplitude > 0.0:
+            if gx is None or gy is None:
+                raise ValueError("perlin climate grid was not built")
+            noise = perlin_noise_2d(
+                (gx * np.float32(perlin_frequency)).astype(np.float32),
+                (gy * np.float32(perlin_frequency)).astype(np.float32),
+                seed,
+            )
+            raw = np.asarray(
+                raw * (1.0 + perlin_amplitude * (2.0 * noise - 1.0)),
+                dtype=np.float32,
+            )
+    raw = np.asarray(raw, dtype=np.float32)
+    land = ~sink_mask
+    if np.any(land):
+        land_mean = float(np.mean(raw[land]))
+        if land_mean > 1e-6:
+            raw = (raw / np.float32(land_mean)).astype(np.float32)
+    return np.clip(raw, p_min, p_max).astype(np.float32)
+
+
+@njit()
+def _accumulate_weighted_flow_kernel(
+    receiver_flat: NDArray[np.int32],
+    stack_order: NDArray[np.int32],
+    cell_area_m2: float,
+    precip_flat: NDArray[np.float32],
+    flow_flat: NDArray[np.float32],
+) -> None:
+    """
+    Accumulate precipitation-weighted upstream discharge `Q` along D8 `stack_order`.
+
+    Pure-array Numba `@njit` leaf mirroring extant `_accumulate_flow_kernel`,
+    except each cell contributes `cell_area_m2 * precip_flat[idx]` instead of
+    uniform `cell_area_m2`. Wet windward catchments therefore generate higher
+    discharge right from the ridge crest down to trunk rivers, while rain-
+    shadow leeward catchments carry reduced discharge and incise more slowly.
+
+    ARGS:
+        receiver_flat (NDArray[np.int32]): Flat 1D D8 receiver indices (`-1` at
+            sinks) from `_compute_gridded_flow_accumulation`.
+        stack_order (NDArray[np.int32]): Base-level -> headwater topological
+            cell order from `_compute_gridded_flow_accumulation`.
+        cell_area_m2 (float): Area of a single geology cell in `m^2` (`> 0.0`).
+        precip_flat (NDArray[np.float32]): Flat 1D positive precipitation
+            multiplier array matching `receiver_flat.shape`.
+        flow_flat (NDArray[np.float32]): Mutable flat 1D output buffer filled
+            in-place with precipitation-weighted discharge (`m^2` equivalent).
+    """
+    ## 1. Initialize flow_flat[idx] = np.float32(cell_area_m2 * float(precip_flat[idx]))
+    ##    for idx in range(n_cells).
+    ## 2. Sweep reverse stack_order (headwater -> base-level):
+    ##      for order_i in range(n_cells - 1, -1, -1):
+    ##          cell = int(stack_order[order_i])
+    ##          receiver = int(receiver_flat[cell])
+    ##          if receiver >= 0:
+    ##              flow_flat[receiver] = np.float32(float(flow_flat[receiver]) + float(flow_flat[cell]))
+    n_cells = int(receiver_flat.shape[0])
+    for idx in range(n_cells):
+        flow_flat[idx] = np.float32(cell_area_m2 * float(precip_flat[idx]))
+    for order_i in range(n_cells - 1, -1, -1):
+        cell = int(stack_order[order_i])
+        receiver = int(receiver_flat[cell])
+        if receiver >= 0:
+            flow_flat[receiver] = np.float32(
+                float(flow_flat[receiver]) + float(flow_flat[cell])
+            )
+
+
+def _build_spatial_k_multiplier(
+    grid_shape: tuple[int, int],
+    transform: rasterio.Affine,
+    amplitude: float,
+    frequency: float,
+    seed: int,
+) -> NDArray[np.float32] | None:
+    """
+    Build a persistent 2D spatial bed-erodibility (`K`) multiplier field.
+
+    Simulates lateral bedrock hardness variation (e.g., resistant limestone or
+    sandstone strata vs. softer shale patches) using 2-octave Perlin noise
+    remapped to `[1.0 - amplitude, 1.0 + amplitude]`. Evaluated once per
+    erosion epoch so hard outcrops stay spatially anchored across all steps,
+    forcing rivers to curve organically and sculpting low rolling hills.
+
+    ARGS:
+        grid_shape (tuple[int, int]): `(height, width)` of the geology grid.
+        transform (rasterio.Affine): North-up square-pixel affine transform of
+            the geology grid.
+        amplitude (float): Fractional spatial `K` variation in `[0.0, 0.8]`
+            (`0.0` disables heterogeneity and returns `None`).
+        frequency (float): Base spatial frequency in cycles per meter (`> 0.0`
+            when `amplitude > 0.0`; e.g., `1.5e-5` ≈ `65 km` wavelength).
+        seed (int): Deterministic RNG seed for the Perlin strata field.
+
+    RETURNS:
+        NDArray[np.float32] | None: 2D `(height, width)` positive multiplier
+            field in `[1.0 - amplitude, 1.0 + amplitude]`, or `None` when
+            `amplitude == 0.0`.
+
+    RAISES:
+        ValueError: If `amplitude` is outside `[0.0, 0.8]`, `frequency <= 0.0`
+            when `amplitude > 0.0`, or `transform` is not north-up square
+            pixels.
+    """
+    if not math.isfinite(amplitude) or amplitude < 0.0 or amplitude > 0.8:
+        raise ValueError("k_heterogeneity_amplitude must be in [0.0, 0.8]")
+    if amplitude == 0.0:
+        return None
+    if not math.isfinite(frequency) or frequency <= 0.0:
+        raise ValueError("k_heterogeneity_frequency must be > 0.0")
+    if not _north_up_square_pixels(transform):
+        raise ValueError("transform must use north-up square pixels")
+    height, width = grid_shape
+    gx, gy = _tile_coordinate_grid(
+        float(transform.c),
+        float(transform.f),
+        float(transform.a),
+        0,
+        height,
+        0,
+        width,
+    )
+    f1 = np.float32(frequency)
+    f2 = np.float32(2.0 * frequency)
+    p1 = perlin_noise_2d(gx * f1, gy * f1, seed)
+    p2 = perlin_noise_2d(gx * f2, gy * f2, seed + 1)
+    blended = (p1 + np.float32(0.5) * p2) / np.float32(1.5)
+    mult = np.float32(1.0) + np.float32(amplitude) * (
+        np.float32(2.0) * blended - np.float32(1.0)
+    )
+    return np.ascontiguousarray(
+        np.clip(mult, 1.0 - amplitude, 1.0 + amplitude),
+        dtype=np.float32,
+    )
+
+
+@njit()
+def _fastscape_incision_spatial_k_kernel(
+    z_before: NDArray[np.float32],
+    z_new: NDArray[np.float32],
+    receiver_flat: NDArray[np.int32],
+    receiver_dist_flat: NDArray[np.float32],
+    stack_order: NDArray[np.int32],
+    flow_flat: NDArray[np.float32],
+    rock_flat: NDArray[np.uint8],
+    sink_flat: NDArray[np.bool_],
+    k_lut: NDArray[np.float32],
+    k_mult_flat: NDArray[np.float32],
+    dt_step: float,
+    erosion_m: float,
+    erosion_n: float,
+) -> None:
+    """
+    Fastscape O(N) implicit stream-power incision with per-cell spatial `K` heterogeneity.
+
+    Identical to extant `_fastscape_incision_kernel`, multiplying each cell's
+    rock-class erodibility `k_lut[rock]` by `k_mult_flat[idx]`.
+    """
+    n_cells = z_before.shape[0]
+    for idx in range(n_cells):
+        z_new[idx] = z_before[idx]
+    for order_i in range(n_cells):
+        idx = int(stack_order[order_i])
+        receiver = int(receiver_flat[idx])
+        if receiver < 0 or sink_flat[idx]:
+            continue
+        dist = float(receiver_dist_flat[idx])
+        if dist <= 0.0:
+            continue
+        rock = int(rock_flat[idx])
+        if rock < 0:
+            rock = 0
+        elif rock > 4:
+            rock = 4
+        alpha = (
+            dt_step
+            * float(k_lut[rock])
+            * float(k_mult_flat[idx])
+            * (float(flow_flat[idx]) ** erosion_m)
+            / (dist ** erosion_n)
+        )
+        z_recv = float(z_new[receiver])
+        if erosion_n == 1.0:
+            z_val = (float(z_before[idx]) + alpha * z_recv) / (1.0 + alpha)
+        else:
+            z_val = float(z_before[idx])
+            for _newton in range(4):
+                dz = max(z_val - z_recv, 0.0)
+                residual = z_val - float(z_before[idx]) + alpha * (dz ** erosion_n)
+                if dz > 0.0:
+                    deriv = 1.0 + alpha * erosion_n * (dz ** (erosion_n - 1.0))
+                else:
+                    deriv = 1.0
+                z_val = z_val - residual / deriv
+                z_val = max(z_val, z_recv)
+        z_val = max(z_val, z_recv)
+        z_new[idx] = np.float32(z_val)
+
+
+def _make_erosion_step(
+    geology_volume: NDArray[np.uint8],
+    surface_m: NDArray[np.float32],
+    sink_mask: NDArray[np.bool_],
+    precip_factor: NDArray[np.float32],
+    geology_xy_resolution: int,
+    geology_z_resolution: int,
+    dt_step: float,
+    erosion_k_by_rock: Mapping[int, float],
+    erosion_m: float = 0.45,
+    erosion_n: float = 1.0,
+    hillslope_diffusivity_m2: float = 2.0e6,
+    deposition_slope_deg: float = 0.6,
+    sediment_deposition_frac: float = 0.35,
+    endorheic_min_area_km2: float = 15_000.0,
+    endorheic_min_depth_m: float = 120.0,
+    critical_slope_deg: float = 10.0,
+    talus_relaxation_passes: int = 1,
+    deposit_regolith: bool = True,
+    k_spatial_mult: NDArray[np.float32] | None = None,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> tuple[NDArray[np.uint8], NDArray[np.float32], NDArray[np.float32]]:
+    """
+    Execute one climate-weighted fluvial, diffusion, deposition, and talus erosion step.
+
+    Composes extant battle-tested leaf kernels with zero algorithm duplication:
+        1. **Transient drainage graph:** Reuses extant
+           `_compute_gridded_flow_accumulation` for Priority-Flood pit filling,
+           endorheic basin retention, D8 receivers, and Fastscape `stack_order`.
+        2. **Precipitation-weighted discharge:** Calls
+           `_accumulate_weighted_flow_kernel` with `precip_factor` so wet
+           windward catchments drive faster incision than rain-shadow basins.
+        3. **Substrate-controlled Fastscape incision:** Extracts `top_k` and
+           `surface_rock` via extant `_extract_top_k_kernel` /
+           `_extract_surface_rock_kernel`, then calls extant
+           `_fastscape_incision_kernel` using `erosion_k_by_rock`
+           (`regolith > sedimentary >> volcanic > metamorphic`).
+        4. **Hillslope diffusion & mass-conserving regolith deposition:**
+           Reuses extant `_diffusion_sweep_kernel` (substepped for stability
+           with `hillslope_diffusivity_m2 * dt_step`) and extant
+           `_sediment_route_kernel` (depositing into low-slope valleys and
+           retained endorheic basins).
+        5. **3D geology sync & optional talus relaxation:** Reuses extant
+           `_sync_geology_to_surface_kernel` (`z_new - z_pre_dep > 1.0 m`
+           regolith-only write rule) and optional extant
+           `_apply_talus_sloughing`, updating `surface_m` by the talus voxel
+           delta while keeping `sink_mask` pinned.
+
+    ARGS:
+        geology_volume (NDArray[np.uint8]): 3D `(n_z, height, width)` geology
+            volume (updated in-place during fluvial sync).
+        surface_m (NDArray[np.float32]): 2D `(height, width)` continuous
+            surface elevation in meters.
+        sink_mask (NDArray[np.bool_]): 2D `(height, width)` fixed base-level
+            ocean sink mask (outer 1-cell border is pinned internally during
+            flow accumulation and diffusion).
+        precip_factor (NDArray[np.float32]): 2D `(height, width)` positive
+            climate precipitation multiplier from `_set_erosion_climate`.
+        geology_xy_resolution (int): Horizontal cell size in meters (`> 0`).
+        geology_z_resolution (int): Vertical slice thickness in meters (`> 0`).
+        dt_step (float): Effective erosion time-step multiplier (`> 0.0`).
+        erosion_k_by_rock (Mapping[int, float]): Complete per-rock erodibility
+            coefficients keyed by rock code (`0`–`4`).
+        erosion_m (float): Stream-power discharge exponent `m` (`>= 0.0`).
+            Defaults to `0.45`.
+        erosion_n (float): Stream-power slope exponent `n` (`> 0.0`). Defaults
+            to `1.0`.
+        hillslope_diffusivity_m2 (float): Baseline physical hillslope
+            diffusivity (`m^2 / unit-epoch`, multiplied by `dt_step`). Defaults
+            to `2.0e6`.
+        deposition_slope_deg (float): Slope threshold (deg) below which routed
+            sediment deposits in valleys. Defaults to `0.6`.
+        sediment_deposition_frac (float): Fraction in `[0.0, 1.0]` of sediment
+            load deposited per low-slope cell. Defaults to `0.35`.
+        endorheic_min_area_km2 (float): Minimum area (`km^2`) for retaining a
+            closed endorheic basin. Defaults to `15_000.0`.
+        endorheic_min_depth_m (float): Minimum depth (`m`) for retaining an
+            endorheic basin. Defaults to `120.0`.
+        critical_slope_deg (float): Regional slope threshold (deg) for talus
+            sloughing. Defaults to `10.0`.
+        talus_relaxation_passes (int): Talus relaxation sweeps (`>= 0`; `0`
+            disables talus). Defaults to `1`.
+        deposit_regolith (bool): Whether fluvial/talus deposition writes
+            `_ROCK_REGOLITH` (`4`). Defaults to `True`.
+        k_spatial_mult (NDArray[np.float32] | None): Optional 2D `(height,
+            width)` non-negative spatial erodibility multiplier field from
+            `_build_spatial_k_multiplier`. When provided, invokes
+            `_fastscape_incision_spatial_k_kernel` so harder rock patches
+            deflect channels and form natural rolling hills. Defaults to
+            `None`.
+        n_workers (int): Numba worker thread count (`>= 1`). Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels.
+            Defaults to `None`.
+
+    RETURNS:
+        tuple[NDArray[np.uint8], NDArray[np.float32], NDArray[np.float32]]:
+            `(geology_volume, updated_surface_m, flow_acc_m2)` where
+            `flow_acc_m2` is the precipitation-weighted discharge grid (`m^2`
+            equivalent).
+    """
+    ## 1. Validate shapes (geology_volume.shape[1:] == surface_m.shape == sink_mask.shape == precip_factor.shape),
+    ##    dt_step > 0.0, erosion_m >= 0.0, erosion_n > 0.0, hillslope_diffusivity_m2 >= 0.0,
+    ##    build 5-element float32 k_lut from erosion_k_by_rock, and configure Numba.
+    ## 2. Compute D8 drainage graph via extant _compute_gridded_flow_accumulation(
+    ##        surface_m, sink_mask, float(geology_xy_resolution),
+    ##        endorheic_min_area_km2=endorheic_min_area_km2,
+    ##        endorheic_min_depth_m=endorheic_min_depth_m,
+    ##        n_workers=n_workers,
+    ##    ) -> (receiver_idx, receiver_dist_m, stack_order, flow_acc_m2, effective_sink_mask, basin_spill_m).
+    ## 3. Replace uniform flow_acc_m2 with precipitation-weighted discharge via
+    ##    _accumulate_weighted_flow_kernel(
+    ##        receiver_idx.reshape(-1), stack_order,
+    ##        float(geology_xy_resolution) ** 2, precip_factor.reshape(-1), flow_acc_m2.reshape(-1)
+    ##    ).
+    ## 4. Extract top_k and surface_rock via extant _extract_top_k_kernel + _extract_surface_rock_kernel.
+    ## 5. Run Braun & Willett stream-power incision via extant _fastscape_incision_kernel(
+    ##        z_before.reshape(-1), z_new_flat, receiver_idx.reshape(-1), receiver_dist_m.reshape(-1),
+    ##        stack_order, flow_acc_m2.reshape(-1), surface_rock.reshape(-1),
+    ##        effective_sink_mask.reshape(-1), k_lut, dt_step, erosion_m, erosion_n
+    ##    ).
+    ## 6. Run substepped tiled hillslope diffusion via extant _diffusion_sweep_kernel
+    ##    (build diffusion_sinks = sink_mask.copy() with 1-cell outer border set True,
+    ##    matching _apply_fluvial_erosion_step; stability_num = hillslope_diffusivity_m2 * dt_step / dx^2 <= 0.2 per substep).
+    ## 7. Record z_pre_dep = z_diffused.copy(); if deposit_regolith is True, route eroded sediment
+    ##    and deposit into low-slope valleys & retained endorheic basins via extant
+    ##    _sediment_route_kernel -> z_final (if deposit_regolith is False, skip sediment routing
+    ##    for pure detachment-limited erosion so surface_m and geology_volume stay in sync).
+    ## 8. Pin ocean sinks: z_final[sink_mask] = surface_m[sink_mask].
+    ## 9. Sync 3D geology_volume in-place via extant _sync_geology_to_surface_kernel
+    ##    (strips air above z_final; writes _ROCK_REGOLITH = 4 only where z_final - z_pre_dep > 1.0 m
+    ##    and deposit_regolith is True).
+    ## 10. If talus_relaxation_passes > 0:
+    ##      - Extract top_k_before via _extract_top_k_kernel
+    ##      - Run geology_volume = _apply_talus_sloughing(...)
+    ##      - Extract top_k_after via _extract_top_k_kernel
+    ##      - Apply talus voxel delta (top_k_after - top_k_before) * geology_z_resolution to z_final
+    ##        on non-sink cells (~sink_mask).
+    ## 11. Return (geology_volume, z_final, flow_acc_m2).
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    if geology_volume.ndim != 3:
+        raise ValueError("geology_volume must be 3D")
+    _n_z, height, width = geology_volume.shape
+    if (
+        surface_m.shape != (height, width)
+        or sink_mask.shape != (height, width)
+        or precip_factor.shape != (height, width)
+    ):
+        raise ValueError(
+            "surface_m, sink_mask, and precip_factor must match geology_volume"
+        )
+    if k_spatial_mult is not None:
+        if k_spatial_mult.shape != (height, width):
+            raise ValueError("k_spatial_mult must match geology_volume")
+        if not bool(np.all(np.isfinite(k_spatial_mult))) or bool(
+            np.any(k_spatial_mult < 0.0)
+        ):
+            raise ValueError("k_spatial_mult values must be finite and >= 0.0")
+    if geology_xy_resolution <= 0 or geology_z_resolution <= 0:
+        raise ValueError("geology resolutions must be positive")
+    if dt_step <= 0.0:
+        raise ValueError("dt_step must be > 0")
+    if erosion_m < 0.0 or erosion_n <= 0.0:
+        raise ValueError("erosion exponents are invalid")
+    if hillslope_diffusivity_m2 < 0.0:
+        raise ValueError("hillslope_diffusivity_m2 must be >= 0")
+    if sediment_deposition_frac < 0.0 or sediment_deposition_frac > 1.0:
+        raise ValueError("sediment_deposition_frac must be in [0.0, 1.0]")
+
+    _configure_numba(n_workers)
+    k_lut = np.zeros(5, dtype=np.float32)
+    for rock_code in range(5):
+        if rock_code not in erosion_k_by_rock:
+            raise ValueError("erosion_k_by_rock must include rock codes 0..4")
+        coeff = float(erosion_k_by_rock[rock_code])
+        if coeff < 0.0:
+            raise ValueError("erosion_k_by_rock values must be >= 0")
+        k_lut[rock_code] = np.float32(coeff)
+
+    volume = np.ascontiguousarray(geology_volume, dtype=np.uint8)
+    surface = np.ascontiguousarray(surface_m, dtype=np.float32)
+    sinks = np.ascontiguousarray(sink_mask, dtype=np.bool_)
+    precip = np.ascontiguousarray(precip_factor, dtype=np.float32)
+    (
+        receiver_idx,
+        receiver_dist_m,
+        stack_order,
+        flow_acc_m2,
+        effective_sink_mask,
+        basin_spill_m,
+    ) = _compute_gridded_flow_accumulation(
+        surface,
+        sinks,
+        float(geology_xy_resolution),
+        endorheic_min_area_km2=endorheic_min_area_km2,
+        endorheic_min_depth_m=endorheic_min_depth_m,
+        n_workers=n_workers,
+    )
+    _accumulate_weighted_flow_kernel(
+        receiver_idx.reshape(-1),
+        stack_order,
+        float(geology_xy_resolution) ** 2,
+        precip.reshape(-1),
+        flow_acc_m2.reshape(-1),
+    )
+
+    top_k = np.empty((height, width), dtype=np.int16)
+    surface_rock = np.empty((height, width), dtype=np.uint8)
+    _extract_top_k_kernel(volume, top_k, _ROCK_AIR)
+    _extract_surface_rock_kernel(volume, top_k, surface_rock, _ROCK_AIR)
+
+    z_before = surface.copy()
+    z_new_flat = np.empty(height * width, dtype=np.float32)
+    if k_spatial_mult is not None:
+        k_mult_contig = np.ascontiguousarray(k_spatial_mult, dtype=np.float32)
+        _fastscape_incision_spatial_k_kernel(
+            z_before.reshape(-1),
+            z_new_flat,
+            receiver_idx.reshape(-1),
+            receiver_dist_m.reshape(-1),
+            stack_order,
+            flow_acc_m2.reshape(-1),
+            surface_rock.reshape(-1),
+            effective_sink_mask.reshape(-1),
+            k_lut,
+            k_mult_contig.reshape(-1),
+            float(dt_step),
+            float(erosion_m),
+            float(erosion_n),
+        )
+    else:
+        _fastscape_incision_kernel(
+            z_before.reshape(-1),
+            z_new_flat,
+            receiver_idx.reshape(-1),
+            receiver_dist_m.reshape(-1),
+            stack_order,
+            flow_acc_m2.reshape(-1),
+            surface_rock.reshape(-1),
+            effective_sink_mask.reshape(-1),
+            k_lut,
+            float(dt_step),
+            float(erosion_m),
+            float(erosion_n),
+        )
+    z_new = z_new_flat.reshape(height, width)
+
+    if hillslope_diffusivity_m2 > 0.0:
+        dx = float(geology_xy_resolution)
+        stability_num = hillslope_diffusivity_m2 * dt_step / (dx * dx)
+        n_sub = max(1, math.ceil(stability_num / 0.2))
+        coeff = stability_num / float(n_sub)
+        diffusion_sinks = sinks.copy()
+        diffusion_sinks[0, :] = True
+        diffusion_sinks[-1, :] = True
+        diffusion_sinks[:, 0] = True
+        diffusion_sinks[:, -1] = True
+        z_buf_a = z_new.copy()
+        z_buf_b = np.empty_like(z_buf_a)
+        for _sub in range(n_sub):
+            for row0, row1, col0, col1 in _iter_xy_tiles(
+                height,
+                width,
+                tile_size,
+            ):
+                _diffusion_sweep_kernel(
+                    z_buf_a,
+                    z_buf_b,
+                    diffusion_sinks,
+                    float(coeff),
+                    row0,
+                    row1,
+                    col0,
+                    col1,
+                )
+            z_buf_a, z_buf_b = z_buf_b, z_buf_a
+        z_new = np.ascontiguousarray(z_buf_a, dtype=np.float32)
+
+    z_pre_dep = z_new.copy()
+    if deposit_regolith:
+        z_new = np.ascontiguousarray(z_new, dtype=np.float32)
+        _sediment_route_kernel(
+            z_before.reshape(-1),
+            z_new.reshape(-1),
+            receiver_idx.reshape(-1),
+            receiver_dist_m.reshape(-1),
+            stack_order,
+            sinks.reshape(-1),
+            effective_sink_mask.reshape(-1),
+            basin_spill_m.reshape(-1),
+            math.tan(math.radians(deposition_slope_deg)),
+            float(sediment_deposition_frac),
+        )
+
+    z_final = np.ascontiguousarray(z_new, dtype=np.float32)
+    z_final[sinks] = surface[sinks]
+    _sync_geology_to_surface_kernel(
+        volume,
+        top_k,
+        z_pre_dep,
+        z_final,
+        float(geology_z_resolution),
+        float(_GEOLOGY_DATUM_OFFSET_M),
+        1 if deposit_regolith else 0,
+        _ROCK_AIR,
+        _ROCK_SEDIMENTARY,
+        _ROCK_REGOLITH,
+    )
+
+    if talus_relaxation_passes > 0:
+        top_k_before = np.empty((height, width), dtype=np.int16)
+        _extract_top_k_kernel(volume, top_k_before, _ROCK_AIR)
+        volume = _apply_talus_sloughing(
+            volume,
+            geology_xy_resolution,
+            geology_z_resolution,
+            critical_slope_deg=critical_slope_deg,
+            max_relaxation_passes=talus_relaxation_passes,
+            deposit_regolith=deposit_regolith,
+            n_workers=n_workers,
+            tile_size=tile_size,
+        )
+        top_k_after = np.empty((height, width), dtype=np.int16)
+        _extract_top_k_kernel(volume, top_k_after, _ROCK_AIR)
+        talus_delta = (
+            top_k_after.astype(np.float32) - top_k_before.astype(np.float32)
+        ) * np.float32(geology_z_resolution)
+        land = ~sinks
+        z_final[land] = z_final[land] + talus_delta[land]
+
+    if volume is not geology_volume:
+        geology_volume[...] = volume
+        volume = geology_volume
+    return volume, z_final.astype(np.float32), flow_acc_m2.astype(np.float32)
+
+
+@njit(parallel=True)
+def _compress_regolith_kernel(
+    geology_volume: NDArray[np.uint8],
+    top_k: NDArray[np.int16],
+    min_burial_slices: int,
+    row0: int,
+    row1: int,
+    col0: int,
+    col1: int,
+    rock_regolith: int,
+    rock_sedimentary: int,
+) -> int:
+    """
+    Parallel column-wise burial compaction kernel converting deep regolith (`4`) to sedimentary (`1`).
+
+    Pure-array Numba `@njit(parallel=True)` leaf. For each column `(row, col)`
+    in `[row0, row1) × [col0, col1)`, any regolith voxel at slice index
+    `k <= top_k[row, col] - min_burial_slices` is overwritten with
+    `rock_sedimentary` in-place, leaving shallow active surface regolith
+    (`top_k - min_burial_slices + 1 .. top_k`) unconsolidated and mobile.
+
+    ARGS:
+        geology_volume (NDArray[np.uint8]): Mutable 3D `(n_z, height, width)`
+            geology volume updated in-place.
+        top_k (NDArray[np.int16]): 2D `(height, width)` highest solid slice
+            index per column (`-1` for all-air columns).
+        min_burial_slices (int): Minimum number of overlying solid slices
+            required to lithify regolith (`>= 1`; e.g., `2` for `200 m` at
+            `100 m` z-res).
+        row0 (int): Inclusive tile start row.
+        row1 (int): Exclusive tile end row.
+        col0 (int): Inclusive tile start column.
+        col1 (int): Exclusive tile end column.
+        rock_regolith (int): Source rock code (`_ROCK_REGOLITH = 4`).
+        rock_sedimentary (int): Target lithified rock code
+            (`_ROCK_SEDIMENTARY = 1`).
+
+    RETURNS:
+        int: Count of voxels converted from regolith to sedimentary rock within
+            the tile.
+    """
+    ## 1. Initialize converted = 0 (Numba prange reduction over rows in [row0, row1)).
+    ## 2. For row in prange(row0, row1):
+    ##      for col in range(col0, col1):
+    ##          max_buried_k = int(top_k[row, col]) - min_burial_slices
+    ##          if max_buried_k < 0: continue
+    ##          for k in range(0, max_buried_k + 1):
+    ##              if geology_volume[k, row, col] == rock_regolith:
+    ##                  geology_volume[k, row, col] = rock_sedimentary
+    ##                  converted += 1
+    ## 3. Return converted.
+    converted = 0
+    for row in prange(row0, row1):
+        for col in range(col0, col1):
+            max_buried_k = int(top_k[row, col]) - min_burial_slices
+            if max_buried_k < 0:
+                continue
+            for k in range(max_buried_k + 1):
+                if geology_volume[k, row, col] == rock_regolith:
+                    geology_volume[k, row, col] = rock_sedimentary
+                    converted += 1
+    return converted
+
+
+def _compress_regolith(
+    geology_volume: NDArray[np.uint8],
+    surface_m: NDArray[np.float32],
+    geology_z_resolution: int,
+    burial_depth_m: float = 200.0,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+) -> int:
+    """
+    Lithify buried regolith (`4`) at or below `burial_depth_m` into sedimentary rock (`1`).
+
+    Stateless burial-depth compaction pass operating in-place on
+    `geology_volume` (no extra 3D age array; `< 10 ms` on `960×1040×150`).
+    Computes `min_burial_slices = max(1, ceil(burial_depth_m /
+    geology_z_resolution))` so shallow regolith aprons (`0..burial_depth_m`)
+    remain unconsolidated (`4`) while thick foreland and intermontane basin
+    fills compact into new sedimentary strata (`1`) ready for subsequent
+    orogenic epochs.
+
+    ARGS:
+        geology_volume (NDArray[np.uint8]): Mutable 3D `(n_z, height, width)`
+            geology volume updated in-place.
+        surface_m (NDArray[np.float32]): 2D `(height, width)` continuous
+            surface elevation in meters (validated for shape consistency with
+            `geology_volume`).
+        geology_z_resolution (int): Vertical voxel thickness in meters (`> 0`).
+        burial_depth_m (float): Minimum overburden depth in meters (`> 0.0`)
+            required to convert regolith (`4`) to sedimentary rock (`1`).
+            Defaults to `200.0`.
+        n_workers (int): Numba worker thread count (`>= 1`). Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels.
+            Defaults to `None`.
+
+    RETURNS:
+        int: Total number of regolith voxels converted to sedimentary rock.
+
+    RAISES:
+        ValueError: If `geology_volume.ndim != 3`, `surface_m.shape !=
+            geology_volume.shape[1:]`, `geology_z_resolution <= 0`, or
+            `burial_depth_m <= 0.0`.
+    """
+    ## 1. Validate geology_volume.ndim == 3, surface_m.shape == geology_volume.shape[1:],
+    ##    geology_z_resolution > 0, burial_depth_m > 0.0, and configure Numba via _configure_numba(n_workers).
+    ## 2. Extract top_k (int16, shape (height, width)) via extant _extract_top_k_kernel(geology_volume, top_k, _ROCK_AIR).
+    ## 3. Compute min_burial_slices = max(1, int(math.ceil(burial_depth_m / geology_z_resolution))).
+    ## 4. Accumulate total_converted = 0 across extant _iter_xy_tiles(height, width, tile_size):
+    ##      total_converted += _compress_regolith_kernel(
+    ##          geology_volume, top_k, min_burial_slices,
+    ##          row0, row1, col0, col1, _ROCK_REGOLITH, _ROCK_SEDIMENTARY
+    ##      )
+    ## 5. Return total_converted.
+    if geology_volume.ndim != 3:
+        raise ValueError("geology_volume.ndim must be 3")
+    if surface_m.shape != geology_volume.shape[1:]:
+        raise ValueError("surface_m.shape must match geology_volume")
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+    if burial_depth_m <= 0.0:
+        raise ValueError("burial_depth_m must be > 0.0")
+    _validate_n_workers_tile_size(n_workers, tile_size)
+    _configure_numba(n_workers)
+    _n_z, height, width = geology_volume.shape
+    volume = np.ascontiguousarray(geology_volume, dtype=np.uint8)
+    top_k = np.empty((height, width), dtype=np.int16)
+    _extract_top_k_kernel(volume, top_k, _ROCK_AIR)
+    min_burial_slices = max(
+        1,
+        math.ceil(burial_depth_m / float(geology_z_resolution)),
+    )
+    total_converted = 0
+    for row0, row1, col0, col1 in _iter_xy_tiles(height, width, tile_size):
+        total_converted += int(
+            _compress_regolith_kernel(
+                volume,
+                top_k,
+                min_burial_slices,
+                row0,
+                row1,
+                col0,
+                col1,
+                _ROCK_REGOLITH,
+                _ROCK_SEDIMENTARY,
+            )
+        )
+    if volume is not geology_volume:
+        geology_volume[...] = volume
+    return total_converted
 
 
 # End Erosion helpers --------------------------------------------------------------
 
 
 def run_erosion_epoch(
-        n_steps: int,
-        step_intensity: float,
-        geology_raster: str,
-        wind_direction: tuple,
-):
+    input_geology_raster_path: str | Path,
+    output_geology_raster_path: str | Path,
+    geology_z_resolution: int,
+    n_steps: int,
+    step_intensity: float,
+    seed: int,
+    wind_direction: tuple[float, float] = (0.0, 360.0),
+    wind_vary_per_step: bool = True,
+    input_surface_raster_path: str | Path | None = None,
+    output_surface_raster_path: str | Path | None = None,
+    output_flow_acc_raster_path: str | Path | None = None,
+    output_precip_raster_path: str | Path | None = None,
+    ocean_mask_gpkg: str | Path | None = None,
+    ocean_mask_layer: str | None = None,
+    ocean_mask_name: str = "Ocean",
+    climate_mode: Literal["uniform", "perlin", "orographic"] = "orographic",
+    precip_raster_path: str | Path | None = None,
+    precip_factor_range: tuple[float, float] = (0.25, 2.5),
+    orographic_precip_scale: float = 0.0008,
+    climate_perlin_amplitude: float = 0.20,
+    climate_perlin_frequency: float = 2.0e-6,
+    base_dt_per_step: float = 0.1,
+    erosion_k_by_rock: Mapping[int, float] | None = None,
+    erosion_m: float = 0.45,
+    erosion_n: float = 1.0,
+    hillslope_diffusivity_m2: float = 2.0e6,
+    deposition_slope_deg: float = 0.6,
+    sediment_deposition_frac: float = 0.35,
+    endorheic_min_area_km2: float = 15_000.0,
+    endorheic_min_depth_m: float = 120.0,
+    critical_slope_deg: float = 10.0,
+    talus_relaxation_passes: int = 1,
+    deposit_regolith: bool = True,
+    regolith_burial_depth_m: float = 200.0,
+    compress_each_step: bool = True,
+    k_heterogeneity_amplitude: float = 0.35,
+    k_heterogeneity_frequency: float = 1.5e-5,
+    n_workers: int = 1,
+    tile_size: int | None = None,
+    verbose: bool = True,
+) -> None:
     """
-    This is the function doing the erosion epochs side of the pipeline. 
+    Orchestrate one quiescent (zero-uplift) erosion epoch on the 3D geology volume.
 
-    It is responsible for orchestrating the simulation of climatic conditions and the erosion process over a given number of steps with a certain intensity
-    
-    At each step the _set_erosion_climate function provides the simulated climatic conditions 
-    and the _make_erosion_step takes them in and executes one iteration of erosion on the 3-dimensional
-    geology_raster.
+    Simulates climatic precipitation asymmetry (lightweight orographic
+    moisture-advection with windward enhancement and leeward rain shadows, or
+    optional Perlin / uniform / external raster climate), substrate-controlled
+    fluvial incision and hillslope diffusion, sediment routing and regolith
+    deposition, talus sloughing, and burial lithification of deep regolith
+    (`>= regolith_burial_depth_m`) back into sedimentary rock (`4 -> 1`).
 
-    The function is PARALLEL/GPU
-    
-    The function only acts on the geology raster. Final topography is derived through update_topography and as such run_erosion epoch has to fulfill the following:
+    Operates strictly in geology space; high-resolution DEM updates remain the
+    domain of `update_topography()`.
 
-    TOPO COMPATIBILITY REQUIREMENTS HERE - copy and modify ones from run_volcanoes
+    REQUIREMENTS FOR `update_topography()` COMPATIBILITY:
+        1. Continuous `float32` surface tracking: accepts an optional
+           `input_surface_raster_path` (e.g., `surface_volc_epoch_1.tif` or
+           `surface_epoch_1.tif`) and writes `output_surface_raster_path`
+           (single-band `float32` matching the geology grid). Passing
+           `(surface_before, surface_after)` to `update_topography()` avoids
+           `100 m` voxel Z-quantization terraces on smoothly eroded valleys,
+           pediments, and basin fills.
+        2. Preserve geology grid identity: writes the output 3D geology raster
+           with the exact `(n_z, height, width)`, `uint8` dtype, `CRS`, and
+           `Affine` transform of `input_geology_raster_path`.
+        3. Base-level ocean pinning: accepts optional `ocean_mask_gpkg` /
+           `ocean_mask_layer` / `ocean_mask_name` so ocean cells (`z <= 0 m`)
+           and raster edges remain fixed base-level sinks throughout erosion.
+        4. Downstream `update_topography()` usage note: erosion produces
+           negative elevation deltas (`updated_surface < baseline_surface`), so
+           call `update_topography()` with `clamp_micro_relief_to_base=False`
+           and optional light `fluvial_erosion_steps` (`0–2`).
 
+    PARALLELIZATION & HARDWARE ARCHITECTURE (NUMBA CPU vs. GPU):
+        - **Recommended backend: Numba `@njit(parallel=True)` on CPU**
+          (not GPU/CuPy).
+        - Core fluvial kernels are graph-sequential 2D algorithms
+          (Priority-Flood min-heap, Fastscape DAG `stack_order` sweep,
+          downstream sediment routing) that achieve poor GPU occupancy and
+          would incur heavy PCIe transfer overhead on a `15 GB` production
+          (`500 m`) 3D volume.
+        - All embarrassingly parallel steps — hillslope diffusion sweeps,
+          3D voxel surface sync, talus relaxation, and regolith burial
+          compaction — operate column-wise in-place on contiguous `float32` /
+          `uint8` arrays with zero full-volume copies (except talus), scaling
+          cleanly across `6` laptop threads (`~0.6–0.7 s/step` at `5 km`) up
+          to `30` production CPU threads at `500 m` resolution.
+        - Optional `tile_size` bounds per-tile diffusion/compaction working
+          memory while keeping all leaf kernels pure-array Numba for future
+          portability.
 
+    SUBSTRATE RESISTANCE DEFAULTS (`_DEFAULT_EROSION_EPOCH_K`, sed = 1.0×):
+        - `4` (Regolith): `9.6` (`2.40×` sed — mobile until buried `>= 200 m`)
+        - `1` (Sedimentary): `4.0` (`1.00×` baseline)
+        - `3` (Volcanic / Magmatic): `1.2` (`0.30×` sed — resistant necks/mesas)
+        - `2` (Metamorphic): `0.65` (`0.16×` sed — persistent crystalline cores)
+        - `0` (Air): `0.0`
+
+    ARGS:
+        input_geology_raster_path (str | Path): Path to the input 3D `uint8`
+            geology GeoTIFF.
+        output_geology_raster_path (str | Path): Destination path for the
+            eroded 3D `uint8` geology GeoTIFF.
+        geology_z_resolution (int): Vertical slice thickness of the geology
+            raster in meters (`> 0`).
+        n_steps (int): Number of erosion sub-steps (`>= 0`; when `0`, skips the
+            erosion loop entirely and runs only the regolith burial compaction
+            pass before writing outputs). Controls temporal resolution of divide
+            migration, unroofing, and drainage reorganization.
+        step_intensity (float): Normalized erosion intensity per step in
+            `[0.0, 1.0]`. Scales effective time step
+            `dt_step = step_intensity * base_dt_per_step` and hillslope
+            diffusivity linearly (when `0.0`, skips the erosion loop and runs
+            only the regolith burial compaction pass).
+        seed (int): Deterministic RNG seed for wind direction sampling and
+            climate Perlin storm-track variance.
+        wind_direction (tuple[float, float]): Meteorological azimuth range
+            `(min_deg, max_deg)` in `[0.0, 360.0]` specifying the compass
+            direction wind blows *from* (`0°/360°=N`, `90°=E`, `180°=S`,
+            `270°=W`). Examples: `(0.0, 360.0)` = full random; `(300.0, 330.0)`
+            = north-westerlies; `(270.0, 270.0)` = fixed due-west;
+            `(340.0, 20.0)` = wrap-around northerlies. Defaults to
+            `(0.0, 360.0)`.
+        wind_vary_per_step (bool): If `True`, draw a fresh wind azimuth within
+            `wind_direction` each step; if `False`, draw once per epoch.
+            Defaults to `True`.
+        input_surface_raster_path (str | Path | None): Optional continuous
+            surface elevation GeoTIFF prior to erosion. Resampled onto the
+            geology grid if needed; when `None`, initialized from
+            `input_geology_raster_path` via `_surface_from_geology_volume`.
+            Defaults to `None`.
+        output_surface_raster_path (str | Path | None): Optional destination
+            path for the eroded single-band `float32` continuous surface
+            GeoTIFF on the geology grid. Defaults to `None`.
+        output_flow_acc_raster_path (str | Path | None): Optional destination
+            path for the final step's single-band `float32` precipitation-
+            weighted flow accumulation raster (m^2 equivalent) for
+            `visualize_topography()` overlays. Defaults to `None`.
+        output_precip_raster_path (str | Path | None): Optional destination path
+            for the epoch-mean single-band `float32` `precip_factor` raster
+            (for climate/rain-shadow diagnostics; written only when at least one
+            erosion step executes). Defaults to `None`.
+        ocean_mask_gpkg (str | Path | None): Optional GeoPackage containing the
+            ocean polygon used to pin base-level sinks (`_rasterize_ocean_sink_mask`).
+            Must be paired with `ocean_mask_layer`. Defaults to `None`.
+        ocean_mask_layer (str | None): Layer name inside `ocean_mask_gpkg`.
+            Defaults to `None`.
+        ocean_mask_name (str): Retained for signature parity with
+            `elevate_geology`; `_rasterize_ocean_sink_mask` filters ocean
+            polygons strictly by `Type == "ocean"`. Defaults to `"Ocean"`.
+        climate_mode (Literal["uniform", "perlin", "orographic"]): Local
+            precipitation variation model when `precip_raster_path` is `None`.
+            Defaults to `"orographic"`.
+        precip_raster_path (str | Path | None): Optional external precipitation
+            factor GeoTIFF overriding `climate_mode`. Resampled onto the
+            geology grid via extant `_resample_surface_to_geology`
+            (`Resampling.average`, `float32`), validated finite and
+            non-negative, and clamped to `precip_factor_range` without
+            re-normalizing land mean (preserving external climate model
+            magnitude). Defaults to `None`.
+        precip_factor_range (tuple[float, float]): `(min_factor, max_factor)`
+            clamp bounds for normalized precipitation multiplier (`0 < min <=
+            max`). Defaults to `(0.25, 2.5)`.
+        orographic_precip_scale (float): Upwind slope condensation coefficient
+            (`>= 0.0`) controlling windward rainfall enhancement and leeward
+            moisture depletion in `"orographic"` mode. Defaults to `0.0008`.
+        climate_perlin_amplitude (float): Fractional low-frequency Perlin
+            storm-track perturbation (`[0.0, 0.8]`) multiplying the orographic
+            field (or driving `"perlin"` mode). Defaults to `0.20`.
+        climate_perlin_frequency (float): Spatial frequency (cycles/m) of the
+            climate Perlin perturbation. Defaults to `2.0e-6`.
+        base_dt_per_step (float): Effective epoch-time increment (`> 0.0`) at
+            `step_intensity == 1.0` (`10` steps at `intensity=1.0` equals one
+            unit erosion epoch). Defaults to `0.1`.
+        erosion_k_by_rock (Mapping[int, float] | None): Optional per-rock
+            erodibility overrides keyed by rock code (`0`–`4`). Missing keys
+            default to `_DEFAULT_EROSION_EPOCH_K`. Defaults to `None`.
+        erosion_m (float): Stream-power drainage-area exponent `m` (`>= 0.0`).
+            Defaults to `0.45`.
+        erosion_n (float): Stream-power slope exponent `n` (`> 0.0`; `1.0` =
+            closed-form Fastscape). Defaults to `1.0`.
+        hillslope_diffusivity_m2 (float): Baseline physical hillslope
+            diffusivity (`m^2 / unit-epoch`, scaled by `dt_step`). Defaults to
+            `2.0e6`.
+        deposition_slope_deg (float): Slope threshold (deg) below which routed
+            sediment deposits in valleys. Defaults to `0.6`.
+        sediment_deposition_frac (float): Fraction in `[0.0, 1.0]` of sediment
+            load deposited per low-slope cell. Defaults to `0.35`.
+        endorheic_min_area_km2 (float): Minimum area (`km^2`) for retaining a
+            closed endorheic basin instead of breaching. Defaults to `15_000.0`.
+        endorheic_min_depth_m (float): Minimum depth (`m`) for retaining an
+            endorheic basin. Defaults to `120.0`.
+        critical_slope_deg (float): Regional slope threshold (deg) triggering
+            talus sloughing. Defaults to `10.0`.
+        talus_relaxation_passes (int): Number of talus relaxation sweeps per
+            step (`>= 0`; `0` disables talus). Defaults to `1`.
+        deposit_regolith (bool): Whether fluvial/talus deposition writes
+            `_ROCK_REGOLITH` (`4`). Defaults to `True`.
+        regolith_burial_depth_m (float): Burial depth below current surface in
+            meters (`> 0.0`) at which regolith (`4`) compacts/lithifies into
+            sedimentary rock (`1`). Defaults to `200.0`.
+        compress_each_step (bool): If `True`, compact deeply buried regolith
+            (`>= regolith_burial_depth_m`) at the end of every executed erosion
+            step (preventing re-incision of buried basin fills as loose
+            regolith); if `False`, compact once after the loop. Regolith
+            compaction always runs at least once per call, even when `n_steps
+            == 0` or `step_intensity == 0.0`. Defaults to `True`.
+        k_heterogeneity_amplitude (float): Fractional spatial bed-erodibility
+            variation in `[0.0, 0.8]` (`0.0` disables spatial `K` variation).
+            Evaluated once per epoch via `_build_spatial_k_multiplier` so
+            resistant/soft strata patches stay anchored across steps, deflecting
+            lowland rivers around harder outcrops. Defaults to `0.35`.
+        k_heterogeneity_frequency (float): Base spatial frequency (cycles/m)
+            for the 2-octave Perlin spatial `K` strata field (`> 0.0` when
+            `k_heterogeneity_amplitude > 0.0`; `1.5e-5` ≈ `65 km` wavelength).
+            Defaults to `1.5e-5`.
+        n_workers (int): Numba CPU worker threads (`>= 1`). Defaults to `1`.
+        tile_size (int | None): Optional `(y, x)` tile edge length in pixels
+            for memory-bounded diffusion/compaction sweeps (`None` = single
+            full-grid pass, matching `_iter_xy_tiles` and `elevate_geology`).
+            Defaults to `None`.
+        verbose (bool): If `True`, print per-step erosion, climate, and
+            lithification diagnostics via `_log_sim(..., flush=True)`. Defaults
+            to `True`.
+
+    RETURNS:
+        None: Writes the eroded 3D `uint8` geology GeoTIFF to
+            `output_geology_raster_path`, and optional `float32` rasters to
+            `output_surface_raster_path`, `output_flow_acc_raster_path`, and
+            `output_precip_raster_path`.
+
+    RAISES:
+        FileNotFoundError: If `input_geology_raster_path` or any provided
+            optional input raster / ocean mask GeoPackage does not exist.
+        ValueError: If `geology_z_resolution <= 0`, `n_steps < 0`,
+            `step_intensity` is outside `[0.0, 1.0]`, `wind_direction` bounds
+            are outside `[0.0, 360.0]`, `climate_mode` is invalid,
+            `precip_factor_range` is invalid, `regolith_burial_depth_m <= 0`,
+            `n_workers < 1`, ocean mask args are unpaired, or CRS / grid
+            validation fails.
+
+    TESTS:
+        - Unit tests for `_sample_wind_azimuth` (including wrap-around),
+          `_set_erosion_climate` (windward > leeward rain shadow, ocean
+          moisture recharge), `_build_spatial_k_multiplier` (bounds, disabled
+          mode, validation), `_make_erosion_step` (differential rock resistance
+          `4 > 1 > 3 > 2`, precipitation-weighted incision, spatial `K`
+          differential incision, `deposit_regolith=False` parity),
+          `_compress_regolith` (burial depth `>= 200 m` converts `4 -> 1` while
+          keeping `0..200 m` mobile as `4`), and `run_erosion_epoch` (external
+          `precip_raster_path` clamp-only override, `n_steps == 0` /
+          `step_intensity == 0.0` compaction without loop entry).
+        - Visual end-to-end validation via the dev runner notebook.
     """
+    ## 1. Validate arguments:
+    ##      - geology_z_resolution > 0, n_steps >= 0, 0.0 <= step_intensity <= 1.0,
+    ##        base_dt_per_step > 0.0, regolith_burial_depth_m > 0.0, n_workers >= 1
+    ##      - wind_direction is a 2-tuple of finite angles in [0.0, 360.0]
+    ##      - climate_mode in _VALID_CLIMATE_MODES
+    ##      - precip_factor_range = (p_min, p_max) with 0.0 < p_min <= p_max
+    ##      - ocean_mask_gpkg and ocean_mask_layer must be provided together (or both None)
+    ##      - Call _configure_numba(n_workers) and validate tile_size via _validate_n_workers_tile_size
+    ## 2. Read 3D geology volume in-place (avoid duplicate full-volume copies):
+    ##      geology_xy_resolution, geology_bbox = _infer_geology_grid(input_geology_raster_path)
+    ##      geology_volume, geology_crs, geology_transform = _read_geology_volume(
+    ##          input_geology_raster_path, geology_xy_resolution, geology_z_resolution, geology_bbox
+    ##      )
+    ##      _validate_geology_grid((height, width), geology_xy_resolution, geology_bbox)
+    ## 3. Initialize continuous float32 surface_m:
+    ##      - If input_surface_raster_path is not None:
+    ##          surface_m = _resample_surface_to_geology(
+    ##              input_surface_raster_path, geology_crs, geology_transform, (height, width)
+    ##          )
+    ##      - Else:
+    ##          surface_m = _surface_from_geology_volume(geology_volume, geology_z_resolution)
+    ## 4. Build fixed base-level ocean sink_mask (bool, shape (height, width)) — mirroring elevate_geology:
+    ##      - If ocean_mask_gpkg is not None:
+    ##          * Validate Path(ocean_mask_gpkg).exists() (else FileNotFoundError)
+    ##          * Read ocean mask CRS and verify via cross_check_crs(mask_crs, geology_crs) (else raise ValueError)
+    ##          * sink_mask = _rasterize_ocean_sink_mask(
+    ##                ocean_mask_gpkg, ocean_mask_layer, ocean_mask_name,
+    ##                geology_crs, geology_transform, (height, width)
+    ##            )  # selects Type == "ocean"; does NOT add 1-cell outer border
+    ##      - Else:
+    ##          * sink_mask = surface_m <= np.float32(0.0)
+    ##      - Note: 1-cell outer border is NOT added to sink_mask (so inland map edges do not
+    ##        recharge ocean moisture in _orographic_advection_kernel); flow accumulation and
+    ##        diffusion pin the 1-cell border internally.
+    ## 5. Resolve per-rock erodibility LUT (merge _DEFAULT_EROSION_EPOCH_K with erosion_k_by_rock)
+    ##    and optional static external precip_override:
+    ##      - If precip_raster_path is not None:
+    ##          * Validate Path(precip_raster_path).exists() (else FileNotFoundError)
+    ##          * Resample via extant _resample_surface_to_geology(
+    ##                precip_raster_path, geology_crs, geology_transform, (height, width)
+    ##            )  # Resampling.average, float32
+    ##          * Validate all values finite and >= 0.0 (else raise ValueError)
+    ##          * Clamp only (NO land-mean re-normalization):
+    ##            precip_override = np.clip(precip_raw, p_min, p_max).astype(np.float32)
+    ## 6. Initialize RNG = np.random.default_rng(seed), flow_acc_m2 = None,
+    ##    precip_accum = None, steps_executed = 0, did_compress = False.
+    ## 7. Effective step scaling: dt_step = step_intensity * base_dt_per_step.
+    ##    Guard loop entry: ONLY enter the erosion loop when n_steps > 0 and step_intensity > 0.0
+    ##    (if n_steps == 0 or step_intensity == 0.0, skip loop completely so no climate/fluvial
+    ##    steps run and no divide-by-zero occurs on epoch-mean precip):
+    ##    If n_steps > 0 and step_intensity > 0.0:
+    ##      epoch_wind_deg = _sample_wind_azimuth(wind_direction, rng)
+    ##      if output_precip_raster_path is not None:
+    ##          precip_accum = np.zeros((height, width), dtype=np.float32)
+    ##      For step_i in range(n_steps):
+    ##        a. Wind azimuth for this step:
+    ##             step_wind_deg = _sample_wind_azimuth(wind_direction, rng) if wind_vary_per_step else epoch_wind_deg
+    ##        b. Compute 2D precipitation multiplier precip_factor (float32, shape (height, width)):
+    ##             precip_factor = precip_override if precip_override is not None else _set_erosion_climate(
+    ##                 surface_m, sink_mask, geology_transform,
+    ##                 wind_azimuth_deg=step_wind_deg, climate_mode=climate_mode,
+    ##                 precip_factor_range=precip_factor_range,
+    ##                 orographic_precip_scale=orographic_precip_scale,
+    ##                 perlin_amplitude=climate_perlin_amplitude,
+    ##                 perlin_frequency=climate_perlin_frequency,
+    ##                 seed=seed + 1009 * (step_i + 1),
+    ##             )
+    ##             if precip_accum is not None: precip_accum += precip_factor
+    ##        c. Execute one climate-weighted fluvial + diffusion + talus erosion step (mutating in-place):
+    ##             geology_volume, surface_m, flow_acc_m2 = _make_erosion_step(
+    ##                 geology_volume, surface_m, sink_mask, precip_factor,
+    ##                 geology_xy_resolution, geology_z_resolution,
+    ##                 dt_step=dt_step, erosion_k_by_rock=merged_k,
+    ##                 erosion_m=erosion_m, erosion_n=erosion_n,
+    ##                 hillslope_diffusivity_m2=hillslope_diffusivity_m2,
+    ##                 deposition_slope_deg=deposition_slope_deg,
+    ##                 sediment_deposition_frac=sediment_deposition_frac,
+    ##                 endorheic_min_area_km2=endorheic_min_area_km2,
+    ##                 endorheic_min_depth_m=endorheic_min_depth_m,
+    ##                 critical_slope_deg=critical_slope_deg,
+    ##                 talus_relaxation_passes=talus_relaxation_passes,
+    ##                 deposit_regolith=deposit_regolith,
+    ##                 n_workers=n_workers, tile_size=tile_size,
+    ##             )
+    ##        d. steps_executed += 1
+    ##        e. If compress_each_step:
+    ##             n_lithified = _compress_regolith(
+    ##                 geology_volume, surface_m, geology_z_resolution,
+    ##                 burial_depth_m=regolith_burial_depth_m,
+    ##                 n_workers=n_workers, tile_size=tile_size,
+    ##             )
+    ##             did_compress = True
+    ##        f. Log per-step timing, wind_deg, mean/max precip, max incision, max_z, and n_lithified
+    ##           via extant _log_sim("erode:step", ..., verbose=verbose).
+    ##    Always ensure regolith burial compaction runs at least once (covers compress_each_step=False
+    ##    as well as n_steps == 0 or step_intensity == 0.0):
+    ##    If not did_compress:
+    ##      n_lithified = _compress_regolith(
+    ##          geology_volume, surface_m, geology_z_resolution,
+    ##          burial_depth_m=regolith_burial_depth_m,
+    ##          n_workers=n_workers, tile_size=tile_size,
+    ##      )
+    ## 8. Write outputs to disk (preserving exact grid identity, CRS, transform):
+    ##      - _write_geology_volume(output_geology_raster_path, geology_volume, geology_crs, geology_transform)
+    ##      - If output_surface_raster_path is not None:
+    ##          _write_float32_raster(output_surface_raster_path, surface_m, geology_crs, geology_transform)
+    ##      - If output_flow_acc_raster_path is not None and flow_acc_m2 is not None:
+    ##          _write_float32_raster(output_flow_acc_raster_path, flow_acc_m2, geology_crs, geology_transform)
+    ##      - If output_precip_raster_path is not None and precip_accum is not None and steps_executed > 0:
+    ##          _write_float32_raster(output_precip_raster_path, precip_accum / float(steps_executed), geology_crs, geology_transform)
+    ## 9. Log final summary (elapsed time, rock-type counts, max_z) via _log_sim("erode:done", ..., verbose=verbose)
+    ##    and drop temporary 2D working buffers.
+    t_start = time.perf_counter()
+    if geology_z_resolution <= 0:
+        raise ValueError("geology_z_resolution must be > 0")
+    if n_steps < 0:
+        raise ValueError("n_steps must be >= 0")
+    if step_intensity < 0.0 or step_intensity > 1.0:
+        raise ValueError("step_intensity must be in [0.0, 1.0]")
+    if base_dt_per_step <= 0.0:
+        raise ValueError("base_dt_per_step must be > 0.0")
+    if regolith_burial_depth_m <= 0.0:
+        raise ValueError("regolith_burial_depth_m must be > 0.0")
+    if n_workers < 1:
+        raise ValueError("n_workers must be >= 1")
+    if len(wind_direction) != 2:
+        raise ValueError("wind_direction must be a 2-tuple of finite angles")
+    wind_min = float(wind_direction[0])
+    wind_max = float(wind_direction[1])
+    if (
+        not math.isfinite(wind_min)
+        or not math.isfinite(wind_max)
+        or wind_min < 0.0
+        or wind_min > 360.0
+        or wind_max < 0.0
+        or wind_max > 360.0
+    ):
+        raise ValueError("wind_direction angles must be finite and in [0.0, 360.0]")
+    if climate_mode not in _VALID_CLIMATE_MODES:
+        raise ValueError("climate_mode is invalid")
+    p_min = float(precip_factor_range[0])
+    p_max = float(precip_factor_range[1])
+    if not (0.0 < p_min <= p_max):
+        raise ValueError("precip_factor_range is invalid")
+    if (
+        not math.isfinite(k_heterogeneity_amplitude)
+        or k_heterogeneity_amplitude < 0.0
+        or k_heterogeneity_amplitude > 0.8
+    ):
+        raise ValueError("k_heterogeneity_amplitude must be in [0.0, 0.8]")
+    if k_heterogeneity_amplitude > 0.0 and (
+        not math.isfinite(k_heterogeneity_frequency)
+        or k_heterogeneity_frequency <= 0.0
+    ):
+        raise ValueError("k_heterogeneity_frequency must be > 0.0")
+    if (ocean_mask_gpkg is None) != (ocean_mask_layer is None):
+        raise ValueError("ocean mask args must be paired")
+    _configure_numba(n_workers)
+    _validate_n_workers_tile_size(n_workers, tile_size)
 
-    ## Get the geology: _read_geology_volume()
+    geology_xy_resolution, geology_bbox = _infer_geology_grid(
+        input_geology_raster_path
+    )
+    geology_volume, geology_crs, geology_transform = _read_geology_volume(
+        input_geology_raster_path,
+        geology_xy_resolution,
+        geology_z_resolution,
+        geology_bbox,
+    )
+    geology_volume = np.ascontiguousarray(geology_volume, dtype=np.uint8)
+    height = int(geology_volume.shape[1])
+    width = int(geology_volume.shape[2])
+    _validate_geology_grid((height, width), geology_xy_resolution, geology_bbox)
+    if not _north_up_square_pixels(geology_transform):
+        raise ValueError("geology raster must use north-up square pixels")
+    geology_affine = cast(rasterio.Affine, geology_transform)
 
-    # updated_geology = base_geology
-    # drop base geology (to save memory)
+    if input_surface_raster_path is not None:
+        surface_path = Path(input_surface_raster_path)
+        if not surface_path.exists():
+            raise FileNotFoundError(f"Raster does not exist: {surface_path}")
+        surface_m = _resample_surface_to_geology(
+            input_surface_raster_path,
+            geology_crs,
+            geology_transform,
+            (height, width),
+        )
+    else:
+        surface_m = _surface_from_geology_volume(
+            geology_volume,
+            geology_z_resolution,
+        )
+    surface_m = np.ascontiguousarray(surface_m, dtype=np.float32)
 
+    if ocean_mask_gpkg is not None:
+        mask_path = Path(ocean_mask_gpkg)
+        if not mask_path.exists():
+            raise FileNotFoundError(
+                f"Ocean mask does not exist: {mask_path}"
+            )
+        mask_gdf = gpd.read_file(mask_path, layer=ocean_mask_layer)
+        if mask_gdf.crs is None or not bool(
+            cross_check_crs(  # type: ignore[no-untyped-call]
+                mask_gdf.crs,
+                geology_crs,
+            )
+        ):
+            raise ValueError("CRS values are missing or do not match")
+        sink_mask = _rasterize_ocean_sink_mask(
+            ocean_mask_gpkg,
+            ocean_mask_layer,
+            ocean_mask_name,
+            geology_crs,
+            geology_transform,
+            (height, width),
+        )
+    else:
+        sink_mask = surface_m <= np.float32(0.0)
+    sink_mask = np.ascontiguousarray(sink_mask, dtype=np.bool_)
 
-    # for i in n_steps:
-    #     climate_condiitons = _set_erosion_climate(wind_direction)
-    #     updated_geology = _make_erosion_step(climate_conditions, updated_geology)
+    merged_k = dict(_DEFAULT_EROSION_EPOCH_K)
+    if erosion_k_by_rock is not None:
+        for rock_code, coeff in erosion_k_by_rock.items():
+            if int(rock_code) not in _VALID_ROCK_TYPES:
+                raise ValueError("erosion_k_by_rock keys must be in 0..4")
+            if float(coeff) < 0.0:
+                raise ValueError("erosion_k_by_rock values must be >= 0")
+            merged_k[int(rock_code)] = float(coeff)
 
-    # updated_geology = _compress_regolith(updated_geology)
+    precip_override: NDArray[np.float32] | None = None
+    if precip_raster_path is not None:
+        precip_path = Path(precip_raster_path)
+        if not precip_path.exists():
+            raise FileNotFoundError(f"Raster does not exist: {precip_path}")
+        precip_raw = _resample_surface_to_geology(
+            precip_raster_path,
+            geology_crs,
+            geology_transform,
+            (height, width),
+        )
+        if not bool(np.all(np.isfinite(precip_raw))) or bool(
+            np.any(precip_raw < 0.0)
+        ):
+            raise ValueError("precip raster values must be finite and >= 0.0")
+        precip_override = np.clip(precip_raw, p_min, p_max).astype(np.float32)
 
-    # sink updated_geology to disk
+    k_spatial_mult = _build_spatial_k_multiplier(
+        (height, width),
+        geology_affine,
+        amplitude=k_heterogeneity_amplitude,
+        frequency=k_heterogeneity_frequency,
+        seed=seed + 7919,
+    )
 
-    # clean memory
+    rng = np.random.default_rng(seed)
+    flow_acc_m2: NDArray[np.float32] | None = None
+    precip_accum: NDArray[np.float32] | None = None
+    steps_executed = 0
+    did_compress = False
+    n_lithified = 0
+    dt_step = step_intensity * base_dt_per_step
+
+    if n_steps > 0 and step_intensity > 0.0:
+        epoch_wind_deg = _sample_wind_azimuth(wind_direction, rng)
+        if output_precip_raster_path is not None:
+            precip_accum = np.zeros((height, width), dtype=np.float32)
+        for step_i in range(n_steps):
+            t_step = time.perf_counter()
+            surface_before = surface_m.copy()
+            if wind_vary_per_step:
+                step_wind_deg = _sample_wind_azimuth(wind_direction, rng)
+            else:
+                step_wind_deg = epoch_wind_deg
+            if precip_override is not None:
+                precip_factor = precip_override
+            else:
+                precip_factor = _set_erosion_climate(
+                    surface_m,
+                    sink_mask,
+                    geology_affine,
+                    wind_azimuth_deg=step_wind_deg,
+                    climate_mode=climate_mode,
+                    precip_factor_range=precip_factor_range,
+                    orographic_precip_scale=orographic_precip_scale,
+                    perlin_amplitude=climate_perlin_amplitude,
+                    perlin_frequency=climate_perlin_frequency,
+                    seed=seed + 1009 * (step_i + 1),
+                )
+            if precip_accum is not None:
+                precip_accum += precip_factor
+            geology_volume, surface_m, flow_acc_m2 = _make_erosion_step(
+                geology_volume,
+                surface_m,
+                sink_mask,
+                precip_factor,
+                geology_xy_resolution,
+                geology_z_resolution,
+                dt_step=dt_step,
+                erosion_k_by_rock=merged_k,
+                erosion_m=erosion_m,
+                erosion_n=erosion_n,
+                hillslope_diffusivity_m2=hillslope_diffusivity_m2,
+                deposition_slope_deg=deposition_slope_deg,
+                sediment_deposition_frac=sediment_deposition_frac,
+                endorheic_min_area_km2=endorheic_min_area_km2,
+                endorheic_min_depth_m=endorheic_min_depth_m,
+                critical_slope_deg=critical_slope_deg,
+                talus_relaxation_passes=talus_relaxation_passes,
+                deposit_regolith=deposit_regolith,
+                k_spatial_mult=k_spatial_mult,
+                n_workers=n_workers,
+                tile_size=tile_size,
+            )
+            steps_executed += 1
+            if compress_each_step:
+                n_lithified = _compress_regolith(
+                    geology_volume,
+                    surface_m,
+                    geology_z_resolution,
+                    burial_depth_m=regolith_burial_depth_m,
+                    n_workers=n_workers,
+                    tile_size=tile_size,
+                )
+                did_compress = True
+            max_incision = float(np.max(surface_before - surface_m))
+            _log_sim(
+                "erode:step",
+                (
+                    f"{step_i + 1:02d}/{n_steps:02d} "
+                    f"t={time.perf_counter() - t_step:.2f}s "
+                    f"wind={step_wind_deg:.1f} "
+                    f"precip_mean={float(np.mean(precip_factor)):.3f} "
+                    f"precip_max={float(np.max(precip_factor)):.3f} "
+                    f"incise_max={max_incision:.1f}m "
+                    f"max_z={float(np.max(surface_m)):.0f}m "
+                    f"lithified={n_lithified}"
+                ),
+                verbose=verbose,
+            )
+
+    if not did_compress:
+        n_lithified = _compress_regolith(
+            geology_volume,
+            surface_m,
+            geology_z_resolution,
+            burial_depth_m=regolith_burial_depth_m,
+            n_workers=n_workers,
+            tile_size=tile_size,
+        )
+
+    _write_geology_volume(
+        output_geology_raster_path,
+        geology_volume,
+        geology_crs,
+        geology_transform,
+    )
+    if output_surface_raster_path is not None:
+        _write_float32_raster(
+            output_surface_raster_path,
+            surface_m,
+            geology_crs,
+            geology_transform,
+        )
+    if output_flow_acc_raster_path is not None and flow_acc_m2 is not None:
+        _write_float32_raster(
+            output_flow_acc_raster_path,
+            flow_acc_m2,
+            geology_crs,
+            geology_transform,
+        )
+    if (
+        output_precip_raster_path is not None
+        and precip_accum is not None
+        and steps_executed > 0
+    ):
+        _write_float32_raster(
+            output_precip_raster_path,
+            (precip_accum / np.float32(steps_executed)).astype(np.float32),
+            geology_crs,
+            geology_transform,
+        )
+
+    rock_counts = [
+        int(np.count_nonzero(geology_volume == rock_code))
+        for rock_code in range(5)
+    ]
+    _log_sim(
+        "erode:done",
+        (
+            f"t={time.perf_counter() - t_start:.2f}s "
+            f"steps={steps_executed} lithified={n_lithified} "
+            f"max_z={float(np.max(surface_m)):.0f}m "
+            f"rocks={rock_counts}"
+        ),
+        verbose=verbose,
+    )
+
 
 
 

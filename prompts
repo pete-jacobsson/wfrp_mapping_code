@@ -1,5 +1,61 @@
+# 2026-12-27-007
+Antigrav
+
+Please set up the dev notebook to run erosion.
+We want to run several independent cycle (each consisting of running erosion, updating topography and visualizing outputs, each aiming at the same original geology to allow for human evaluation of what different things do.)
+* Cycle 1: n_steps = 1, intensity = 0.1
+* Cycle 2: n_steps = 1, intensity = 0.5
+* Cycle 3: n_steps = 1, intensity = 0.9
+* Cycle 4: n_steps = 10, intensity  = 0.5
+
+
+# 2026-12-27-006
+Antigrav
+
+The dev agent raised a number of concerns
+
+1. Please clarify and provide solution to:
+* 1. Ocean sinks. `run_erosion_epoch` still treats `ocean_mask_name` as a name/type filter. The live helper ignores that argument and selects `Type == "ocean"`. The sink recipe is also ambiguous: rasterized ocean, `surface_m <= 0`, both, and whether the 1-cell border is added here or left to flow accumulation.
+* `deposit_regolith=False`. `_make_erosion_step` always routes sediment. The existing fluvial step skips routing in that case. Surface deposition and geology writes can diverge.
+* 5. `tile_size=None`. `run_erosion_epoch` says `None` means auto. Existing helpers treat `None` as one full-grid pass. No auto rule is given.
+* 6. External precip raster. Resampling method is unspecified, and it is unclear whether the raster is land-mean normalized or only clamped. The TESTS line also attributes the override to `_set_erosion_climate`, which has no raster argument.
+
+2. Please modify function draft so that regolith compression always happens (answer to: Compression timing. Step 7 is unclear when `n_steps == 0`, `step_intensity == 0`, or `compress_each_step` is true. The docstring says intensity `0.0` means no erosion, and `n_steps == 0` copies input to output.)
+
+3. if n_steps is zero we need to make sure that we do not go into the loop at all, to avoid this issue: [4. Precip output. The epoch-mean write divides by `n_steps`. That fails if `n_steps == 0` and `output_precip_raster_path` is set.] Clarify in the pseudo-code how we avoid.
+
+
+
+# 2026-12-27-005
+GROK
+
+Your flags should be addressed now. Confirm OK for running.
+
+
+
 
 # 2026-12-27-004
+Anitgrav
+
+Now let us turn back to the erosion epochs.
+
+The general outline is in agent_exchange_notes/erosion_epoch_handover.md
+
+Point 5 listed open questions:
+* Wind vector: seed-randomized per epoch/step with option to fix value (so ideally with a parameter determining range of random directions defaulting to 360, but can be set to e.g. 300-330 for north-westerlies)
+* Regolith compresses back to sedimentary:
+    * At burial depth 200m
+* We set step intensity range to be 0.0 to 1.0
+
+Taking this into account assess the viability of the high-level run_erosion_epoch.
+
+If valid:
+1. Complete signature and docstring
+    * Include specs for compatibility with update_topography
+    * Suggest Numba parallelization or GPU
+2. Refine the pseudo-code
+
+Halt for review.
 
 
 
