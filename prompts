@@ -1,3 +1,22 @@
+# 2026-12-28-001
+Antigrav
+
+We now have a working enough map. We still have however a few more small todos left to address, relating to rivers.
+* First of this is erosion in river basins: currently rivers cut narrow slits through the surrounding relief. What we see in the real world though is that as time goes on those basins become wider and sustain themselves. This will also solve some of our strigth line problem on a macro-scale. 
+* We also have some canonical rivers (The Reik, the Stir, The Talabec, etc.). These need to be carved in as well and act as the kind of self-perpetuating erosion conduits described above. We would need to be able to link their emergence to specific erosion epochs.
+* We alkso have the case of Black water - a big lake in a crater. We would need to punch that hole in at some point, and then treat it as any other lake-like entity, draining as it can.
+* Rivers flowing off-map not into the ocean should be treated as carring material away - while their terminal voxels are not sinks per se, material that makes it there disappears.
+
+There is also the problem of glacierization creating a very "blurry" result. 
+Will running additional erosion afterward resolve the problem, or will we need to make changes to glacierization itself?
+
+For Q1-4 assess validity of the proposed approaches.
+For the galcierization, please provide an answer. 
+
+When done please update the runner notebook Process Summary and include the extensions above as TODOs. Also provide a more detailed handovr in agent_exchange
+
+
+
 # 2026-12-27-011
 Antigrav
 

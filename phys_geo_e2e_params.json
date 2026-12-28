@@ -216,8 +216,8 @@
   },
   "glacierize": {
     "glaciation_epoch": 1,
-    "advance_deg": 180.0,
-    "n_domes": 3,
+    "advance_deg": 150.0,
+    "n_domes": 5,
     "intensity": 1.0,
     "margin_warp_amplitude_m": 110000.0,
     "margin_spread_weight": 0.85,
